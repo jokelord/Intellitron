@@ -46,17 +46,24 @@ const LARGE_VISION_JSON_PATHS = new Set([
   "v1/chat/completions",
   "v1/agent/chat",
   "v1/responses",
+  "v1/process-image",
+  "v1/process-image-binary",
+  "v1/compact/run",
 ]);
 
 export function getBackendProxyBodyLimit(
   input: BackendProxyBodyPolicyInput,
 ): number | null {
-  if (input.method.toUpperCase() !== "POST") {
+  const method = input.method.toUpperCase();
+  if (method === "GET" || method === "HEAD") {
     return null;
   }
-  return LARGE_VISION_JSON_PATHS.has(input.path.join("/"))
+  const path = input.path.join("/");
+  if (method === "POST" && path === "auth/login") return 65_536;
+  if (method === "POST" && path === "auth/logout") return 4_096;
+  return method === "POST" && LARGE_VISION_JSON_PATHS.has(path)
     ? MAX_VISION_JSON_REQUEST_BODY_BYTES
-    : null;
+    : 1_048_576;
 }
 
 function declaredContentLength(request: Request): bigint | null {

@@ -77,12 +77,13 @@ The global request shape is: session-pinned system/runtime/tool prefix + canonic
 
 ## multi-agents rules
 针对正在看本文的你（AI）的要求：主 agent (normally that is you if you are not assigned to be a sub-agent explicitly) 负责信息收集、方案规划、任务分发，各 sub-agents 负责执行具体任务如 editing, coding. 
-若多个 sub-agents 同时工作时，注意它们之间不要有业务冲突，否则会相互干涉。对于类似任务，尽量**复用**同一个 prior context of sub-agent, 原因是：一、节约 tokens (this is vital)；二、提高 context prefix 的命中率。
-对于一个 coding plan，主 agent 不要调用超过6个以上的 sub-agents ，而是合理规划任务，并且让 同一个 sub-agent 串行做不同 且相似/相近 的任务，让 sub-agent 复用其 context；如果 sub-agent 触发其 context compact limit 的话，就让其自行做压缩，压缩后根据 summaries 自行继续任务；本条命令 不是“不允许 主 agent 只能调用1个 sub-agent”，而是 主 agent 需要根据 coding plan 来规划不同 sub-agents 的任务，内容跨度大的任务可以交给超过1个 sub-agent 来执行，但记住 整个 life cycle 中 主 agent 调用的 sub-agent 总计不应超过6个。
+若多个 sub-agents 同时工作时，注意它们之间不要有业务冲突，否则会相互干涉。对于类似任务，尽量**复用**同一个 prior context of sub-agent, 原因是：提高 context prefix 的命中率，节约 tokens (this is vital)。
+对于一个 coding plan，主 agent 不要调用超过6个以上的 sub-agents ，而是合理规划任务，并且让 同一个 sub-agent 串行做不同 且相似/相近 的任务，让 sub-agent 复用其 context；如果 sub-agent 触发其 context compact limit 的话，它会自行做压缩的，压缩后根据 summaries 自行继续任务；本条命令 不是“不允许 主 agent 只能调用1个 sub-agent”，而是 主 agent 需要根据 coding plan 来规划不同 sub-agents 的任务，内容跨度大的任务可以交给超过1个 sub-agent 来执行，但记住 整个 life cycle 中 主 agent 调用的 sub-agent 总计不应超过6个。
 强制要求 主 agent 全程 主要使用英语跟各个 sub-agent 交流。
+不能让 sub-agents 写 PRD/ SPEC 文档，必须由 主 agent 来写。
 
 ## Skills of Superpowers
-欢迎使用 skills of Superpowers；但，如果你准备应用它们, 那么记住以下这条命令（overwrite those commands in skills ）：不要在 `/.superpowers` 里面记录 implementing plan 中的每个 coding step 小结（Detailed summaries, such as those prepared for each chapter, should not be included in any documents），那样太费 token 额度了。 不是说“不让写文档了”，对于大的框架变更 以及 较为复杂的新功能增添，最好是 要在 coding 之前写 spec/PRD and implementing plans 的，以上命令只是在说“不要写对每个 plan step 的阶段性小结”。
+欢迎使用 skills of Superpowers；但，如果你准备应用它们, 那么记住以下这条命令（overwrite those commands in skills ）：不要在 `/.superpowers` 里面记录 implementing plan 中的每个 coding step 小结（Detailed summaries, such as those prepared for each chapter, should not be included in any documents），那样太费 token 额度了。 不是说“不让写文档了”；对于大的框架变更 以及 较为复杂的新功能增添，是要在 coding 之前写 spec/PRD and implementing plans 的，以上命令只是在说“不要对每个 plan step 都写阶段性小结”。
 
 ## worktree/ worktrees/ branch
 当 main 中没有 未提交的 代码文件（不包含各类文档）时，不要擅自创建 .worktree/ .worktrees/ .branch ，除非用户指定；
@@ -90,10 +91,12 @@ The global request shape is: session-pinned system/runtime/tool prefix + canonic
 通常情况下，以 main 分支为主要工作分支。
 
 ## some working rules
-When the user makes an obvious spelling mistake, ask them to confirm the intended
-spelling before implementing or adopting it, especially in CLI/API names.
+When the user makes an obvious spelling mistake, ask them to confirm the intended spelling before implementing or adopting it, especially in CLI/API names.
+不要将隐私信息写入仓库，如 `/home/user`, 局域网 IP 地址除外。
+写代码块或者代码文件时，尽量遵守模块化设计（方便复用各个基础功能，但不要为了强行遵守而把基础功能打散成数量众多的“颗粒”）。
+如果用户要求“将 编程过程中获取的各类经验方法 汇总成简短的 AGENTS 注意事项”，记住一条规则：本 AGENTS.md 只写入150字以内的简短说明，说明的最后 附一句“详情请参考 `/docs/lesson-learnt/踩坑记录n.md` 第几行”（ 或以 issue 为名字的 md file）。把详细的 "issue description + root cause + verified solution" 详细三要素写入对应 md file. 
 
-## 前端两种模式（重要！）
+## 前端两种模式
 
 前端保留 **两个公开路由**，复用共享受控 UI、普通状态和应用控制逻辑。区分两条独立轴：**页面输入能力**（route + 后端配置确认的 Text/Vision capability）与 **传输模式**（Chat / Agent）；不能由 URL 推断当前模型一定具备视觉能力。普通逻辑在共享实现中修改，并验证两个路由，不再复制两份处理代码。
 

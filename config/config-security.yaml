@@ -1,0 +1,88 @@
+# 本机 localhost 入口无需网关材料；启用局域网 HTTPS 前核对服务器地址并执行 scripts/security_admin.py setup。
+# 日常只需编辑密码簿并受控重启 backend；配置变更需重启相关服务，教程见 docs/lan-access-security.md。
+# 以下相对文件路径均以仓库根目录为基准，也可填绝对路径；私有文件须为 0600、所在目录须为 0700。
+# 本机默认免登录，其他用户按免登录 IP 或密码簿授权；密码、网关键和私钥不得提交到版本管理。
+# 安全策略总入口：所有获准用户共享现有能力和环境，不提供用户隔离或权限分级。
+security:
+  # 网络边界：局域网用户经单一 HTTPS 网关访问；本机前端和 backend 继续仅监听回环地址。
+  network:
+    # 网关监听的服务器 IPv4，须为允许网段内的私有地址；这里不是客户端登录 ID。
+    # ingress_ipv4: 192.168.1.88
+    ingress_ipv4: 192.168.2.54
+    # HTTPS 入口端口，范围 1～65535；浏览器访问地址须与此一致。
+    ingress_port: 8443
+    # 可访问网关的私有 IPv4 网段，1～256 项且不重复；进入此网段不代表可以免登录。
+    allowed_lan_cidrs: [192.168.1.0/24, 192.168.2.0/24]
+    # allowed_hosts 可省略：默认使用入口 IP 和 HTTPS 端口，443 省略端口，其余端口保留。
+    # 高级配置可显式列出 1～32 个精确 Host（含入口及所需 DNS 别名）；非 443 端口必须填写。
+    # allowed_origins 可省略：默认由最终 allowed_hosts 逐项生成精确 HTTPS 来源，不含路径。
+    # 显式设置时两者必须完全对应；空列表、null、通配符或错误类型均不表示使用默认值。
+  # 用户准入：局域网使用可信网关观测的来源 IP，本机使用真实回环连接；不信任客户端自行声明的转发地址。
+  access:
+    # 精确免登录客户端 IP，最多 4096 项且须位于允许网段；空列表仅取消显式名单，本机规则另计。
+    bypass_ips: [192.168.1.94]
+    # 默认允许本机直接使用 HTTP 前端和回环 backend 的完整能力，无需 Nginx；须严格匹配实际本机 Host/Origin。
+    # 经网关验证的回环或 ingress_ipv4 来源也免登录；设 false 关闭这些默认规则，显式免登录名单另计。
+    local_admin_bypass: true
+    # 推荐 password_book：直接编辑下列密码簿后重启 backend，无需 import；canonical 仅兼容旧哈希存储。
+    credential_source: password_book
+    # canonical 哈希凭据文件；当前 password_book 模式不读取、不合并；旧 ip 字段仅为兼容存储字段名，值是自定义帐号，与来源 IP 无关。
+    credentials_file: data/security/credentials.local.yaml
+    # 唯一生效用户簿：users 中填写 id/password，id 为唯一自定义帐号，与来源 IP 无关；新增、改密、删行均在重启后生效。
+    # ID 按原字符串区分大小写，1～128 个 Unicode 字符、非全空白且无控制/换行字符；禁止重复，不做 trim 或归一化。后端仅在内存保存密码派生哈希。
+    password_book_file: data/security/password-book.local.yaml
+  # 网关与 backend 之间的可信转发配置：网关键用于服务间认证，与用户登录密码不同。
+  gateway:
+    # 网关共享随机密钥的私有文件，由 setup 创建；不能填写用户密码或分发给浏览器用户。
+    shared_secret_file: data/security/gateway-secret.local
+    # backend 信任的网关直连 IPv4，必须为回环地址，并且还要同时校验网关键。
+    trusted_peer_ipv4: 127.0.0.1
+    # 大请求路径的网关请求体预算，单位字节；当前为 136 MiB，范围 136 MiB～1 GiB，须容纳后端媒体预算。
+    # 登录和普通 API 仍各用较小额度，此值不代表所有路径都允许大请求。
+    max_body_bytes: 142606336
+    # 等待上游相邻两次读取的超时，单位秒，范围 30～86400；不是 SSE/WS 连接总寿命。
+    read_timeout_seconds: 5400
+    # 连接内部上游服务的超时，单位秒，范围 1～60。
+    connect_timeout_seconds: 10
+    # 向上游相邻两次写入的超时，单位秒，范围 30～86400；不是整个请求的总时长。
+    send_timeout_seconds: 5400
+  # 登录授权会话，与 LLM/Agent 上下文不同；状态仅存单进程内存，重启 backend 后需要重新登录。
+  sessions:
+    # 登录会话绝对有效期，单位秒，范围 1～604800；当前 12 小时且访问不续期；帐号会话允许在批准 LAN 内换 IP。
+    absolute_ttl_seconds: 43200
+    # SSE/WS 长连接复核授权的间隔，单位秒，范围大于 0 且不超过 15；失权断开连接不等同于 Stop 后台推理。
+    connection_recheck_seconds: 15
+    # 进程最多保留的登录会话数，范围 1～65536；达到容量时拒绝新会话。
+    max_total: 512
+    # 同一登录来源 IP 签发的会话上限，范围 1～1024，且不超过全局上限；LAN 内换 IP 不迁移此计数。
+    max_per_ip: 8
+  # 登录请求与失败限流：容量均有界，错误提示不泄露某个帐号是否已登记；限流仍按真实来源 IP。
+  login:
+    # 登录 JSON 请求体上限，单位字节，范围 128～65536；默认容纳 4096 字符密码及 JSON 转义。
+    # 显式调小会收紧登录传输额度；不影响聊天和图片请求额度。
+    max_body_bytes: 65536
+    # 同一来源 IP 在统计窗口内触发冷却的失败次数，范围 1～20。
+    failed_attempts: 5
+    # 统计登录失败的窗口长度，单位秒，范围 1～3600。
+    window_seconds: 60
+    # 达到失败次数后的禁止重试时长，单位秒，范围 1～86400。
+    cooldown_seconds: 300
+    # 最多跟踪的失败来源 IP 数，范围 1～65536；失败记录满载时返回繁忙，避免无限增长。
+    max_tracked_ips: 4096
+    # PBKDF2-SHA256 密码派生迭代次数，范围 600000～2000000；越大计算越慢，密码簿在启动时派生内存哈希。
+    password_hash_iterations: 600000
+    # 同时执行的密码校验计算上限，范围 1～8；满载返回繁忙，不在事件循环中执行或无限排队。
+    max_password_verifications: 2
+  # 网关 TLS 服务器身份：setup 准备缺失材料，重复执行保留有效 CA、证书和密钥，不自动轮换。
+  tls:
+    # 必须为 true；局域网登录入口要求 HTTPS。
+    enabled: true
+    # 证书中的服务器 IPv4/DNS 身份，1～32 项且不重复，须覆盖允许的 Host；不是客户端白名单，登录不会改证书。
+    # 此项可省略以按最终 Host 的主机名去重推导；这里显式保留已有证书身份，修改后须明确续签。
+    subject_alt_names: [192.168.1.88, 192.168.2.54]
+    # 可分发给客户端安装信任的 CA 公钥证书；同名 .key 为 CA 私钥，须由管理员私密保管，不得分发给客户端。
+    ca_certificate_path: data/security/tls/local-ca.crt
+    # 网关对浏览器提供的服务器公钥证书，由上述 CA 签发，须与服务器地址及下方私钥匹配。
+    certificate_path: data/security/tls/server.crt
+    # 服务器 TLS 私钥文件，必须保持私有权限，不能分发给客户端。
+    private_key_path: data/security/tls/server.key

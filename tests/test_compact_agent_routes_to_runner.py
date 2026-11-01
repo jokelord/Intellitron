@@ -258,6 +258,7 @@ async def test_manual_compact_rejects_pending_admission_and_active_run():
     llm = _StubLLM()
     runner = AgentRunner(llm_service=llm, config=cfg, compact_orchestrator=object())
     session = _make_session_with_steps(["first", "second"], session_id="compact-busy")
+    session.tool_configuration_snapshot = runner.default_tool_configuration_snapshot
     runner.sessions.put(session)
 
     admission = runner.stage_agent_request_admission(
@@ -440,7 +441,7 @@ async def test_run_compact_then_continue_passes_messages_from_memory(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_compact_run_routes_agent_mode_to_agent_runner(monkeypatch):
+async def test_compact_run_routes_agent_mode_to_agent_runner(monkeypatch, access_security):
     """POST /v1/compact/run with mode='agent' and a session_id must
     call AgentRunner.run_compact_for_session (so the session's
     memory.steps is actually compacted) and yield the resulting
@@ -506,7 +507,7 @@ async def test_compact_run_routes_agent_mode_to_agent_runner(monkeypatch):
         "messages": None,  # agent mode builds body from session
         "custom_instructions": "focus on agent memory",
     }
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url=access_security.base_url, headers=access_security.headers) as client:
         async with client.stream("POST", "/v1/compact/run", json=body) as resp:
             assert resp.status_code == 200
             text = ""
@@ -528,7 +529,7 @@ async def test_compact_run_routes_agent_mode_to_agent_runner(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_compact_run_chat_mode_unchanged(monkeypatch):
+async def test_compact_run_chat_mode_unchanged(monkeypatch, access_security):
     """Defense: /v1/compact/run with mode='chat' still uses the
     chat compact orchestrator (this was the working path; must not
     regress).
@@ -563,7 +564,7 @@ async def test_compact_run_chat_mode_unchanged(monkeypatch):
         "messages": [{"role": "user", "content": "hi"}],
         "custom_instructions": None,
     }
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url=access_security.base_url, headers=access_security.headers) as client:
         async with client.stream("POST", "/v1/compact/run", json=body) as resp:
             assert resp.status_code == 200
             text = ""

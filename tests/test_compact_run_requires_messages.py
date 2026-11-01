@@ -39,8 +39,7 @@ def _patch_compact_orchestrator(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_compact_run_chat_mode_with_only_session_id_yields_no_messages(
-    monkeypatch,
-):
+    monkeypatch, access_security):
     """Without body_messages (v2) or messages (v1) in the request body, the
     orchestrator must yield compact_failed (no_messages). The frontend
     must always send body_messages for the manual /compact path so this
@@ -52,7 +51,7 @@ async def test_compact_run_chat_mode_with_only_session_id_yields_no_messages(
     _patch_compact_orchestrator(monkeypatch)
     from backend.main import app
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url=access_security.base_url, headers=access_security.headers) as client:
         body = {
             "mode": "chat",
             "session_id": "some-session-uuid",
@@ -79,8 +78,7 @@ async def test_compact_run_chat_mode_with_only_session_id_yields_no_messages(
 
 @pytest.mark.asyncio
 async def test_compact_run_chat_mode_with_empty_messages_array_yields_empty_summary(
-    monkeypatch,
-):
+    monkeypatch, access_security):
     """With messages=[] the orchestrator should still run (build prompt
     with empty body), but format_compact_summary returns empty string
     and yields compact_failed(empty_summary). This pins the behavior so
@@ -88,7 +86,7 @@ async def test_compact_run_chat_mode_with_empty_messages_array_yields_empty_summ
     _patch_compact_orchestrator(monkeypatch)
     from backend.main import app
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url=access_security.base_url, headers=access_security.headers) as client:
         body = {
             "mode": "chat",
             "messages": [],

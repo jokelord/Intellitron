@@ -1,3 +1,4 @@
+import {authenticatedFetch} from './access-security.ts';
 /**
  * SSE event parser for /v1/compact/run.
  *
@@ -197,7 +198,7 @@ export function buildCompactRequestBody(
 export async function runCompactSSE(
   opts: RunCompactSSEOptions
 ): Promise<void> {
-  const res = await fetch(opts.url, {
+  const res = await authenticatedFetch(opts.url, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(opts.body),

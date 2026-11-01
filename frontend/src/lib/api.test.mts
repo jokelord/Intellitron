@@ -1,3 +1,5 @@
+import {withAuthenticatedAccess} from "./access-security-test-helpers.mts";
+withAuthenticatedAccess();
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
@@ -45,28 +47,10 @@ test('agentChatStream sends the captured tool configuration candidate explicitly
   assert.deepEqual(body?.tool_configuration, candidate);
 });
 
-test('getApiBaseUrl preserves explicitly configured non-loopback backend URLs', () => {
-  const baseUrl = getApiBaseUrl({
-    configuredBaseUrl: 'http://192.168.2.54:8090',
-    location: {
-      protocol: 'http:',
-      hostname: '192.168.2.54',
-    },
-  });
-
-  assert.equal(baseUrl, 'http://192.168.2.54:8090');
-});
-
-test('getApiBaseUrl uses same-origin proxy for configured loopback backend on remote browsers', () => {
-  const baseUrl = getApiBaseUrl({
-    configuredBaseUrl: 'http://localhost:8090',
-    location: {
-      protocol: 'http:',
-      hostname: '192.168.2.54',
-    },
-  });
-
-  assert.equal(baseUrl, '/api/backend');
+test('getApiBaseUrl rejects external and direct backend overrides', () => {
+  for (const configuredBaseUrl of ['http://192.168.2.54:8090', 'http://localhost:8090', 'https://external.test']) {
+    assert.throws(() => getApiBaseUrl({configuredBaseUrl}), /same-origin gateway/);
+  }
 });
 
 test('getApiBaseUrl defaults to the project backend port for remote browsers', () => {
@@ -81,7 +65,7 @@ test('getApiBaseUrl defaults to the project backend port for remote browsers', (
   assert.equal(baseUrl, '/api/backend');
 });
 
-test('Next.js default API base URL matches the backend service port', (t) => {
+test('Next.js default API base URL uses the protected same-origin gateway', (t) => {
   const original = process.env.NEXT_PUBLIC_API_BASE_URL;
   t.after(() => {
     if (original === undefined) {
@@ -97,7 +81,7 @@ test('Next.js default API base URL matches the backend service port', (t) => {
 
   const nextConfig = require('../../next.config.js');
 
-  assert.equal(nextConfig.env.NEXT_PUBLIC_API_BASE_URL, 'http://localhost:8090');
+  assert.equal(nextConfig.env.NEXT_PUBLIC_API_BASE_URL, '/api/backend');
 });
 
 test('Next.js allowedDevOrigins is configured from environment for LAN development', (t) => {

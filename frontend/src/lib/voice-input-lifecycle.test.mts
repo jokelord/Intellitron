@@ -1,3 +1,6 @@
+import {fetchAccessStatus, getAccessSnapshot} from "./access-security.ts";
+import {withAuthenticatedAccess} from "./access-security-test-helpers.mts";
+withAuthenticatedAccess();
 import assert from "node:assert/strict";
 import React from "react";
 import { test, type TestContext } from "node:test";
@@ -45,6 +48,8 @@ function controllerHarness(t: TestContext, autoSend = true) {
     },
   };
   let permissionRequests = 0;
+  let holdPermission = false;
+  let releasePermission: (() => void) | undefined;
   let focused = true;
   const tracks: { onended: (() => void) | null; stopped: boolean; stop(): void }[] = [];
   const contexts: NativeContext[] = [];
@@ -95,7 +100,7 @@ function controllerHarness(t: TestContext, autoSend = true) {
     sent: unknown[] = [];
     onopen: (() => void) | null = null;
     onmessage: ((event: { data: unknown }) => void) | null = null;
-    onclose: (() => void) | null = null;
+    onclose: ((event?: {code:number}) => void) | null = null;
     onerror: (() => void) | null = null;
     constructor() {
       super();
@@ -114,9 +119,9 @@ function controllerHarness(t: TestContext, autoSend = true) {
         queueMicrotask(() => this.event({ type: "aborted" }));
       }
     }
-    close() {
+    close(code=1000) {
       this.readyState = 3;
-      this.onclose?.();
+      this.onclose?.({code});
       this.dispatchEvent(new Event("close"));
     }
   }
@@ -127,12 +132,13 @@ function controllerHarness(t: TestContext, autoSend = true) {
   };
   setGlobal("window", {
     AudioContext: NativeContext, AudioWorkletNode: NativeWorklet,
-    isSecureContext: true, location: { protocol: "https:", hostname: "localhost", port: "8090" },
+    isSecureContext: true, location: { protocol: "https:", hostname: "localhost", host: "localhost:8443", port: "8443" },
     localStorage: { getItem: () => null, setItem: () => undefined },
   });
   setGlobal("document", { visibilityState: "visible", hasFocus: () => focused });
   setGlobal("navigator", { mediaDevices: { getUserMedia: async () => {
     permissionRequests += 1;
+    if(holdPermission) await new Promise<void>(resolve=>{releasePermission=resolve;});
     if (!focused) return new Promise(() => undefined);
     const track = { onended: null as (() => void) | null, stopped: false, stop() { this.stopped = true; } };
     tracks.push(track);
@@ -186,6 +192,8 @@ function controllerHarness(t: TestContext, autoSend = true) {
   return {
     render, start, options, contexts, worklets, sockets, tracks, transcripts, errors,
     permissionRequests: () => permissionRequests,
+    holdPermission:()=>{holdPermission=true;},
+    releasePermission:()=>{assert.ok(releasePermission);releasePermission();},
     background() { focused = false; (globalThis as any).document.visibilityState = "hidden"; },
     failNextSocket() { failSocketCreation = true; },
     resume(controller = render()) {
@@ -430,3 +438,38 @@ for (const guard of ["isLoading", "resumeBlocked"] as const) {
     assert.equal(socket.sent.filter((payload) => payload instanceof ArrayBuffer).length, 1);
   });
 }
+
+test('ASR policy close rechecks admission and releases only local capture', async t=>{
+  const h=controllerHarness(t);await h.start();let statusCalls=0;
+  const previous=globalThis.fetch;t.after(()=>{globalThis.fetch=previous;});
+  globalThis.fetch=async(input)=>{assert.equal(String(input),'/api/backend/auth/status');statusCalls++;return Response.json({authenticated:false,client_ip:'192.168.1.30',method:null,expires_at:null});};
+  h.sockets[0].close(1008);await turn();await turn();
+  assert.equal(statusCalls,1);assert.equal(getAccessSnapshot().status?.authenticated,false);assert.equal(h.tracks[0].stopped,true);
+  assert.equal(h.contexts[0].closed,true);assert.equal(h.sockets.length,1);
+  await h.render().activateVoice();assert.equal(h.permissionRequests(),1);
+});
+test('permission completing after access loss cannot create an ASR connection or retain the microphone',async t=>{
+  const h=controllerHarness(t);h.holdPermission();const activation=h.render().activateVoice();await turn();
+  const previous=globalThis.fetch;t.after(()=>{globalThis.fetch=previous;});
+  globalThis.fetch=async()=>Response.json({authenticated:false,client_ip:'192.168.1.30',method:null,expires_at:null});
+  await fetchAccessStatus();h.releasePermission();await activation;await turn();
+  assert.equal(h.permissionRequests(),1);assert.equal(h.tracks[0].stopped,true);assert.equal(h.sockets.length,0);assert.equal(h.contexts.length,0);
+});
+test('a stale ASR policy close cannot recheck access or stop a newer capture owner',async t=>{
+  const h=controllerHarness(t);await h.start();const stale=h.sockets[0];await h.render().deactivateVoice();await h.start();
+  const current=h.sockets.at(-1);let checks=0;const previous=globalThis.fetch;t.after(()=>{globalThis.fetch=previous;});
+  globalThis.fetch=async()=>{checks++;return Response.json({authenticated:false,client_ip:'192.168.1.30',method:null,expires_at:null});};
+  stale.close(1008);await turn();await turn();
+  assert.equal(checks,0);assert.equal(h.tracks.at(-1)?.stopped,false);assert.equal(current?.readyState,1);
+});
+
+test('reauthentication does not resume local recording and rejects the old transcript until manual activation',async t=>{
+  const h=controllerHarness(t);await h.start();const old=h.sockets[0];
+  const previous=globalThis.fetch;t.after(()=>{globalThis.fetch=previous;});let allowed=false;
+  globalThis.fetch=async()=>Response.json({authenticated:allowed,client_ip:'192.168.1.30',method:allowed?'token':null,expires_at:allowed?2000000000:null});
+  await fetchAccessStatus();await turn();h.render();old.event({type:'transcript',text:'Late secret transcript'});
+  assert.equal(h.tracks[0].stopped,true);assert.deepEqual(h.transcripts,[]);
+  allowed=true;await fetchAccessStatus();await turn();h.render();h.resume();await turn();
+  assert.equal(h.permissionRequests(),1);assert.equal(h.sockets.length,1);assert.equal(h.tracks[0].stopped,true);
+  await h.start();assert.equal(h.permissionRequests(),2);assert.equal(h.sockets.length,2);assert.equal(h.tracks[1].stopped,false);
+});

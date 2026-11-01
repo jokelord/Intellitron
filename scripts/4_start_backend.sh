@@ -5,10 +5,12 @@ set -euo pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 source "$PROJECT_ROOT/scripts/_workspace_paths.sh"
+source "$PROJECT_ROOT/scripts/_security_preflight.sh"
+security_preflight backend || exit 1
 SHARED_WORKSPACE_ROOT="$(get_shared_workspace_root "$PROJECT_ROOT")"
 SHARED_SGLANG_ACTIVATE="$(get_shared_sglang_activate "$PROJECT_ROOT")"
 SHARED_SGLANG_PYTHON="$(get_shared_sglang_python "$PROJECT_ROOT")"
-YAML_OVERALL="$PROJECT_ROOT/config/config-overall.yaml"
+YAML_OVERALL="$LLM_OVERALL_CONFIG"
 
 if [ ! -f "$YAML_OVERALL" ]; then
     echo "❌ 配置文件不存在: $YAML_OVERALL"
@@ -71,7 +73,6 @@ frontend = server_cfg.get("frontend", {}) or {}
 ocr = server_cfg.get("ocr", {}) or {}
 asr_path = resolve_path(overall.get("asr", "config/config-asr.yaml"), project_root)
 asr_cfg = load_asr_config(asr_path, project_root=project_root)
-browser_security = asr_cfg.browser_security
 memory_path = resolve_path(overall.get("local_memory", "config/config-local-memory.yaml"), project_root)
 memory_cfg = load_local_memory_config(memory_path, project_root)
 sglang = infer_cfg.get("sglang", {}) or {}
@@ -80,7 +81,7 @@ container = infer_cfg.get("container", {}) or {}
 
 values = {
     "SEARXNG_ATTEMPT_TIMEOUT": memory_cfg.startup.searxng_attempt_timeout_seconds,
-    "BACKEND_HOST": server.get("host", "0.0.0.0"),
+    "BACKEND_HOST": server.get("host", "127.0.0.1"),
     "BACKEND_PORT": server.get("port", 8090),
     "BACKEND_WORKERS": server.get("workers", 1),
     "OCR_ENABLED": str(bool(ocr.get("enabled", True))).lower(),
@@ -99,10 +100,6 @@ values = {
     "CONTAINER_ENABLED": str(bool(container.get("enabled", False))).lower(),
     "CONTAINER_API_URL": container.get("api_url", "http://localhost:8000/v1"),
     "CONTAINER_MODEL_NAME": container.get("model_name", ""),
-    "ASR_HTTPS_ENABLED": str(browser_security.https_enabled).lower(),
-    "ASR_CA_CERTIFICATE": resolve_path(browser_security.ca_certificate_path, project_root),
-    "ASR_CERTIFICATE": resolve_path(browser_security.certificate_path, project_root),
-    "ASR_PRIVATE_KEY": resolve_path(browser_security.private_key_path, project_root),
 }
 
 for key, value in values.items():
@@ -119,9 +116,6 @@ BACKEND_PORT="${BACKEND_PORT_OVERRIDE:-$BACKEND_PORT}"
 BACKEND_WORKERS="${BACKEND_WORKERS_OVERRIDE:-$BACKEND_WORKERS}"
 FRONTEND_API_BASE_URL="${FRONTEND_API_BASE_URL_OVERRIDE:-$FRONTEND_API_BASE_URL}"
 BACKEND_SCHEME="http"
-if [ "$ASR_HTTPS_ENABLED" = "true" ]; then
-    BACKEND_SCHEME="https"
-fi
 
 if ! [[ "$BACKEND_WORKERS" =~ ^[0-9]+$ ]]; then
     echo "❌ server.workers must be an integer"
@@ -185,7 +179,7 @@ probe_ocr_service() {
     local schema
     schema="$(curl -fsS --max-time 2 "${OCR_SERVICE_URL%/}/openapi.json" 2>/dev/null || true)"
     if [ -z "$schema" ]; then
-        echo "WARNING: PaddleOCR-VL is unavailable at ${OCR_SERVICE_URL}. Start it with: bash scripts/2b_start_OCR_LM.sh or bash scripts/2a_start_OCR_LM_with_SGLang_backend.sh"
+        echo "WARNING: PaddleOCR-VL is unavailable at ${OCR_SERVICE_URL}. Start it with: bash scripts/2_optional_B_start_OCR_LM_with_transformer.sh or bash scripts/2_optional_A_start_OCR_LM_with_SGLang_backend.sh"
         return 0
     fi
     if printf '%s' "$schema" | "$SHARED_WORKSPACE_ROOT/.sglang/bin/python" -c \
@@ -241,14 +235,10 @@ is_port_available() {
 }
 
 wait_for_backend_ready() {
-    local curl_tls=()
-    if [ "$ASR_HTTPS_ENABLED" = "true" ]; then
-        curl_tls=(--cacert "$ASR_CA_CERTIFICATE")
-    fi
-    local url="${BACKEND_SCHEME}://127.0.0.1:${BACKEND_PORT}/health"
+    local url="${BACKEND_SCHEME}://127.0.0.1:${BACKEND_PORT}/internal/healthz"
     local attempts=0
     while [ "$attempts" -lt 60 ]; do
-        if curl -fsS "${curl_tls[@]}" --max-time 2 "$url" >/dev/null 2>&1; then
+        if curl -fsS --max-time 2 "$url" >/dev/null 2>&1; then
             return 0
         fi
         if [ -n "$BACKEND_PID" ] && ! kill -0 "$BACKEND_PID" 2>/dev/null; then
@@ -405,11 +395,8 @@ STARTUP_RUN_DIR="$(mktemp -d "$PROJECT_ROOT/.backend-startup.XXXXXXXX")"
 chmod 700 "$STARTUP_RUN_DIR"
 eval "$("$SHARED_SGLANG_PYTHON" -m backend.tools.backend_startup_support init --directory "$STARTUP_RUN_DIR")"
 
-UVICORN_ARGS=(python3 -m uvicorn backend.main:app --host "$BACKEND_HOST" --port "$BACKEND_PORT" --workers "$BACKEND_WORKERS")
-if [ "$ASR_HTTPS_ENABLED" = "true" ]; then
-    [ -f "$ASR_CA_CERTIFICATE" ] && [ -f "$ASR_CERTIFICATE" ] && [ -f "$ASR_PRIVATE_KEY" ] || { echo "ASR HTTPS CA/certificate/key missing"; exit 1; }
-    UVICORN_ARGS+=(--ssl-keyfile "$ASR_PRIVATE_KEY" --ssl-certfile "$ASR_CERTIFICATE")
-fi
+UVICORN_ARGS=(python3 -m uvicorn backend.main:app --host "$BACKEND_HOST" --port "$BACKEND_PORT" --workers "$BACKEND_WORKERS" --no-proxy-headers)
+
 LOCAL_MEMORY_STARTUP_GATE="$STARTUP_RUN_DIR/memory.gate" LOCAL_MEMORY_STARTUP_NONCE="$STARTUP_NONCE" "${UVICORN_ARGS[@]}" &
 BACKEND_PID=$!
 

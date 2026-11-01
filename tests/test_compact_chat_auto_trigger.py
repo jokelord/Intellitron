@@ -108,7 +108,7 @@ def _parse_sse(text: str) -> list[dict]:
 
 
 @pytest.mark.asyncio
-async def test_chat_streaming_with_auto_compact_emits_compact_events_first(monkeypatch):
+async def test_chat_streaming_with_auto_compact_emits_compact_events_first(monkeypatch, access_security):
     """When token count exceeds threshold, compact events appear before chat chunks."""
     # Set max_context to a tiny number so a single short message exceeds threshold
     cfg = get_config()
@@ -117,7 +117,7 @@ async def test_chat_streaming_with_auto_compact_emits_compact_events_first(monke
     _patch_orchestrator(monkeypatch, _TriggeringLLM())
     from backend.main import app
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url=access_security.base_url, headers=access_security.headers) as client:
         body = {
             "model": "qwen3-next",
             "messages": [
@@ -149,7 +149,7 @@ async def test_chat_streaming_with_auto_compact_emits_compact_events_first(monke
 
 
 @pytest.mark.asyncio
-async def test_chat_streaming_no_compact_when_below_threshold(monkeypatch):
+async def test_chat_streaming_no_compact_when_below_threshold(monkeypatch, access_security):
     """When token count is below threshold, no compact events; chat stream runs as usual."""
     cfg = get_config()
     cfg.sglang.max_context_length = 10_000_000  # huge -> threshold unreachable for short text
@@ -157,7 +157,7 @@ async def test_chat_streaming_no_compact_when_below_threshold(monkeypatch):
     _patch_orchestrator(monkeypatch, _StubLLM())
     from backend.main import app
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url=access_security.base_url, headers=access_security.headers) as client:
         body = {
             "model": "qwen3-next",
             "messages": [{"role": "user", "content": "hi"}],
@@ -176,7 +176,7 @@ async def test_chat_streaming_no_compact_when_below_threshold(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_chat_auto_compact_disabled_when_config_disabled(monkeypatch):
+async def test_chat_auto_compact_disabled_when_config_disabled(monkeypatch, access_security):
     """When config.compact.enabled is False, no compact events even if tokens exceed threshold."""
     cfg = get_config()
     cfg.compact.enabled = False
@@ -185,7 +185,7 @@ async def test_chat_auto_compact_disabled_when_config_disabled(monkeypatch):
     _patch_orchestrator(monkeypatch, _TriggeringLLM())
     from backend.main import app
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url=access_security.base_url, headers=access_security.headers) as client:
         body = {
             "model": "qwen3-next",
             "messages": [{"role": "user", "content": "hi"}],
@@ -206,7 +206,7 @@ async def test_chat_auto_compact_disabled_when_config_disabled(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_chat_auto_compact_triggers_when_tokens_exceed_threshold(monkeypatch):
+async def test_chat_auto_compact_triggers_when_tokens_exceed_threshold(monkeypatch, access_security):
     """Regression (2026-06-06): auto-compact must trigger when real token
     count exceeds threshold. The pre-fix TokenCounter had two bugs that
     combined to make this never fire:
@@ -250,7 +250,7 @@ async def test_chat_auto_compact_triggers_when_tokens_exceed_threshold(monkeypat
 
     monkeypatch.setattr(tok_mod.TokenCounter, "get", staticmethod(_forced_get))
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url=access_security.base_url, headers=access_security.headers) as client:
         body = {
             "model": "qwen3-next",
             "messages": [

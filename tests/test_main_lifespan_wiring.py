@@ -36,8 +36,7 @@ from backend.tools.read_file.paddleocr_client import OCRServiceStatus
 
 @pytest.mark.asyncio
 async def test_main_preserves_one_injected_session_hub_runtime_across_lifespan(
-    monkeypatch,
-):
+    monkeypatch, access_security):
     import backend.main as main_module
     from backend.api.session_hub import router as session_hub_router
     from backend.session_hub_runtime import SessionHubRuntime
@@ -104,7 +103,7 @@ def test_asr_debug_audio_startup_logs_privacy_warning(caplog):
 
 
 @pytest.mark.asyncio
-async def test_lifespan_wires_compact_orchestrator_into_agent_runner(monkeypatch):
+async def test_lifespan_wires_compact_orchestrator_into_agent_runner(monkeypatch, access_security):
     """Run backend.main lifespan startup and verify the wiring is non-None.
 
     We patch out the heavy bits (LLM service init, SGLang connection) so
@@ -263,7 +262,7 @@ def test_ocr_health_requires_live_probe_fresh_attestation_and_reports_queue(tmp_
     assert mismatched["status"] == "degraded"
 
 
-def test_ocr_health_rejects_stale_attestation_without_degrading_llm(tmp_path, monkeypatch):
+def test_ocr_health_rejects_stale_attestation_without_degrading_llm(tmp_path, monkeypatch, access_security):
     from backend.main import app, get_ocr_health_diagnostics
     from fastapi.testclient import TestClient
 
@@ -296,7 +295,7 @@ def test_ocr_health_rejects_stale_attestation_without_degrading_llm(tmp_path, mo
 
     monkeypatch.setattr("backend.main.get_llm_service", lambda: LLM())
     monkeypatch.setattr("backend.main.get_ocr_health_diagnostics", lambda *args, **kwargs: result)
-    response = TestClient(app).get("/health")
+    response = access_security.client(app).get("/health")
     assert response.json()["status"] == "healthy"
     assert response.json()["ocr"]["status"] == "degraded"
 

@@ -1,3 +1,4 @@
+import {authenticatedFetch, AuthenticationRequiredError, getAccessSnapshot} from './access-security.ts';
 /**
  * LLM Client API Library
  *
@@ -774,32 +775,11 @@ interface ApiBaseUrlOptions {
 }
 
 export const getApiBaseUrl = (options: ApiBaseUrlOptions = {}): string => {
-  const configuredBaseUrl = options.configuredBaseUrl ?? process.env.NEXT_PUBLIC_API_BASE_URL;
-  const browserLocation = options.location ?? (typeof window !== 'undefined' ? window.location : undefined);
-
-  if (browserLocation) {
-    if (configuredBaseUrl) {
-      try {
-        const configuredUrl = new URL(configuredBaseUrl);
-        const configuredIsLoopback = ['localhost', '127.0.0.1'].includes(
-          configuredUrl.hostname,
-        );
-        const pathname = configuredUrl.pathname === '/' ? '' : configuredUrl.pathname.replace(/\/$/, '');
-
-        if (!configuredIsLoopback) {
-          return configuredBaseUrl;
-        }
-
-        return pathname ? `/api/backend${pathname}` : '/api/backend';
-      } catch {
-        return configuredBaseUrl;
-      }
-    }
-
-    return '/api/backend';
+  const configured = options.configuredBaseUrl ?? process.env.NEXT_PUBLIC_API_BASE_URL;
+  if (configured && configured.replace(/\/$/, '') !== '/api/backend') {
+    throw new Error('API requests require the same-origin gateway /api/backend');
   }
-
-  return configuredBaseUrl || 'http://localhost:8090';
+  return '/api/backend';
 };
 
 const API_BASE_URL = getApiBaseUrl();
@@ -824,7 +804,7 @@ export class LLMClient {
   private streamIdleTimeouts: StreamIdleTimeouts;
 
   constructor(baseUrl?: string) {
-    this.baseUrl = baseUrl || API_BASE_URL;
+    this.baseUrl = baseUrl ? getApiBaseUrl({configuredBaseUrl: baseUrl}) : API_BASE_URL;
     this.streamIdleTimeouts = {
       chat: DEFAULT_CHAT_STREAM_IDLE_TIMEOUT_SECONDS,
       agent: DEFAULT_AGENT_STREAM_IDLE_TIMEOUT_SECONDS,
@@ -871,7 +851,7 @@ export class LLMClient {
   }
 
   async healthCheck(): Promise<any> {
-    const response = await fetch(`${this.baseUrl}/health`, {
+    const response = await authenticatedFetch(`${this.baseUrl}/health`, {
       method: 'GET',
       headers: { 'Content-Type': 'application/json' },
     });
@@ -881,7 +861,7 @@ export class LLMClient {
   }
 
   async getConfig(): Promise<ConfigResponse> {
-    const response = await fetch(`${this.baseUrl}/config`, {
+    const response = await authenticatedFetch(`${this.baseUrl}/config`, {
       method: 'GET',
       headers: { 'Content-Type': 'application/json' },
     });
@@ -897,7 +877,7 @@ export class LLMClient {
   }
 
   async listModels(): Promise<ModelInfo[]> {
-    const response = await fetch(`${this.baseUrl}/v1/models`, {
+    const response = await authenticatedFetch(`${this.baseUrl}/v1/models`, {
       method: 'GET',
       headers: { 'Content-Type': 'application/json' },
     });
@@ -911,7 +891,7 @@ export class LLMClient {
     if (!isValidRequestId(requestId)) {
       throw new TypeError('requestId must match the backend lifecycle grammar');
     }
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${this.baseUrl}/v1/request-status/${encodeURIComponent(requestId)}`,
       { method: 'GET', headers: { Accept: 'application/json' }, cache: 'no-store', signal },
     );
@@ -935,7 +915,7 @@ export class LLMClient {
       || request.binding.cleanup_token !== null) {
       throw new TypeError('Agent Vision automation abort binding identity is invalid');
     }
-    const response = await fetch(`${this.baseUrl}/v1/agent/vision-automation/abort`, {
+    const response = await authenticatedFetch(`${this.baseUrl}/v1/agent/vision-automation/abort`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
       body: JSON.stringify(validated),
@@ -967,7 +947,7 @@ export class LLMClient {
       || request.binding.cleanup_token !== null) {
       throw new TypeError('Agent Vision automation abort binding identity is invalid');
     }
-    const response = await fetch(`${this.baseUrl}/v1/agent/vision-automation/abort/cancel`, {
+    const response = await authenticatedFetch(`${this.baseUrl}/v1/agent/vision-automation/abort/cancel`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
       body: JSON.stringify(validated),
@@ -987,7 +967,7 @@ export class LLMClient {
     sessionId: string,
     options: { keepalive?: boolean } = {},
   ): Promise<void> {
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${this.baseUrl}/v1/agent/session/${encodeURIComponent(sessionId)}`,
       {
         method: 'DELETE',
@@ -1005,7 +985,7 @@ export class LLMClient {
     options: { keepalive?: boolean } = {},
   ): Promise<void> {
     if (!sessionId) throw new TypeError('sessionId is required');
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${this.baseUrl}/v1/session/${encodeURIComponent(sessionId)}`,
       {
         method: 'DELETE',
@@ -1019,7 +999,7 @@ export class LLMClient {
   async listRetainedAgentSessions(
     options: { signal?: AbortSignal } = {},
   ): Promise<RetainedAgentSession[]> {
-    const response = await fetch(`${this.baseUrl}/v1/agent/sessions/retained`, {
+    const response = await authenticatedFetch(`${this.baseUrl}/v1/agent/sessions/retained`, {
       headers: { Accept: 'application/json' },
       ...(options.signal === undefined ? {} : { signal: options.signal }),
     });
@@ -1097,7 +1077,7 @@ export class LLMClient {
     };
 
     try {
-      const response = await fetch(`${this.baseUrl}/v1/chat/completions`, {
+      const response = await authenticatedFetch(`${this.baseUrl}/v1/chat/completions`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1308,7 +1288,7 @@ export class LLMClient {
     };
 
     try {
-      const response = await fetch(`${this.baseUrl}/v1/agent/chat`, {
+      const response = await authenticatedFetch(`${this.baseUrl}/v1/agent/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1418,7 +1398,7 @@ export class LLMClient {
     };
 
     try {
-      const response = await fetch(
+      const response = await authenticatedFetch(
         `${this.baseUrl}/v1/agent/child/stream?child_run_id=${encodeURIComponent(childRunId)}`,
         { method: 'GET', signal: controller?.signal },
       );
@@ -1482,7 +1462,7 @@ export class LLMClient {
     if (!Number.isInteger(afterSequence) || afterSequence < 0) {
       throw new RangeError('afterSequence must be a non-negative integer');
     }
-    const response = await fetch(
+    const response = await authenticatedFetch(
       `${this.baseUrl}/v1/session/${encodeURIComponent(sessionId)}/events?after_sequence=${afterSequence}`,
       { method: 'GET', headers: { Accept: 'text/event-stream' }, signal: controller?.signal },
     );
@@ -1573,7 +1553,7 @@ export class LLMClient {
   }
 
   async abortChildAgentRun(childRunId: string): Promise<{ status: string; child_run_id: string }> {
-    const response = await fetch(`${this.baseUrl}/v1/agent/child/abort`, {
+    const response = await authenticatedFetch(`${this.baseUrl}/v1/agent/child/abort`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ child_run_id: childRunId }),
@@ -1589,7 +1569,7 @@ export class LLMClient {
     formData.append('file', file);
     formData.append('format', format);
 
-    const response = await fetch(`${this.baseUrl}/v1/process-image-binary`, {
+    const response = await authenticatedFetch(`${this.baseUrl}/v1/process-image-binary`, {
       method: 'POST',
       body: formData,
     });
@@ -1602,7 +1582,7 @@ export class LLMClient {
   }
 
   async stopChat(requestId: string): Promise<any> {
-    const response = await fetch(`${this.baseUrl}/v1/chat/stop`, {
+    const response = await authenticatedFetch(`${this.baseUrl}/v1/chat/stop`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ request_id: requestId }),
@@ -1613,7 +1593,7 @@ export class LLMClient {
   }
 
   async stopAgent(sessionId: string, expectedRequestId?: string): Promise<any> {
-    const response = await fetch(`${this.baseUrl}/v1/agent/stop`, {
+    const response = await authenticatedFetch(`${this.baseUrl}/v1/agent/stop`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -1627,7 +1607,7 @@ export class LLMClient {
   }
 
   async stopAllAgents(): Promise<any> {
-    const response = await fetch(`${this.baseUrl}/v1/agent/stop-all`, {
+    const response = await authenticatedFetch(`${this.baseUrl}/v1/agent/stop-all`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
     });
@@ -1637,7 +1617,7 @@ export class LLMClient {
   }
 
   async answerNow(sessionId: string): Promise<any> {
-    const response = await fetch(`${this.baseUrl}/v1/agent/answer-now`, {
+    const response = await authenticatedFetch(`${this.baseUrl}/v1/agent/answer-now`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ session_id: sessionId }),
@@ -1672,7 +1652,7 @@ export class LLMClient {
     };
 
     try {
-      const response = await fetch(`${this.baseUrl}/v1/agent/answer-now/stream`, {
+      const response = await authenticatedFetch(`${this.baseUrl}/v1/agent/answer-now/stream`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ session_id: sessionId, request_id: requestId }),
@@ -1839,10 +1819,11 @@ export class LLMClient {
       try {
         let response: Response;
         if (!started && request) {
-          response = await fetch(`${this.baseUrl}/v1/cycle/start`, {
+          response = await authenticatedFetch(`${this.baseUrl}/v1/cycle/start`, {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ ...request, enable_local_memory: request.enable_local_memory === true }), signal,
           });
+          if (response.status === 401) throw new AuthenticationRequiredError();
           if (!response.ok) throw parseCycleRecoveryError(response.status, await response.text());
           started = true;
         } else {
@@ -1852,7 +1833,8 @@ export class LLMClient {
             fingerprint = snapshot.request_fingerprint;
           }
           const query = new URLSearchParams({ after_sequence: String(cursor), request_fingerprint: fingerprint });
-          response = await fetch(`${this.baseUrl}/v1/cycle/${encodeURIComponent(cycleRunId)}/events?${query}`, { signal });
+          response = await authenticatedFetch(`${this.baseUrl}/v1/cycle/${encodeURIComponent(cycleRunId)}/events?${query}`, { signal });
+          if (response.status === 401) throw new AuthenticationRequiredError();
           if (!response.ok) {
             const detail = await response.text().catch(() => '');
             throw parseCycleRecoveryError(response.status, detail);
@@ -1865,9 +1847,14 @@ export class LLMClient {
       } catch (error) {
         if (signal.aborted) return;
         const failure = error instanceof Error ? error : new Error(String(error));
+        if (failure instanceof AuthenticationRequiredError) {
+          onError(started ? failure : parseCycleRecoveryError(401, 'authentication_required'));
+          return;
+        }
         if (failure instanceof CycleRecoveryError && !failure.retryable) { onError(failure); return; }
       }
       if (terminal) { onComplete(); return; }
+      if (!getAccessSnapshot().status?.authenticated) { onError(new AuthenticationRequiredError()); return; }
       // Producer stays alive while a subscriber is gone. Bounded backoff avoids
       // recursive reconnect storms when the proxy repeatedly closes the SSE.
       retry = Math.min(retry + 1, 5);
@@ -1880,7 +1867,7 @@ export class LLMClient {
   }
 
   async stopCycle(sessionId: string): Promise<any> {
-    const response = await fetch(`${this.baseUrl}/v1/cycle/stop`, {
+    const response = await authenticatedFetch(`${this.baseUrl}/v1/cycle/stop`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ cycle_run_id: sessionId }),
@@ -1900,7 +1887,8 @@ export class LLMClient {
     signal?: AbortSignal,
   ): Promise<void> {
     const query = new URLSearchParams({ after_sequence: String(afterSequence), request_fingerprint: requestFingerprint });
-    const response = await fetch(`${this.baseUrl}/v1/cycle/${encodeURIComponent(cycleRunId)}/events?${query.toString()}`, { signal });
+    const response = await authenticatedFetch(`${this.baseUrl}/v1/cycle/${encodeURIComponent(cycleRunId)}/events?${query.toString()}`, { signal });
+    if (response.status === 401) throw new AuthenticationRequiredError();
     if (!response.ok) {
       const detail = await response.text().catch(() => '');
       throw parseCycleRecoveryError(response.status, detail);
@@ -1916,7 +1904,8 @@ export class LLMClient {
   }
 
   async getCycleStatus(cycleRunId: string, signal?: AbortSignal): Promise<{ cycle_run_id: string; status: string; event_sequence: number; request_fingerprint: string }> {
-    const response = await fetch(`${this.baseUrl}/v1/cycle/${encodeURIComponent(cycleRunId)}`, { signal });
+    const response = await authenticatedFetch(`${this.baseUrl}/v1/cycle/${encodeURIComponent(cycleRunId)}`, { signal });
+    if (response.status === 401) throw new AuthenticationRequiredError();
     if (!response.ok) throw parseCycleRecoveryError(response.status, await response.text().catch(() => ''));
     return response.json();
   }

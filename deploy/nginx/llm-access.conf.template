@@ -1,0 +1,56 @@
+# Generated PRIVATE runtime config. Do not publish; contains gateway transport key.
+worker_processes 1;
+pid @@PID@@;
+error_log stderr warn;
+events { worker_connections 1024; }
+http {
+    access_log off;
+    server_tokens off;
+    client_body_temp_path @@TEMP@@;
+    proxy_temp_path @@PROXY_TEMP@@;
+    map $http_upgrade $llm_connection_upgrade { default upgrade; '' close; }
+    map $http_host $llm_approved_host { default 0;
+        @@HOSTS@@
+    }
+    server {
+        listen @@LISTEN@@ ssl;
+        server_name _;
+        ssl_certificate @@CERT@@;
+        ssl_certificate_key @@KEY@@;
+        ssl_protocols TLSv1.2 TLSv1.3;
+        error_page 497 =308 @@HTTPS_ENTRY@@$request_uri;
+        add_header Content-Security-Policy "frame-ancestors 'none'" always;
+        add_header X-Frame-Options DENY always;
+        if ($llm_approved_host = 0) { return 444; }
+        @@LAN@@
+        deny all;
+        client_max_body_size 1048576;
+        location = /api/backend { return 404; }
+        location ^~ /api/backend/internal/ { return 404; }
+        location = /api/backend/auth/login {
+            client_max_body_size @@LOGIN_MAX@@;
+            @@SPECIAL_PROXY@@
+        }
+        location ~ ^/api/backend/v1/(chat/completions|agent/chat|responses|process-image|process-image-binary|compact/run)$ {
+            client_max_body_size @@BODY_MAX@@;
+            @@SPECIAL_PROXY@@
+        }
+        location /api/backend/ {
+            @@API_PROXY@@
+        }
+        location ^~ /v1/ { return 404; }
+        location ^~ /internal/ { return 404; }
+        location / {
+            proxy_pass http://127.0.0.1:@@FRONTEND_PORT@@;
+            proxy_set_header Host $http_host;
+            proxy_set_header X-LLM-Gateway-Key "";
+            proxy_set_header X-LLM-Client-IP "";
+            proxy_set_header Forwarded "";
+            proxy_set_header X-Forwarded-For "";
+            proxy_set_header X-Forwarded-Host "";
+            proxy_set_header X-Forwarded-Proto "";
+            proxy_set_header X-Forwarded-Port "";
+            proxy_set_header X-Real-IP "";
+        }
+    }
+}

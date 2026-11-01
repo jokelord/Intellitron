@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
+import {fetchAccessStatus, getAccessSnapshot, subscribeAccess} from "./access-security.ts";
 import type { ConfigResponse } from "./api";
 import {
   normalizeInputGainDb,
@@ -115,7 +116,8 @@ export interface VoiceInputGainControl {
 
 export interface VoiceLocation {
   protocol: string;
-  hostname: string;
+  host: string;
+  hostname?: string;
 }
 
 export interface AsrStartHandshake {
@@ -203,16 +205,23 @@ function pauseVoiceCapture(resources: VoiceResources): void {
 export function buildAsrWebSocketUrl(
   config: Pick<VoiceInputConfig, "publicWebSocketUrl" | "websocketPath">,
   location: VoiceLocation,
-  backendPort: number,
+  backendPort?: number,
 ): string {
-  const publicUrl = config.publicWebSocketUrl?.trim();
-  if (publicUrl) return publicUrl;
-
-  const protocol = location.protocol === "https:" ? "wss:" : "ws:";
-  const path = config.websocketPath.startsWith("/")
-    ? config.websocketPath
-    : `/${config.websocketPath}`;
-  return `${protocol}//${location.hostname}:${backendPort}${path}`;
+  if (config.publicWebSocketUrl?.trim()) throw new Error('ASR requires the same-origin gateway; public URL overrides are unsupported');
+  const path = config.websocketPath.startsWith('/') ? config.websocketPath : `/${config.websocketPath}`;
+  if (!path.startsWith('/v1/') || path.includes('\\') || path.includes('%') || path.split('/').some(segment => segment === '.' || segment === '..') || /[?#]/.test(path)) {
+    throw new Error('Invalid ASR gateway path');
+  }
+  if (!location.host || !['https:', 'http:'].includes(location.protocol)) throw new Error('Invalid gateway location');
+  const authority = new URL(`${location.protocol}//${location.host}`);
+  if (location.protocol === 'http:' && ['localhost','127.0.0.1','[::1]'].includes(authority.hostname)) {
+    if (!Number.isInteger(backendPort) || backendPort! < 1 || backendPort! > 65535) {
+      throw new Error('Local ASR requires the configured backend port');
+    }
+    return `ws://127.0.0.1:${backendPort}${path}`;
+  }
+  const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${protocol}//${authority.host}/api/backend${path}`;
 }
 
 export function buildAsrStartHandshake(
@@ -686,7 +695,7 @@ export function useVoiceInput({
   const inputGainInitializedForConfigRef = useRef<VoiceInputConfig | null>(null);
   stateRef.current = state;
   callbacksRef.current = { onFinalTranscript, onError };
-  resumeEligibleRef.current = Boolean(config?.enabled) && !isLoading && !resumeBlocked;
+  resumeEligibleRef.current = Boolean(getAccessSnapshot().status?.authenticated) && Boolean(config?.enabled) && !isLoading && !resumeBlocked;
 
   useEffect(() => {
     if (!config) {
@@ -860,7 +869,7 @@ export function useVoiceInput({
   }, []);
 
   const activateVoice = useCallback(async () => {
-    if (!config?.enabled || isLoading) return;
+    if (!getAccessSnapshot().status?.authenticated || !config?.enabled || isLoading) return;
 
     const previousActivationSetup = activationSetupBarrierRef.current;
     let finishActivationSetup!: () => void;
@@ -999,16 +1008,9 @@ export function useVoiceInput({
       resources.worklet = worklet;
       resources.sink = sink;
 
-      const hasPublicUrl = Boolean(config.publicWebSocketUrl?.trim());
-      const backendPort = config.backendPort ?? Number(window.location.port);
-      if (
-        !hasPublicUrl &&
-        (!Number.isInteger(backendPort) || backendPort <= 0 || backendPort > 65535)
-      ) {
-        reportFailure(
-          generation,
-          classifyVoiceSetupError("configuration", new Error("Invalid ASR backend port")),
-        );
+      let socketUrl: string;
+      try {socketUrl = buildAsrWebSocketUrl(config, window.location, config.backendPort);} catch (error) {
+        reportFailure(generation, classifyVoiceSetupError("configuration", error));
         return;
       }
       worklet.port.onmessage = (event: MessageEvent<unknown>) => {
@@ -1051,7 +1053,7 @@ export function useVoiceInput({
         let socket: WebSocket;
         try {
           socket = new WebSocket(
-            buildAsrWebSocketUrl(config, window.location, hasPublicUrl ? 1 : backendPort),
+            socketUrl,
           );
           socket.binaryType = "arraybuffer";
         } catch (error) {
@@ -1237,7 +1239,9 @@ export function useVoiceInput({
             classifyVoiceSetupError("websocket", new Error("ASR WebSocket connection failed")),
           );
         };
-        socket.onclose = () => {
+        socket.onclose = (event) => {
+          if (generation !== generationRef.current || resources.socket !== socket) return;
+          if (event?.code === 1008) void fetchAccessStatus().catch(() => {});
           if (generation === generationRef.current && !resources.closing && resources.socket === socket) {
             reportFailure(generation, {
               code: "websocket_error",
@@ -1259,6 +1263,10 @@ export function useVoiceInput({
       finishActivationSetup();
     }
   }, [abortVoice, config, isLoading, releaseCurrent, releaseReplay, reportFailure, resumeRetainedCapture]);
+
+  useEffect(() => subscribeAccess(() => {
+    if (!getAccessSnapshot().status?.authenticated) void abortVoice();
+  }), [abortVoice]);
 
   useEffect(() => {
     mountedRef.current = true;

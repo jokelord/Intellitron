@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from 'next'
 import './globals.css'
+import AccessGate from '../components/AccessGate'
 
 export const metadata: Metadata = {
   title: 'LLM-Test | 大语言模型体验程序',
@@ -25,7 +26,7 @@ export default function RootLayout({
   return (
     <html lang="zh-CN" className="h-full overflow-hidden">
       <body className="h-full overflow-hidden bg-white dark:bg-gray-900">
-        {children}
+        <AccessGate>{children}</AccessGate>
       </body>
     </html>
   )

@@ -19,17 +19,20 @@ def _launch_with_argv_recorder(
 ) -> dict:
     scripts = tmp_path / "scripts"
     scripts.mkdir()
-    for name in ("1_A_start_sglang.sh", "_workspace_paths.sh"):
+    for name in ("1_A_start_sglang.sh", "_workspace_paths.sh", "_security_preflight.sh", "security_admin.py"):
         shutil.copy2(PROJECT_ROOT / "scripts" / name, scripts / name)
     config = tmp_path / "config"
     config.mkdir()
     (config / "config-overall.yaml").write_text("infer: config/test-config-infer.yaml\n")
     (config / "test-config-infer.yaml").write_text(
-        yaml.safe_dump({"model": {"model_path": model_path}, "sglang": sglang})
+        yaml.safe_dump({"model": {"model_path": model_path}, "sglang": {"host":"127.0.0.1", "port":39001, **sglang}})
     )
     activate = tmp_path / ".sglang" / "bin" / "activate"
     activate.parent.mkdir(parents=True)
     activate.write_text(":\n")
+    python = activate.parent / "python"
+    python.write_text(f'#!/bin/sh\nexec {sys.executable} "$@"\n')
+    python.chmod(0o755)
     fake_package = tmp_path / "sglang"
     fake_package.mkdir()
     (fake_package / "__init__.py").write_text("")
@@ -50,7 +53,7 @@ def _launch_with_argv_recorder(
     env.pop("SGLANG_EXTERNAL_MODEL_PACKAGE", None)
     env.update(
         PATH=f"{Path(sys.executable).parent}:{env.get('PATH', '')}",
-        PYTHONPATH=str(tmp_path),
+        PYTHONPATH=os.pathsep.join((str(tmp_path),str(PROJECT_ROOT))),
         SGLANG_TEST_ARGV=str(argv_file),
         SGLANG_COMPILE_CACHE_BASE=str(tmp_path / "cache"),
         LLM_DEPLOYMENT_FLASHINFER_PREFILL_UNIFORM_Q_LEN_COMPAT="1",
@@ -86,7 +89,7 @@ def test_launcher_passes_eagle_replayssm_options_from_yaml(tmp_path: Path):
     )
 
     assert argv["argv"] == [
-        "--model-path", "/fake/model",
+        "--model-path", "/fake/model", "--host", "127.0.0.1", "--port", "39001",
         "--speculative-algorithm", "EAGLE",
         "--speculative-num-steps", "3",
         "--speculative-eagle-topk", "1",
@@ -103,7 +106,7 @@ def test_launcher_passes_eagle_replayssm_options_from_yaml(tmp_path: Path):
 }])
 def test_launcher_omits_unconfigured_or_disabled_speculation(tmp_path: Path, sglang: dict):
     payload = _launch_with_argv_recorder(tmp_path, sglang)
-    assert payload["argv"] == ["--model-path", "/fake/model"]
+    assert payload["argv"] == ["--model-path", "/fake/model", "--host", "127.0.0.1", "--port", "39001"]
     assert payload["external_model_package"] is None
 
 

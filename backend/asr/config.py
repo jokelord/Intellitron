@@ -2,13 +2,9 @@
 
 from __future__ import annotations
 
-import ipaddress
 import json
 import math
 import os
-import shutil
-import ssl
-import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -27,7 +23,6 @@ from pydantic import (
 
 
 EXPECTED_ASR_ARCHITECTURE = "Qwen3ASRForConditionalGeneration"
-TLS_REGENERATE_GUIDANCE = "bash scripts/generate_asr_tls_cert.sh --force"
 
 
 def _gain_step_aligned(value: float, minimum: float, step: float) -> bool:
@@ -347,163 +342,8 @@ class RuntimeConfig(StrictModel):
 
 
 class BrowserSecurityConfig(StrictModel):
-    https_enabled: bool
+    """Browser capability only; TLS belongs exclusively to security.tls."""
     require_secure_context_for_voice: bool
-    ca_certificate_path: str = Field(min_length=1)
-    certificate_path: str = Field(min_length=1)
-    private_key_path: str = Field(min_length=1)
-    subject_alt_names: list[str] = Field(min_length=1)
-
-    @model_validator(mode="after")
-    def validate_subject_alt_names(self) -> "BrowserSecurityConfig":
-        for value in self.subject_alt_names:
-            normalized = value.strip()
-            if not normalized:
-                raise ValueError("browser_security.subject_alt_names cannot be empty")
-            try:
-                ipaddress.ip_address(normalized)
-            except ValueError:
-                if "." not in normalized and normalized != "localhost":
-                    raise ValueError(
-                        f"invalid browser_security subject alternative name: {value}"
-                    )
-        return self
-
-    @model_validator(mode="after")
-    def validate_https_files(self, info: ValidationInfo) -> "BrowserSecurityConfig":
-        if not self.https_enabled:
-            return self
-        context = info.context or {}
-        project_root = Path(context.get("project_root", Path.cwd())).expanduser()
-        resolved_paths = {}
-        for field_name in (
-            "ca_certificate_path",
-            "certificate_path",
-            "private_key_path",
-        ):
-            resolved = _resolve_path(project_root, getattr(self, field_name))
-            _require_readable_file(resolved, f"browser_security.{field_name}")
-            resolved_paths[field_name] = resolved
-
-        certificate_path = resolved_paths["certificate_path"]
-        try:
-            decoded = ssl._ssl._test_decode_cert(str(certificate_path))
-        except (OSError, ValueError, ssl.SSLError) as exc:
-            raise ValueError(
-                f"browser_security.certificate_path cannot be decoded: "
-                f"{certificate_path}: {exc}. Regenerate it with: "
-                + TLS_REGENERATE_GUIDANCE
-            ) from exc
-
-        openssl = shutil.which("openssl")
-        if openssl is None:
-            raise ValueError(
-                "browser_security HTTPS trust validation requires openssl. "
-                f"Install openssl and regenerate with: {TLS_REGENERATE_GUIDANCE}"
-            )
-
-        def run_openssl(arguments: list[str]) -> subprocess.CompletedProcess[bytes]:
-            try:
-                return subprocess.run(
-                    [openssl, *arguments],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    check=False,
-                    timeout=10,
-                )
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                raise ValueError(
-                    "browser_security HTTPS trust validation could not run. "
-                    f"Regenerate with: {TLS_REGENERATE_GUIDANCE}"
-                ) from exc
-
-        ca_certificate_path = resolved_paths["ca_certificate_path"]
-        verify_result = run_openssl(
-            [
-                "verify",
-                "-trusted",
-                str(ca_certificate_path),
-                "-purpose",
-                "sslserver",
-                str(certificate_path),
-            ]
-        )
-        if verify_result.returncode != 0:
-            raise ValueError(
-                "browser_security server certificate does not verify against "
-                "configured CA. Regenerate with: "
-                + TLS_REGENERATE_GUIDANCE
-            )
-
-        private_key_path = resolved_paths["private_key_path"]
-        certificate_public_key = run_openssl(
-            ["x509", "-in", str(certificate_path), "-pubkey", "-noout"]
-        )
-        private_public_key = run_openssl(
-            ["pkey", "-in", str(private_key_path), "-pubout"]
-        )
-        if (
-            certificate_public_key.returncode != 0
-            or private_public_key.returncode != 0
-            or certificate_public_key.stdout != private_public_key.stdout
-        ):
-            raise ValueError(
-                "browser_security private key does not match server certificate. "
-                "Regenerate with: "
-                + TLS_REGENERATE_GUIDANCE
-            )
-
-        actual_sans = set()
-        for kind, value in decoded.get("subjectAltName", ()):
-            if kind == "DNS":
-                actual_sans.add(("DNS", value.lower()))
-            elif kind == "IP Address":
-                try:
-                    actual_sans.add(("IP", str(ipaddress.ip_address(value))))
-                except ValueError:
-                    continue
-
-        expected_sans = set()
-        for value in self.subject_alt_names:
-            normalized = value.strip()
-            try:
-                expected_sans.add(("IP", str(ipaddress.ip_address(normalized))))
-            except ValueError:
-                expected_sans.add(("DNS", normalized.lower()))
-        required_internal_sans = {("DNS", "localhost"), ("IP", "127.0.0.1")}
-        missing_internal = sorted(required_internal_sans - expected_sans)
-        if missing_internal:
-            formatted = ", ".join(
-                f"{kind}:{value}" for kind, value in missing_internal
-            )
-            raise ValueError(
-                "browser_security.subject_alt_names must include internal backend "
-                f"health and Next proxy names: {formatted}. Regenerate it with: "
-                + TLS_REGENERATE_GUIDANCE
-            )
-        missing = sorted(expected_sans - actual_sans)
-        unexpected = sorted(actual_sans - expected_sans)
-        if missing or unexpected:
-            differences = []
-            if missing:
-                differences.append(
-                    "missing configured SANs: "
-                    + ", ".join(f"{kind}:{value}" for kind, value in missing)
-                )
-            if unexpected:
-                differences.append(
-                    "unexpected SANs: "
-                    + ", ".join(f"{kind}:{value}" for kind, value in unexpected)
-                )
-            raise ValueError(
-                "browser_security.certificate_path SANs must exactly match "
-                "browser_security.subject_alt_names with DNS/IP kinds; "
-                + "; ".join(differences)
-                + ". Regenerate it with: "
-                + TLS_REGENERATE_GUIDANCE
-            )
-        return self
 
 
 class ObservabilityConfig(StrictModel):
@@ -542,15 +382,6 @@ class AsrConfig(StrictModel):
             raise ValueError(
                 "transport.max_binary_frame_bytes must be at least "
                 f"audio.frame_samples * 4 ({required_frame_bytes})"
-            )
-        if (
-            self.browser_security.https_enabled
-            and self.transport.public_websocket_url
-            and urlparse(self.transport.public_websocket_url).scheme != "wss"
-        ):
-            raise ValueError(
-                "transport.public_websocket_url must use wss when "
-                "browser_security.https_enabled is true"
             )
         if self.runtime.asr_worker_concurrency > self.sglang.max_running_requests:
             raise ValueError(

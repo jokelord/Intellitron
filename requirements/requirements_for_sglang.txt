@@ -19,12 +19,15 @@
 
 # 用户备忘：sglang 0.5.18 之后 升级了 pytorch 版本至 torch 2.13.0，并且统一了多个依赖的编译缓存文件路径——估计与我们 `scripts/1_A_start_sglang.sh` 中设定的不一致。要求：以更新后的官方路径为准。
 
-# 配置文件解析
+# 配置文件解析；远程访问安全模块复用 PyYAML 读取安全配置与用户密码簿。
 PyYAML>=6.0
 
-# Web 框架
+# Web 框架；远程访问安全接口与帐号校验复用现有 FastAPI、Pydantic。
 fastapi>=0.104.0
-uvicorn[standard]>=0.24.0
+# 安全网关 WebSocket 回归使用 websockets-sansio，要求 Uvicorn 0.35.0 起支持。
+uvicorn[standard]>=0.35.0
+# 安全网关回归显式使用异步 WebSocket 客户端及 proxy=None，避免依赖传递安装。
+websockets>=15.0
 pydantic>=2.5.0
 
 # 异步支持

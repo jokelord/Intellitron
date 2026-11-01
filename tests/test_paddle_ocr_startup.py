@@ -26,8 +26,8 @@ REQUIREMENTS_LOCK = PROJECT_ROOT / "requirements/paddle-ocr/requirements.lock"
 MODEL_MANIFEST = PROJECT_ROOT / "config/paddleocr-vl-thor-model-manifest.json"
 PHOTO_FIXTURE = PROJECT_ROOT / "tests/fixtures/paddleocr/doc_test_rotated.jpg"
 PREFLIGHT_PATH = PROJECT_ROOT / "scripts/paddle_ocr_preflight.py"
-START_SCRIPT = PROJECT_ROOT / "scripts/2b_start_OCR_LM.sh"
-BACKEND_START_SCRIPT = PROJECT_ROOT / "scripts/3_start_backend.sh"
+START_SCRIPT = PROJECT_ROOT / "scripts/2_optional_B_start_OCR_LM_with_transformer.sh"
+BACKEND_START_SCRIPT = PROJECT_ROOT / "scripts/4_start_backend.sh"
 WORKSPACE_HELPERS = PROJECT_ROOT / "scripts/_workspace_paths.sh"
 EXPECTED_MODEL_IDENTITIES = {
     "LayoutDetection": (
@@ -293,6 +293,30 @@ def test_start_script_is_loopback_non_destructive_and_does_not_install() -> None
     subprocess.run(["bash", "-n", START_SCRIPT], check=True)
 
 
+def _provision_launcher_policy(project: Path) -> None:
+    from backend.security.config import load_security_config
+    from backend.security.tls import init_ca, issue_server
+    from scripts.security_admin import initialize_private_files
+    import shutil
+    for name in ("_security_preflight.sh", "security_admin.py"):
+        shutil.copy2(PROJECT_ROOT / "scripts" / name, project / "scripts" / name)
+    bin_path = project / ".sglang/bin"
+    bin_path.mkdir(parents=True, exist_ok=True)
+    python = bin_path / "python"
+    python.write_text(f'#!/bin/sh\nexec {sys.executable} "$@"\n')
+    python.chmod(0o755)
+    config = project / "config"
+    shutil.copy2(PROJECT_ROOT / "config/config-security.yaml", config / "security.yaml")
+    (config / "config-overall.yaml").write_text("security: config/security.yaml\nserver: config/security-server.yaml\ninfer: config/security-infer.yaml\nasr: config/security-asr.yaml\nvision: config/security-vision.yaml\n")
+    (config / "security-server.yaml").write_text("server: {host: 127.0.0.1, port: 18090, workers: 1}\nfrontend: {host: 127.0.0.1, dev_port: 13000, api_base_url: /api/backend}\n")
+    for name in ("infer", "asr", "vision"):
+        (config / f"security-{name}.yaml").write_text("{}\n")
+    policy = load_security_config(config / "config-overall.yaml", project)
+    initialize_private_files(policy)
+    init_ca(policy)
+    issue_server(policy)
+
+
 def _write_fake_launcher_project(tmp_path: Path) -> Path:
     project = tmp_path / "project"
     scripts = project / "scripts"
@@ -303,9 +327,10 @@ def _write_fake_launcher_project(tmp_path: Path) -> Path:
     (project / "config/paddleocr-vl-thor.yaml").write_text(
         "pipeline_name: PaddleOCR-VL-1.6\n"
     )
-    launcher = scripts / "2b_start_OCR_LM.sh"
+    launcher = scripts / "2_optional_B_start_OCR_LM_with_transformer.sh"
     launcher.write_text(START_SCRIPT.read_text())
     (scripts / "_workspace_paths.sh").write_text(WORKSPACE_HELPERS.read_text())
+    _provision_launcher_policy(project)
     os.symlink(sys.executable, ocr_bin / "python")
     (ocr_bin / "activate").write_text("")
     (scripts / "paddle_ocr_preflight.py").write_text(
@@ -350,6 +375,8 @@ while running:
 def _fake_launcher_env(tmp_path: Path, lock_path: Path, port: int) -> dict[str, str]:
     return {
         **os.environ,
+        "PYTHONPATH": str(PROJECT_ROOT),
+        "LLM_OVERALL_CONFIG": str(tmp_path / "project/config/config-overall.yaml"),
         "OCR_PORT": str(port),
         "OCR_READINESS_TIMEOUT": "3",
         "OCR_SHUTDOWN_TIMEOUT": "3",
@@ -491,7 +518,7 @@ def test_backend_script_probes_but_never_owns_ocr_service() -> None:
     text = BACKEND_START_SCRIPT.read_text()
     expected_warning = (
         'echo "WARNING: PaddleOCR-VL is unavailable at ${OCR_SERVICE_URL}. '
-        'Start it with: bash scripts/2b_start_OCR_LM.sh"'
+        'Start it with: bash scripts/2_optional_B_start_OCR_LM_with_transformer.sh or bash scripts/2_optional_A_start_OCR_LM_with_SGLang_backend.sh"'
     )
     stale_warning = (
         'echo "WARNING: PaddleOCR-VL is unavailable at ${OCR_SERVICE_URL}. '
@@ -519,8 +546,9 @@ def test_two_launchers_do_not_reuse_child_being_stopped(tmp_path: Path) -> None:
     (project / "config/paddleocr-vl-thor.yaml").write_text(
         "pipeline_name: PaddleOCR-VL-1.6\n"
     )
-    (scripts / "2b_start_OCR_LM.sh").write_text(START_SCRIPT.read_text())
+    (scripts / "2_optional_B_start_OCR_LM_with_transformer.sh").write_text(START_SCRIPT.read_text())
     (scripts / "_workspace_paths.sh").write_text(WORKSPACE_HELPERS.read_text())
+    _provision_launcher_policy(project)
     os.symlink(sys.executable, ocr_bin / "python")
     (ocr_bin / "activate").write_text("")
 
@@ -591,6 +619,8 @@ server.close()
     reuse_marker = tmp_path / "reuse-called"
     env = {
         **os.environ,
+        "PYTHONPATH": str(PROJECT_ROOT),
+        "LLM_OVERALL_CONFIG": str(tmp_path / "project/config/config-overall.yaml"),
         "OCR_PORT": str(port),
         "OCR_EXIT_AFTER_CANARY": "1",
         "OCR_READINESS_TIMEOUT": "10",
@@ -606,7 +636,7 @@ server.close()
         "FAKE_REUSE_MARKER": str(reuse_marker),
     }
     first = subprocess.Popen(
-        ["bash", scripts / "2b_start_OCR_LM.sh"],
+        ["bash", scripts / "2_optional_B_start_OCR_LM_with_transformer.sh"],
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -618,7 +648,7 @@ server.close()
     assert term_marker.exists(), first.communicate(timeout=5)
 
     second = subprocess.run(
-        ["bash", scripts / "2b_start_OCR_LM.sh"],
+        ["bash", scripts / "2_optional_B_start_OCR_LM_with_transformer.sh"],
         env=env,
         capture_output=True,
         text=True,

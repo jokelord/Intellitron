@@ -66,7 +66,7 @@ def test_config_loader_rejects_yaml_bool_for_ocr_max_new_tokens(
         ConfigLoader(overall).load()
 
 
-def test_config_endpoint_uses_active_backend_context_and_safe_max_tokens(monkeypatch):
+def test_config_endpoint_uses_active_backend_context_and_safe_max_tokens(monkeypatch, access_security):
     class FakeService:
         active_backend = "vllm"
         is_ready = True
@@ -82,7 +82,7 @@ def test_config_endpoint_uses_active_backend_context_and_safe_max_tokens(monkeyp
     monkeypatch.setattr("backend.main.reload_config", lambda: replacement)
     monkeypatch.setattr("backend.main.get_llm_service", lambda: FakeService())
 
-    client = TestClient(app)
+    client = access_security.client(app)
     response = client.get("/config")
 
     assert response.status_code == 200
@@ -91,7 +91,7 @@ def test_config_endpoint_uses_active_backend_context_and_safe_max_tokens(monkeyp
     assert data["inference"]["max_tokens"] == 160000
 
 
-def test_config_endpoint_exposes_frontend_stream_idle_timeouts(monkeypatch):
+def test_config_endpoint_exposes_frontend_stream_idle_timeouts(monkeypatch, access_security):
     class FakeService:
         active_backend = "sglang"
         is_ready = True
@@ -110,7 +110,7 @@ def test_config_endpoint_exposes_frontend_stream_idle_timeouts(monkeypatch):
     monkeypatch.setattr("backend.main.reload_config", lambda: replacement)
     monkeypatch.setattr("backend.main.get_llm_service", lambda: FakeService())
 
-    client = TestClient(app)
+    client = access_security.client(app)
     response = client.get("/config")
 
     assert response.status_code == 200
@@ -152,7 +152,7 @@ async def test_config_endpoint_exposes_cycle_scheduled_track_defaults(monkeypatc
     assert cycle["default_scheduled_messages"] == []
 
 
-def test_config_endpoint_exposes_runtime_time_context_flag(monkeypatch):
+def test_config_endpoint_exposes_runtime_time_context_flag(monkeypatch, access_security):
     class FakeService:
         active_backend = "sglang"
         is_ready = True
@@ -167,14 +167,14 @@ def test_config_endpoint_exposes_runtime_time_context_flag(monkeypatch):
     monkeypatch.setattr("backend.main.reload_config", lambda: replacement)
     monkeypatch.setattr("backend.main.get_llm_service", lambda: FakeService())
 
-    client = TestClient(app)
+    client = access_security.client(app)
     response = client.get("/config")
 
     assert response.status_code == 200
     assert response.json()["runtime_prompts"]["enable_runtime_time_context"] is True
 
 
-def test_config_endpoint_exposes_backend_validated_bubble_character_limit(monkeypatch):
+def test_config_endpoint_exposes_backend_validated_bubble_character_limit(monkeypatch, access_security):
     class FakeService:
         active_backend = "sglang"
         is_ready = True
@@ -190,7 +190,7 @@ def test_config_endpoint_exposes_backend_validated_bubble_character_limit(monkey
     monkeypatch.setattr("backend.main.reload_config", lambda: replacement)
     monkeypatch.setattr("backend.main.get_llm_service", lambda: FakeService())
 
-    response = TestClient(app).get("/config")
+    response = access_security.client(app).get("/config")
 
     assert response.status_code == 200
     assert response.json()["webUI"]["content"] == {

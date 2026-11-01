@@ -137,6 +137,8 @@ LLM_BACKEND=vllm bash scripts/4_start_backend.sh
 
 ### 3. 按需启动辅助服务、后端和前端
 
+回环 SGLang / vLLM / ASR / OCR 及 Next upstream 可先独立启动，组件校验不依赖 Web 凭据、证书或其他可选服务。启用 Web backend / HTTPS 网关前，再按 [局域网准入与 HTTPS 运维](docs/lan-access-security.md) 核实 LAN、准备私有凭据 / 证书并向客户端带外安装 CA 信任。白名单默认空；backend / gateway 未准备安全材料仍拒绝启动。
+
 ```bash
 # 可选：OCR 服务，按部署方式选择其一
 bash scripts/2_optional_A_start_OCR_LM_with_SGLang_backend.sh
@@ -150,22 +152,25 @@ bash scripts/4_start_backend.sh
 
 # Next.js 前端
 bash scripts/5_start_frontend.sh
+
+# 唯一 LAN HTTPS / WSS 入口（需要已提供 Nginx）
+bash scripts/6_start_gateway.sh
 ```
 
 `2_optional_A` 和 `2_optional_B` 是两种 OCR 路径，按需选择，不需要同时开启。ASR 是否启用、模型路径和端口由 `config/config-asr.yaml` 决定。后端启动脚本还会复用已有的 SearXNG；没有可用实例且 Docker 可用时，会尝试按项目配置启动它。
 
-前端要求 Node.js `>=18.17.0`。`5_start_frontend.sh` 会读取前端端口和后端 API 地址；缺少 `node_modules` 时会复用共享依赖或执行 `npm install`。
+前端要求 Node.js `>=18.17.0`，依赖需提前显式安装。`5_start_frontend.sh` 默认构建并启动回环绑定的 Next 生产服务；`FRONTEND_MODE=development` 仅供管理员本机开发。浏览器通过同源网关访问 HTTP / SSE / ASR WebSocket。
 
 ### 基本验证
 
 ```bash
-curl http://localhost:8090/health
+curl http://127.0.0.1:8090/internal/healthz
 ```
 
-前端默认地址：
+样例 LAN 入口（部署前核实地址，客户端须信任服务器 CA）：
 
-- Text：`http://localhost:3000/`
-- Vision：`http://localhost:3000/vision`
+- Text：`https://192.168.1.88:8443/`
+- Vision：`https://192.168.1.88:8443/vision`
 
 ## Agent 模式的基础工具
 
@@ -202,7 +207,8 @@ curl http://localhost:8090/health
 | `config/config-misc.yaml` | `/compact`、运行时提示、调试/日志、平台设置和 Cycle 默认序列。 |
 | `config/config-agent-operation.yaml` | Agent 总开关/入口/profile/并发限制、文档读取限制、MCP、SearXNG/web 抓取。 |
 | `config/config-agent-prompts.yaml` | `coordinator_1`、`coordinator_2`、`manager_agent`、`basic_agent` 等 profile 的 system prompt、路由/调度约定、VLM 说明和 compact prompt 模板。 |
-| `config/config-asr.yaml` | 浏览器音频格式、录音分段、Silero VAD、Qwen3-ASR SGLang 服务、转写策略、Dictation Magic Send 和浏览器 HTTPS 安全要求。 |
+| `config/config-asr.yaml` | 浏览器音频格式、录音分段、Silero VAD、Qwen3-ASR SGLang 服务、转写策略、Dictation Magic Send 与语音安全上下文要求。 |
+| `config/config-security.yaml` | 唯一局域网入口、精确 IP 白名单、私有密码簿 / canonical 哈希凭据路径、登录 / Cookie 会话预算与共享服务器 TLS。 |
 | `config/config-vision.yaml` | 图片上传格式/大小/预处理缩放、摄像头初始化与拍照参数，以及 Vision Automation 的采集、压缩、超时和重试限制。 |
 
 相关 OCR pipeline 配置由 `config/config-server.yaml` 再引用，包括 `config/paddleocr-vl-thor.yaml`、`config/paddleocr-vl-thor-sglang.yaml` 和模型 manifest。

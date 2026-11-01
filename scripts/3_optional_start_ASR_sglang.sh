@@ -5,9 +5,11 @@ set -euo pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 source "$PROJECT_ROOT/scripts/_workspace_paths.sh"
+source "$PROJECT_ROOT/scripts/_security_preflight.sh"
+security_preflight asr || exit 1
 SHARED_SGLANG_ACTIVATE="$(get_shared_sglang_activate "$PROJECT_ROOT")"
 SHARED_SGLANG_PYTHON="$(get_shared_sglang_python "$PROJECT_ROOT")"
-YAML_OVERALL="$PROJECT_ROOT/config/config-overall.yaml"
+YAML_OVERALL="$LLM_OVERALL_CONFIG"
 
 if [ ! -f "$YAML_OVERALL" ]; then
     echo "ASR overall config not found: $YAML_OVERALL"

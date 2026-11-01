@@ -14,8 +14,8 @@ const nextConfig = {
 
   // 环境变量
   env: {
-    // 后端 API 地址（可通过环境变量覆盖）
-    NEXT_PUBLIC_API_BASE_URL: process.env.NEXT_PUBLIC_API_BASE_URL || 'http://localhost:8090',
+    // 浏览器仅访问同源安全网关；不支持直连后端。
+    NEXT_PUBLIC_API_BASE_URL: process.env.NEXT_PUBLIC_API_BASE_URL || '/api/backend',
   },
 
   ...(allowedDevOrigins.length > 0 ? { allowedDevOrigins } : {}),

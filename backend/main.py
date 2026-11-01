@@ -22,6 +22,7 @@ from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from ipaddress import ip_address
 
 import httpx
 from packaging.version import InvalidVersion, Version
@@ -33,10 +34,14 @@ if str(project_root) not in sys.path:
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 
 from backend.api import chat_router
+from backend.api.auth import router as auth_router
+from backend.security.middleware import AccessSecurityMiddleware
+from backend.security.sessions import AccessSecurityRuntime
+from backend.security.config import resolve_overall_config_path
+from backend.security.deployment import effective_backend_workers, validate_effective_deployment
 from backend.api.chat_session_store import ChatSessionStore, chat_session_registry
 from backend.api.agent import router as agent_router
 from backend.api.compact import router as compact_router
@@ -107,6 +112,40 @@ async def lifespan(app: FastAPI):
 
     启动时初始化 LLM 服务，关闭时释放资源。
     """
+    # Fail before initializing any inference, hardware, timer or producer.
+    # Explicitly injected runtimes are genuine typed snapshots, also used by
+    # embedders/tests; there is no environment-based authorization bypass.
+    injected_security = getattr(app.state, "access_security_runtime", None)
+    if injected_security is not None and not isinstance(injected_security, AccessSecurityRuntime):
+        raise ValueError("access security runtime must be a genuine AccessSecurityRuntime")
+    if injected_security is None and config.security is None:
+        raise ValueError("overall security policy is required for backend startup")
+    if config.server.api_key is not None:
+        raise ValueError("server.api_key is deprecated; migrate to security policy")
+    for host in (config.server.host, os.environ.get("BACKEND_HOST_OVERRIDE", config.server.host)):
+        try:
+            address = ip_address(host)
+        except ValueError:
+            raise ValueError("backend must bind literal IPv4 loopback") from None
+        if address.version != 4 or not address.is_loopback:
+            raise ValueError("backend must bind literal IPv4 loopback")
+    workers = effective_backend_workers(config.server.workers, environ=os.environ, argv=sys.argv)
+    if injected_security is None:
+        # Direct backend.main / uvicorn launches use the same selected policy
+        # and effective deployment checks as the supported thin launchers.
+        deployment = validate_effective_deployment(
+            config.security,
+            overall_path=resolve_overall_config_path(None, PROJECT_ROOT),
+            project_root=PROJECT_ROOT,
+            environ=os.environ,
+            argv=sys.argv,
+        )
+        app.state.access_security_runtime = AccessSecurityRuntime.from_config(
+            config.security, local_frontend_port=deployment.frontend_port,
+            local_backend_port=deployment.backend_port, allow_local_only=True,
+        )
+        if not app.state.access_security_runtime.gateway_ready:
+            logger.warning("LAN gateway security materials are not ready; only validated local access is available. Gateway requests remain disabled.")
     if not isinstance(
         getattr(app.state, "session_hub_runtime", None),
         SessionHubRuntime,
@@ -117,7 +156,7 @@ async def lifespan(app: FastAPI):
         chat_store = chat_session_registry()
         app.state.chat_session_store = chat_store
     chat_store.bind_runtime(app.state.session_hub_runtime)
-    _validate_ocr_worker_count(config.ocr, config.server.workers)
+    _validate_ocr_worker_count(config.ocr, workers, {})
     app.state.request_lifecycle_registry = RequestLifecycleRegistry(
         ttl_seconds=config.vision_automation.request_status_ttl_seconds,
     )
@@ -380,24 +419,14 @@ app.state.session_hub_runtime = session_hub_runtime
 app.state.chat_session_store = chat_session_registry()
 app.state.chat_session_store.bind_runtime(session_hub_runtime)
 
-# 配置 CORS
-cors_origins = config.server.cors_origins
-if cors_origins == "*":
-    allow_origins = ["*"]
-else:
-    allow_origins = [origin.strip() for origin in cors_origins.split(",")]
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=allow_origins,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# Browser access is same-origin through the HTTPS gateway; no wildcard CORS.
 app.add_middleware(
     VisionRequestBodyLimitMiddleware,
     max_body_bytes=config.vision_automation.max_request_body_bytes,
 )
+# Last added is outermost: admission precedes body parsing and every route.
+app.add_middleware(AccessSecurityMiddleware)
+
 
 
 # ============================================================
@@ -451,6 +480,7 @@ async def global_exception_handler(request: Request, exc: Exception):
 # ============================================================
 
 # 注册聊天 API 路由
+app.include_router(auth_router)
 app.include_router(chat_router)
 app.include_router(request_status_router)
 app.include_router(session_hub_router)
@@ -753,6 +783,12 @@ def get_ocr_health_diagnostics(ocr_config, resource_guard, *, probe=probe_ocr_en
     return diagnostics
 
 
+@app.api_route("/internal/healthz", methods=["GET", "HEAD"], include_in_schema=False)
+async def internal_healthz():
+    """Minimal local liveness; middleware rejects proxy context and nonlocal peers."""
+    return {"status": "ok"}
+
+
 @app.get("/health", tags=["health"])
 async def health_check():
     """
@@ -851,6 +887,7 @@ def _is_external_or_web_path(value: str) -> bool:
         or normalized.startswith("data:")
         or normalized.startswith("blob:")
         or value.strip().startswith("/v1/")
+        or value.strip().startswith("/api/backend/")
     )
 
 
@@ -858,26 +895,26 @@ def _resolve_web_ui_asset_path(value: object) -> Path | None:
     if not isinstance(value, str):
         return None
     trimmed = value.strip()
-    if not trimmed or _is_external_or_web_path(trimmed):
+    if not trimmed or "\0" in trimmed or _is_external_or_web_path(trimmed):
         return None
 
     path = Path(trimmed).expanduser()
     if path.is_absolute():
         resolved = path.resolve()
-        return resolved if resolved.exists() else None
+        return resolved if resolved.is_file() else None
 
     candidate = (PROJECT_ROOT / path).resolve()
-    if candidate.exists():
+    if candidate.is_file():
         return candidate
     public_candidate = (PROJECT_ROOT / "frontend" / "public" / path).resolve()
-    return public_candidate if public_candidate.exists() else None
+    return public_candidate if public_candidate.is_file() else None
 
 
-def _web_ui_asset_registry() -> dict[str, Path]:
+def _web_ui_asset_registry(current_config) -> dict[str, Path]:
     paths = [
-        config.web_ui.message_avatar.get("user_image_path"),
-        config.web_ui.message_avatar.get("assistant_image_path"),
-        config.web_ui.vision_welcome.get("icon_image_path"),
+        current_config.web_ui.message_avatar.get("user_image_path"),
+        current_config.web_ui.message_avatar.get("assistant_image_path"),
+        current_config.web_ui.vision_welcome.get("icon_image_path"),
     ]
     registry: dict[str, Path] = {}
     for value in paths:
@@ -887,21 +924,45 @@ def _web_ui_asset_registry() -> dict[str, Path]:
     return registry
 
 
-def _web_ui_asset_url(value: object) -> object:
-    path = _resolve_web_ui_asset_path(value)
-    if path is None:
+def _web_ui_asset_url(value: object, registry: dict[str, Path]) -> object:
+    if not isinstance(value, str) or not value.strip() or _is_external_or_web_path(value):
         return value
-    return f"/v1/webui/assets/{_web_ui_asset_id(path)}"
+    path = _resolve_web_ui_asset_path(value)
+    if path is not None:
+        asset_id = _web_ui_asset_id(path)
+        return f"/v1/webui/assets/{asset_id}" if registry.get(asset_id) == path else None
+    # Public-relative and root-relative browser URLs are valid only when they
+    # name real public assets; missing filesystem refs never fall back raw.
+    trimmed = value.strip()
+    public_url = "/" + trimmed[len("public/"):] if trimmed.startswith("public/") else trimmed
+    if public_url.startswith("/"):
+        from urllib.parse import unquote, urlsplit
+        url_path = unquote(urlsplit(public_url).path)
+        if "\0" in url_path or "\\" in url_path:
+            return None
+        public_root = (PROJECT_ROOT / "frontend" / "public").resolve()
+        public_path = (public_root / url_path.lstrip("/")).resolve()
+        if public_path.is_relative_to(public_root) and public_path.is_file():
+            return public_url if trimmed.startswith("public/") else value
+    return None
 
 
 def _serialize_web_ui_components(current_config) -> dict:
+    registry = _web_ui_asset_registry(current_config)
+    avatars = dict(current_config.web_ui.message_avatar)
+    welcome = dict(current_config.web_ui.vision_welcome)
+    for key in ("user_image_path", "assistant_image_path"):
+        if key in avatars:
+            avatars[key] = _web_ui_asset_url(avatars[key], registry)
+    if "icon_image_path" in welcome:
+        welcome["icon_image_path"] = _web_ui_asset_url(welcome["icon_image_path"], registry)
     return {
         "input_bar": current_config.web_ui.input_bar,
         "action_buttons": current_config.web_ui.action_buttons,
         "mermaid": current_config.web_ui.mermaid,
         "page_header": current_config.web_ui.page_header,
-        "message_avatar": current_config.web_ui.message_avatar,
-        "vision_welcome": current_config.web_ui.vision_welcome,
+        "message_avatar": avatars,
+        "vision_welcome": welcome,
         "agent_steps": current_config.web_ui.agent_steps,
         "message_templates": {
             "items": current_config.web_ui.message_templates,
@@ -911,7 +972,9 @@ def _serialize_web_ui_components(current_config) -> dict:
 
 @app.get("/v1/webui/assets/{asset_id}", tags=["config"])
 async def get_web_ui_asset(asset_id: str):
-    path = _web_ui_asset_registry().get(asset_id)
+    # Match /config's current ordinary configuration, rather than the import-time
+    # snapshot. A file removed from the configured image fields is no longer served.
+    path = _web_ui_asset_registry(reload_config()).get(asset_id)
     if path is None or not path.is_file():
         raise HTTPException(status_code=404, detail="Web UI asset not found")
     return FileResponse(path)
@@ -1058,7 +1121,8 @@ async def get_current_config():
         },
         "server": {
             "host": current_config.server.host,
-            "port": current_config.server.port,
+            "port": getattr(getattr(app.state, "access_security_runtime", None),
+                            "local_backend_port", None) or current_config.server.port,
         },
         "frontend": {
             "dev_port": current_config.frontend.dev_port,
@@ -1154,7 +1218,8 @@ def main():
     """
     import uvicorn
 
-    _validate_ocr_worker_count(config.ocr, config.server.workers)
+    workers = effective_backend_workers(config.server.workers, environ=os.environ, argv=sys.argv)
+    _validate_ocr_worker_count(config.ocr, workers, {})
     logger.info(f"启动服务器: {config.server.host}:{config.server.port}")
 
     uvicorn.run(
@@ -1162,6 +1227,7 @@ def main():
         host=config.server.host,
         port=config.server.port,
         workers=config.server.workers,
+        proxy_headers=False,  # Preserve the real ASGI peer for the gateway trust check.
         reload=False,  # 生产模式禁用自动重载
         log_level=config.logging.level.lower(),
     )

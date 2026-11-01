@@ -37,11 +37,11 @@ def _patch_compact_orchestrator(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_compact_started_event_flattens_trigger_and_mode_to_top_level(monkeypatch):
+async def test_compact_started_event_flattens_trigger_and_mode_to_top_level(monkeypatch, access_security):
     _patch_compact_orchestrator(monkeypatch)
     from backend.main import app
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url=access_security.base_url, headers=access_security.headers) as client:
         body = {
             "mode": "chat",
             "messages": [{"role": "user", "content": "old"}],
@@ -75,11 +75,11 @@ async def test_compact_started_event_flattens_trigger_and_mode_to_top_level(monk
 
 
 @pytest.mark.asyncio
-async def test_compact_completed_event_flattens_metadata_to_top_level(monkeypatch):
+async def test_compact_completed_event_flattens_metadata_to_top_level(monkeypatch, access_security):
     _patch_compact_orchestrator(monkeypatch)
     from backend.main import app
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url=access_security.base_url, headers=access_security.headers) as client:
         body = {
             "mode": "chat",
             # v2 builder requires body_messages[0].role == "system" (spec §5.2).

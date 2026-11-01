@@ -1,3 +1,4 @@
+import {getAccessSnapshot, subscribeAccess} from "../access-security.ts";
 export interface CameraDeviceDescriptor {
   deviceId: string;
   label: string;
@@ -293,9 +294,11 @@ export class MediaSourceRegistry {
           }
           entry.owners.add(ownerId);
         } finally {
-          const remaining = (this.pendingConsumers.get(sourceKey) ?? 1) - 1;
-          if (remaining === 0) this.pendingConsumers.delete(sourceKey);
-          else this.pendingConsumers.set(sourceKey, remaining);
+          if (lifecycleGeneration === this.lifecycleGeneration) {
+            const remaining = (this.pendingConsumers.get(sourceKey) ?? 1) - 1;
+            if (remaining === 0) this.pendingConsumers.delete(sourceKey);
+            else this.pendingConsumers.set(sourceKey, remaining);
+          }
         }
       }
       if (signal?.aborted || !attempt.valid) {
@@ -363,7 +366,7 @@ export class MediaSourceRegistry {
       release: () => {
         if (released) return;
         released = true;
-        this.releaseSource(sourceKey, ownerId);
+        if (this.streams.get(sourceKey) === entry) this.releaseSource(sourceKey, ownerId);
       },
     };
   }
@@ -393,6 +396,10 @@ export class MediaSourceRegistry {
 }
 
 export const browserMediaSourceRegistry = new MediaSourceRegistry();
+// Invalidate pending permission callbacks too; a late stream must be stopped.
+subscribeAccess(() => {
+  if (!getAccessSnapshot().status?.authenticated) browserMediaSourceRegistry.destroy();
+});
 
 if (typeof window !== "undefined") {
   window.addEventListener("beforeunload", () => browserMediaSourceRegistry.destroy());

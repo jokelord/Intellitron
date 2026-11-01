@@ -230,3 +230,6 @@ computer_use_fixture/
 /models/embeddings/
 /.backend-startup.*/
 memory/agent-local
+
+# Private access credentials, transport keys, CA keys and generated edge config
+/data/security/

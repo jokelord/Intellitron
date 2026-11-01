@@ -14,6 +14,7 @@ import CameraCapture, { destroyAllCameraStreams, stopAllCameraStreams } from './
 import CycleEditor from './CycleEditor';
 import CycleProgress from './CycleProgress';
 import { llmClient } from '@/lib/api';
+import {useManualMediaAdmission} from '@/lib/use-manual-media-admission';
 import {
   appendManualImages,
   getImageUploaderActionState,
@@ -89,6 +90,7 @@ export default function ImageUploader({
   messageTemplateMenu,
 }: ImageUploaderProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const beginMediaOperation = useManualMediaAdmission();
   // 使用外部传入的图片列表，如果没有则使用内部状态
   const [internalImages, setInternalImages] = useState<string[]>([]);
   const images = externalImages !== undefined ? externalImages : internalImages;
@@ -168,6 +170,8 @@ export default function ImageUploader({
    * 处理文件选择
    */
   const handleFileSelect = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const isCurrent = beginMediaOperation();
+    if (!isCurrent()) return;
     const files = e.target.files;
     if (!files || files.length === 0) return;
 
@@ -178,6 +182,7 @@ export default function ImageUploader({
     // const MAX_DIMENSION = 768;
 
     for (const file of Array.from(files)) {
+      if (!isCurrent()) return;
       // 检查数量限制
       if (images.length + newImages.length >= manualImageLimit) {
         errors.push({
@@ -200,14 +205,18 @@ export default function ImageUploader({
       // 效果：JPEG 输入无需重编码, 图片缩放减少 visual token 数 → TTFT 从 100s 降到 ~25s
       try {
         const processed = await llmClient.processImageBinary(file, 'auto');
+        if (!isCurrent()) return;
         newImages.push(processed.image);
       } catch (processErr) {
+        if (!isCurrent()) return;
         // 降级处理：后端二进制接口失败时，直接用 FileReader 读取 data URL（无 canvas 缩放）
         console.warn('二进制上传失败，降级到直接读取:', processErr);
         try {
           const dataUrl = await readFileAsDataUrl(file);
+          if (!isCurrent()) return;
           newImages.push(dataUrl);
         } catch {
+          if (!isCurrent()) return;
           errors.push({
             message: `文件 "${file.name}" 读取失败`,
             type: 'unknown',
@@ -217,19 +226,20 @@ export default function ImageUploader({
     }
 
     // 更新状态
+    if (!isCurrent()) return;
     if (errors.length > 0) {
       setError(errors[0]);
     }
 
     if (newImages.length > 0) {
-      setImages((previous) => appendManualImages(previous, newImages, manualImageLimit));
+      setImages((previous) => isCurrent() ? appendManualImages(previous, newImages, manualImageLimit) : previous);
     }
 
     // 清空 input 以便再次选择相同文件
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
     }
-  }, [images, manualImageLimit, validateFile, setImages]);
+  }, [beginMediaOperation, images, manualImageLimit, validateFile, setImages]);
 
   /**
    * 删除图片

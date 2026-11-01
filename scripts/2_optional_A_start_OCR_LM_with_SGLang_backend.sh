@@ -4,6 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/_workspace_paths.sh"
+source "$PROJECT_ROOT/scripts/_security_preflight.sh"
 
 PADDLEX_PID=""
 PADDLEX_PGID=""
@@ -50,6 +51,9 @@ record_component_identity() {
     process_stat_fields "$pid" || return 1
     pgid="${PROCESS_STAT_FIELDS[2]}"
     sid="${PROCESS_STAT_FIELDS[3]}"
+    # setsid may not yet have established the child's private group/session.
+    # Never snapshot or signal the launcher's inherited process group.
+    [ "$pgid" = "$pid" ] && [ "$sid" = "$pid" ] || return 1
     start_ticks="${PROCESS_STAT_FIELDS[19]}"
     boot_id="$(< /proc/sys/kernel/random/boot_id)"
     executable="$(readlink -f "/proc/$pid/exe")" || return 1
@@ -235,6 +239,11 @@ signal_verified_component() {
         :
     elif component_group_has_verified_member "$component"; then
         :
+    elif component_leader_absent_or_zombie "$component" \
+        && ! component_group_has_members "$component"; then
+        # A task can finish after the membership poll and before escalation.
+        # An empty original group is settled; never signal an unverified replacement.
+        return 0
     else
         printf 'Refusing to signal %s: recorded process identity no longer matches.\n' "$component" >&2
         return 1
@@ -247,6 +256,7 @@ port_is_open() {
     "$OCR_PYTHON" - "$host" "$port" <<'PYEOF'
 import socket
 import sys
+import os
 
 with socket.socket() as sock:
     sock.settimeout(0.2)
@@ -404,6 +414,7 @@ load_config() {
     if ! assignments="$("$OCR_PYTHON" - "$PIPELINE_CONFIG" "$PROJECT_ROOT" <<'PYEOF'
 import shlex
 import sys
+import os
 from pathlib import Path
 
 import yaml
@@ -463,7 +474,7 @@ batch_size = recognition.get("batch_size")
 if max_concurrency != max_running or isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < max_concurrency:
     raise SystemExit("VLRecognition concurrency is inconsistent")
 
-overall = yaml.safe_load((project_root / "config/config-overall.yaml").read_text()) or {}
+overall = yaml.safe_load(Path(os.environ["LLM_OVERALL_CONFIG"]).read_text()) or {}
 sys.path.insert(0, str(project_root / "scripts"))
 from path_utils import resolve_path
 
@@ -561,6 +572,7 @@ launch_paddlex() {
 }
 
 main() {
+    security_preflight ocr sglang || return 1
     SHARED_WORKSPACE_ROOT="$(get_shared_workspace_root "$PROJECT_ROOT")"
     SGLANG_PYTHON="$(get_shared_sglang_python "$PROJECT_ROOT")"
     OCR_PYTHON="$(get_shared_paddle_ocr_python "$PROJECT_ROOT")"

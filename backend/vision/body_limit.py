@@ -1,4 +1,4 @@
-"""Exact ASGI body limits for inbound Vision-capable JSON routes."""
+"""Exact ASGI body limits before parsing large JSON and multipart requests."""
 
 from __future__ import annotations
 
@@ -6,16 +6,24 @@ import json
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from starlette.exceptions import HTTPException
+
 MAX_VISION_REQUEST_BODY_BYTES = 142_606_336
 _PROTECTED_PATHS = {
     "/v1/chat/completions",
     "/v1/agent/chat",
     "/v1/responses",
+    "/v1/process-image",
+    "/v1/process-image-binary",
+    "/v1/compact/run",
 }
 
 
-class _RequestBodyTooLarge(Exception):
-    pass
+class _RequestBodyTooLarge(HTTPException):
+    def __init__(self) -> None:
+        # FastAPI preserves HTTPException from its JSON/form parsing boundary.
+        # A plain exception would be rewritten to a misleading HTTP 400.
+        super().__init__(status_code=413, detail="request body too large")
 
 
 class VisionRequestBodyLimitMiddleware:

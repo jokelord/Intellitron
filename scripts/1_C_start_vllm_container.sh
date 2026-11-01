@@ -7,7 +7,9 @@ set -euo pipefail
 CONTAINER_MODEL_PATH="/model"
 PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 source "$PROJECT_ROOT/scripts/_workspace_paths.sh"
-YAML_OVERALL="$(expand_home_path "${CONFIG_OVERALL_PATH:-$PROJECT_ROOT/config/config-overall.yaml}")"
+source "$PROJECT_ROOT/scripts/_security_preflight.sh"
+security_preflight vllm || exit 1
+YAML_OVERALL="$LLM_OVERALL_CONFIG"
 DOCKER_BIN="${VLLM_DOCKER_BIN:-docker}"
 CONTAINER_TAG="nvcr.io/nvidia/vllm:26.06-py3"
 

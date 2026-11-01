@@ -5,11 +5,13 @@
 # 获取项目根目录
 PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 source "$PROJECT_ROOT/scripts/_workspace_paths.sh"
+source "$PROJECT_ROOT/scripts/_security_preflight.sh"
+security_preflight sglang || exit 1
 SHARED_WORKSPACE_ROOT="$(get_shared_workspace_root "$PROJECT_ROOT")"
 SHARED_SGLANG_ACTIVATE="$(get_shared_sglang_activate "$PROJECT_ROOT")"
 
 # 从 config-overall.yaml 读取实际配置文件路径
-YAML_OVERALL="$PROJECT_ROOT/config/config-overall.yaml"
+YAML_OVERALL="$LLM_OVERALL_CONFIG"
 [[ ! -f "$YAML_OVERALL" ]] && { echo "❌ 配置文件不存在: $YAML_OVERALL"; exit 1; }
 
 # 解析 overall.yaml 获取 infer 配置路径（model 键已移除不再引用；

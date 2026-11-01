@@ -4,6 +4,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/_workspace_paths.sh"
+source "$PROJECT_ROOT/scripts/_security_preflight.sh"
+security_preflight ocr transformers || exit 1
 
 SHARED_WORKSPACE_ROOT="$(get_shared_workspace_root "$PROJECT_ROOT")"
 OCR_PYTHON="$(get_shared_paddle_ocr_python "$PROJECT_ROOT")"
@@ -49,12 +51,13 @@ fi
 if [ -z "$OCR_CUDA_MEMORY_LIMIT_GB" ]; then
     OCR_CUDA_MEMORY_LIMIT_GB="$($OCR_PYTHON - "$PROJECT_ROOT" <<'PYEOF'
 import sys
+import os
 from pathlib import Path
 
 import yaml
 
 root = Path(sys.argv[1])
-overall = yaml.safe_load((root / "config/config-overall.yaml").read_text()) or {}
+overall = yaml.safe_load(Path(os.environ["LLM_OVERALL_CONFIG"]).read_text()) or {}
 sys.path.insert(0, str(root / "scripts"))
 from path_utils import resolve_path
 
@@ -92,6 +95,7 @@ port_is_open() {
     "$OCR_PYTHON" - "$OCR_HOST" "$OCR_PORT" <<'PYEOF'
 import socket
 import sys
+import os
 
 with socket.socket() as sock:
     sock.settimeout(0.5)

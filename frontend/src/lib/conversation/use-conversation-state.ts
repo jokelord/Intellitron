@@ -8,6 +8,7 @@ import { type VoiceInputConfig } from '../voice-input.ts';
 import { type DictationMagicSendSettings } from '../dictation-magic-send.ts';
 import { type VoiceInputMode } from '../../components/VoiceModeToggle';
 import { reduceAgentToolSessionState, EMPTY_AGENT_TOOL_SESSION_STATE, AGENT_BUSINESS_TOOL_NAMES, type AgentBusinessToolCatalog } from '../agent-tool-configuration.ts';
+export type ConversationSettingsTab = 'general' | 'advanced' | 'account';
 /** Ordinary state has one owner; deprecated feature declarations remain in the routes. */
 export function useConversationState() {
   const [messages, setMessages] = useState<Message[]>([]);
@@ -16,7 +17,7 @@ export function useConversationState() {
   const [stoppedMessageId, setStoppedMessageId] = useState<string | null>(null);
   const [stoppedTrackedMessageIds, setStoppedTrackedMessageIds] = useState<string[]>([]);
   const [showSettings, setShowSettings] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<'general' | 'advanced'>('general');
+  const [settingsTab, setSettingsTab] = useState<ConversationSettingsTab>('general');
   const [settings, setSettings] = useState<ChatSettings>(DEFAULT_SETTINGS);
   const settingsRef = useRef(settings);
   const localMemoryRequestsRef = useRef(new Map<string, boolean>());

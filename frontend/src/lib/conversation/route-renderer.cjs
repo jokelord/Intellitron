@@ -7,6 +7,7 @@ const {DefaultEventPriority, LegacyRoot} = require('react-reconciler/constants')
 class HostElement extends EventTarget {
   constructor(type, props = {}) {
     super();
+    this.attributes = new Map();
     this.kind = 'element'; this.type = type; this.props = props;
     this.children = []; this.parent = null; this.hidden = false;
     this.style = {setProperty(name, value) {this[name] = value;}, removeProperty(name) {delete this[name];}};
@@ -18,9 +19,9 @@ class HostElement extends EventTarget {
   focus() {document.activeElement = this;}
   setSelectionRange(start, end) {this.selectionStart = start; this.selectionEnd = end;}
   getBoundingClientRect() {return {top: 0, left: 0, width: 100, height: 120, right: 100, bottom: 120};}
-  getAttribute(name) {return this.props[name] ?? null;}
-  setAttribute(name, value) {this.props[name] = value;}
-  removeAttribute(name) {delete this.props[name];}
+  getAttribute(name) {return this.attributes.has(name) ? this.attributes.get(name) : this.props[name] ?? null;}
+  setAttribute(name, value) {this.attributes.set(name, value);}
+  removeAttribute(name) {this.attributes.delete(name);}
   contains(target) {return this === target || this.children.some(child => child.contains?.(target));}
   querySelector() {return null;}
   querySelectorAll() {return [];}

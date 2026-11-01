@@ -267,3 +267,26 @@ test("10,000 display Start and Abort attempts retain no owner attempt metadata",
     latestAttemptToken: 10_000,
   });
 });
+
+
+test('a stale lease release cannot remove the same owner from a replacement entry after destruction',async()=>{
+  const first=fakeStream('old');const second=fakeStream('fresh');let starts=0;
+  const registry=new MediaSourceRegistry({getUserMedia:async()=>[first,second][starts++] as unknown as MediaStream});
+  const stale=await registry.acquireCamera({ownerId:'manual',deviceId:'same'});registry.destroy();
+  const fresh=await registry.acquireCamera({ownerId:'manual',deviceId:'same'});stale.release();
+  assert.equal(registry.getLeasedStream('camera:same','manual'),fresh.stream);assert.equal(second.track.stopCount,0);
+  fresh.release();assert.equal(second.track.stopCount,1);
+});
+
+
+test('late pre-destroy camera cleanup cannot decrement pending consumers of the new generation',async()=>{
+  const oldStream=fakeStream('old-pending'),freshStream=fakeStream('fresh-pending');
+  const resolvers:Array<(stream:MediaStream)=>void>=[];
+  const registry=new MediaSourceRegistry({getUserMedia:()=>new Promise(resolve=>resolvers.push(resolve))});
+  const stale=registry.acquireCamera({ownerId:'manual',deviceId:'same'});const rejected=assert.rejects(stale,/generation/);
+  registry.destroy();const fresh=registry.acquireCamera({ownerId:'manual',deviceId:'same'});
+  resolvers[0](oldStream as unknown as MediaStream);await rejected;
+  assert.equal(registry.diagnostics().pendingConsumers,1);assert.equal(registry.diagnostics().pendingStarts,1);
+  resolvers[1](freshStream as unknown as MediaStream);const lease=await fresh;assert.equal(lease.stream,freshStream);lease.release();
+  assert.equal(registry.diagnostics().pendingConsumers,0);assert.equal(freshStream.track.stopCount,1);
+});

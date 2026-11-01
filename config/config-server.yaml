@@ -8,7 +8,7 @@
 # 本后端
 server:
   # API服务主机地址
-  host: 0.0.0.0
+  host: 127.0.0.1
   # API服务端口（后端 API，避免与推理引擎端口冲突）
   port: 8090
   # 工作进程数（Thor上建议设为1）
@@ -16,16 +16,18 @@ server:
   # API密钥（留空表示不启用认证）
   api_key: null
   # 跨域允许的源（*表示允许所有）
-  cors_origins: "*"
+  cors_origins: "https://192.168.1.88:8443"
   # Session Hub SSE 空闲时的传输层心跳间隔（秒）；0 表示禁用。
   session_hub_heartbeat_seconds: 15
 
 # web UI for user
 frontend:
+  # Private upstream; LAN access is through the HTTPS gateway only.
+  host: 127.0.0.1
   # 前端开发服务器端口
   dev_port: 3000
   # 后端API地址（前端调用）
-  api_base_url: http://localhost:8090
+  api_base_url: /api/backend
   # SSE/流式请求的空闲超时（秒）。
   # 仅在长时间没有收到任何新 chunk/event 时才会触发。
   chat_stream_idle_timeout_seconds: 3_600

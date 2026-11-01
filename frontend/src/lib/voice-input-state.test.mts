@@ -22,6 +22,7 @@ import { findDictationMagicSendMatch } from "./dictation-magic-send.ts";
 const location = {
   protocol: "https:",
   hostname: "192.168.1.88",
+  host: "192.168.1.88:8443",
 };
 
 const frontendRoot = new URL("../../", import.meta.url);
@@ -174,18 +175,12 @@ test("controller applies explicit setup-stage classification after permission", 
   assert.match(postPermissionSetup, /code: ["']sample_rate_mismatch["']/);
 });
 
-test("explicit public wss URL wins", () => {
-  assert.equal(
-    buildAsrWebSocketUrl(
-      {
-        publicWebSocketUrl: "wss://voice.test/v1/asr/stream",
-        websocketPath: "/ignored",
-      },
-      location,
-      8090,
-    ),
-    "wss://voice.test/v1/asr/stream",
-  );
+test("external public WS override cannot bypass the gateway", () => {
+  assert.throws(() => buildAsrWebSocketUrl({publicWebSocketUrl:"wss://voice.test/v1/asr/stream", websocketPath:"/v1/asr/stream"},location,8090), /same.origin|gateway/i);
+});
+test("ASR preserves the gateway port and IPv6 host encoding",()=>{
+  assert.equal(buildAsrWebSocketUrl({websocketPath:"/v1/asr/stream"},{protocol:"https:",hostname:"[::1]",host:"[::1]:8443"},8090),"wss://[::1]:8443/api/backend/v1/asr/stream");
+  assert.throws(()=>buildAsrWebSocketUrl({websocketPath:"//external.test/ws"},location,8090),/gateway|path/i);
 });
 
 test("browser-safe server config maps explicitly to the voice controller", () => {
@@ -256,16 +251,28 @@ test("WebSocket URL follows page security and normalizes the configured path", (
       location,
       8090,
     ),
-    "wss://192.168.1.88:8090/v1/asr/stream",
+    "wss://192.168.1.88:8443/api/backend/v1/asr/stream",
   );
   assert.equal(
     buildAsrWebSocketUrl(
       { websocketPath: "/v1/asr/stream" },
-      { protocol: "http:", hostname: "localhost" },
+      { protocol: "http:", hostname: "localhost", host: "localhost:3000" },
       8090,
     ),
-    "ws://localhost:8090/v1/asr/stream",
+    "ws://127.0.0.1:8090/v1/asr/stream",
   );
+});
+
+test('HTTP local ASR connects directly to the configured backend without Nginx',()=>{
+  for (const host of ['localhost:3000','127.0.0.1:3000','[::1]:3000']) {
+    assert.equal(buildAsrWebSocketUrl({websocketPath:'/v1/asr/stream'},{protocol:'http:',hostname:host.split(':')[0],host},9127),'ws://127.0.0.1:9127/v1/asr/stream');
+  }
+  for (const port of [undefined,0,-1,65536,1.5,NaN]) {
+    assert.throws(()=>buildAsrWebSocketUrl({websocketPath:'/v1/asr/stream'},{protocol:'http:',hostname:'localhost',host:'localhost:3000'},port),/port|端口/);
+  }
+  for (const host of ['localhost.example:3000','127.0.0.2:3000','192.168.1.30:8443']) {
+    assert.equal(buildAsrWebSocketUrl({websocketPath:'/v1/asr/stream'},{protocol:'http:',hostname:host.split(':')[0],host},9127),`ws://${host}/api/backend/v1/asr/stream`);
+  }
 });
 
 test("activation starts a new generation and stale events are ignored", () => {

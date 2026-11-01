@@ -4,6 +4,41 @@ import test from 'node:test';
 
 import { MAX_VISION_JSON_REQUEST_BODY_BYTES } from './backend-proxy-policy.ts';
 
+test('local Next login proxy forwards maximum secrets and rejects overcap before upstream', async t => {
+  const previous = process.env.BACKEND_API_BASE_URL;
+  const received: string[] = [];
+  const server = http.createServer((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on('data', chunk => chunks.push(Buffer.from(chunk)));
+    request.on('end', () => {
+      received.push(Buffer.concat(chunks).toString('utf8'));
+      response.setHeader('Content-Type', 'application/json');
+      response.end('{}');
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  process.env.BACKEND_API_BASE_URL = `http://127.0.0.1:${address.port}`;
+  t.after(() => {
+    server.close();
+    if (previous === undefined) delete process.env.BACKEND_API_BASE_URL;
+    else process.env.BACKEND_API_BASE_URL = previous;
+  });
+  const { POST } = await import('../app/api/backend/[...path]/route.ts');
+  for (const secret of ['x'.repeat(4096), '密'.repeat(4096), '😀'.repeat(4096)]) {
+    const body = JSON.stringify({id:'😀'.repeat(128), password:secret});
+    const response = await POST(new Request('http://localhost:3000/api/backend/auth/login', {method:'POST', body}), {params:{path:['auth','login']}});
+    assert.equal(response.status, 200);
+    await response.text();
+    assert.equal(received.at(-1), body);
+  }
+  const response = await POST(new Request('http://localhost:3000/api/backend/auth/login', {method:'POST',body:new Uint8Array(65_537)}), {params:{path:['auth','login']}});
+  assert.equal(response.status, 413);
+  assert.deepEqual(await response.json(), {error:'payload_too_large',max_bytes:65_536});
+  assert.equal(received.length, 3);
+});
+
 test('backend proxy forwards API requests to the local backend and preserves SSE response', async (t) => {
   const originalBackendUrl = process.env.BACKEND_API_BASE_URL;
   let observedMethod: string | undefined;
@@ -264,4 +299,33 @@ test('backend proxy keeps client abort wired through the upstream SSE response l
     new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 50)),
   ]);
   assert.equal(closed, true);
+});
+
+test('local proxy forwards browser Host and Origin and strips every gateway or forwarded identity header', async t=>{
+  const previous=process.env.BACKEND_API_BASE_URL;
+  const seen:http.IncomingHttpHeaders[]=[];
+  const server=http.createServer((req,res)=>{seen.push(req.headers);req.resume();res.end('{}');});
+  await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const address=server.address();assert.ok(address&&typeof address==='object');
+  process.env.BACKEND_API_BASE_URL=`http://127.0.0.1:${address.port}`;
+  t.after(()=>{server.close();if(previous===undefined)delete process.env.BACKEND_API_BASE_URL;else process.env.BACKEND_API_BASE_URL=previous;});
+  const {POST,GET}=await import('../app/api/backend/[...path]/route.ts');
+  const response=await POST(new Request('http://localhost:3000/api/backend/v1/agent/chat',{
+    method:'POST',headers:{host:'127.0.0.1:3000',origin:'http://127.0.0.1:3000','content-type':'application/json',authorization:'Bearer application-key',cookie:'llm_access=untrusted','x-llm-gateway-key':'untrusted','x-llm-client-ip':'192.168.1.20','x-forwarded-for':'192.168.1.20','x-forwarded-host':'localhost:3000','x-forwarded-proto':'http','x-real-ip':'127.0.0.1',forwarded:'for=127.0.0.1'},body:'{}'
+  }),{params:{path:['v1','agent','chat']}});
+  assert.equal(response.status,200);await response.text();
+  assert.equal(seen[0].host,'127.0.0.1:3000');assert.equal(seen[0].origin,'http://127.0.0.1:3000');
+  assert.equal(seen[0]['content-type'],'application/json');assert.equal(seen[0].authorization,'Bearer application-key');
+  for (const key of ['cookie','x-llm-gateway-key','x-llm-client-ip','x-forwarded-for','x-forwarded-host','x-forwarded-proto','x-real-ip','forwarded'])assert.equal(seen[0][key],undefined,key);
+  const get=await GET(new Request('http://localhost:3000/api/backend/auth/status'),{params:{path:['auth','status']}});await get.text();
+  assert.equal(seen[1].host,'localhost:3000');assert.equal(seen[1].origin,undefined);
+});
+
+test('proxy refuses configured nonloopback upstream without making a network request',async t=>{
+  const previous=process.env.BACKEND_API_BASE_URL;
+  process.env.BACKEND_API_BASE_URL='http://192.0.2.1:8090';
+  t.after(()=>{if(previous===undefined)delete process.env.BACKEND_API_BASE_URL;else process.env.BACKEND_API_BASE_URL=previous;});
+  const {GET}=await import('../app/api/backend/[...path]/route.ts');
+  const response=await GET(new Request('http://localhost:3000/api/backend/config',{signal:AbortSignal.abort()}),{params:{path:['config']}});
+  assert.equal(response.status,502);assert.equal((await response.json()).error,'invalid_backend_target');
 });

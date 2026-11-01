@@ -23,7 +23,7 @@ def launcher_project(tmp_path: Path, scenario: str):
     project = tmp_path / 'project'
     for directory in ['scripts', 'config', '.sglang/bin', 'fakebin', 'deploy/searxng/core-config']:
         (project / directory).mkdir(parents=True)
-    for name in ['4_start_backend.sh', '_workspace_paths.sh']:
+    for name in ['4_start_backend.sh', '_workspace_paths.sh', '_security_preflight.sh', 'security_admin.py', 'path_utils.py']:
         shutil.copy(ROOT / 'scripts' / name, project / 'scripts' / name)
     executable(project / '.sglang/bin/python', f'''#!/bin/sh
 if [ "${{1:-}}" = "-m" ] && [ "${{2:-}}" = "backend.tools.backend_startup_support" ] && [ "${{3:-}}" = "init" ] && [ -n "${{STUB_NONCE:-}}" ]; then
@@ -35,13 +35,21 @@ exec {sys.executable} "$@"
 ''')
     fakebin = project / 'fakebin'
     (project / '.sglang/bin/activate').write_text(f'export PATH="{fakebin}:$PATH"\n')
-    (project / 'config/config-overall.yaml').write_text('server: config/server.yaml\ninfer: config/infer.yaml\nasr: config/asr.yaml\nlocal_memory: config/memory.yaml\n')
+    (project / 'config/config-overall.yaml').write_text('server: config/server.yaml\ninfer: config/infer.yaml\nasr: config/asr.yaml\nvision: config/vision.yaml\nsecurity: config/security.yaml\nlocal_memory: config/memory.yaml\n')
     (project / 'config/server.yaml').write_text('server: {host: 127.0.0.1, port: 18090, workers: 1}\nocr: {enabled: false}\n')
     (project / 'config/infer.yaml').write_text('{}')
     asr = yaml.safe_load((ROOT / 'config/config-asr.yaml').read_text())
     asr['enabled'] = False
-    asr['browser_security']['https_enabled'] = False
     (project / 'config/asr.yaml').write_text(yaml.safe_dump(asr))
+    (project / 'config/vision.yaml').write_text('{}')
+    shutil.copy(ROOT / 'config/config-security.yaml', project / 'config/security.yaml')
+    from backend.security.config import load_security_config
+    from backend.security.tls import init_ca, issue_server
+    from scripts.security_admin import initialize_private_files
+    policy = load_security_config(project / 'config/config-overall.yaml', project)
+    initialize_private_files(policy)
+    init_ca(policy)
+    issue_server(policy)
     (project / 'config/memory.yaml').write_text('local_memory:\n  startup:\n    gate_timeout_seconds: 3\n    searxng_attempt_timeout_seconds: 2\n')
     deploy = project / 'deploy/searxng'
     (deploy / 'docker-compose.yml').write_text('services: {}')
@@ -68,7 +76,7 @@ import os,sys,time,json
 from pathlib import Path
 url=sys.argv[-1]
 with open(os.environ['STUB_LOG'],'a') as f: f.write(json.dumps({{'op':'curl','url':url,'gate':os.environ.get('LOCAL_MEMORY_STARTUP_GATE')}})+'\\n')
-if url.endswith('/health'): sys.exit(0)
+if url.endswith(('/health', '/internal/healthz')): sys.exit(0)
 if '/search?' in url:
  if os.environ['STUB_SCENARIO']=='external': sys.exit(0)
  if os.environ['STUB_SCENARIO']=='hang_health' and (Path(os.environ['STUB_PROJECT'])/'compose-up').exists():
@@ -87,7 +95,7 @@ if 'up' in args: open(os.path.join(os.environ['STUB_PROJECT'],'compose-up'),'w')
 if 'ps' in args and scenario=='existing_containers': print('externally-owned-container')
 sys.exit(0)
 ''')
-    env = {**os.environ, 'PYTHONPATH': str(ROOT), 'STUB_PROJECT':str(project), 'STUB_SCENARIO':scenario, 'STUB_LOG':str(log), 'SEARXNG_AUTOSTART': '0' if scenario in {'disabled', 'leading_dash_nonce'} else '1', 'STUB_NONCE': '-deterministic_launch_nonce' if scenario=='leading_dash_nonce' else ''}
+    env = {**os.environ, 'LLM_OVERALL_CONFIG': str(project / 'config/config-overall.yaml'), 'PYTHONPATH': str(ROOT), 'STUB_PROJECT':str(project), 'STUB_SCENARIO':scenario, 'STUB_LOG':str(log), 'SEARXNG_AUTOSTART': '0' if scenario in {'disabled', 'leading_dash_nonce'} else '1', 'STUB_NONCE': '-deterministic_launch_nonce' if scenario=='leading_dash_nonce' else ''}
     return project, env
 
 

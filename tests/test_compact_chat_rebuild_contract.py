@@ -93,8 +93,7 @@ def _restore_config():
 
 @pytest.mark.asyncio
 async def test_auto_compact_rebuilds_with_only_envelope_and_current_user(
-    monkeypatch, _restore_config
-):
+    monkeypatch, _restore_config, access_security):
     """When auto-compact fires, the next LLM call should see ONLY:
     [envelope(summary), current_user_message].
     Old messages must NOT be re-included, and any prior system summary
@@ -154,7 +153,7 @@ async def test_auto_compact_rebuilds_with_only_envelope_and_current_user(
         "top_p": 0.9,
     }
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url=access_security.base_url, headers=access_security.headers) as client:
         async with client.stream("POST", "/v1/chat/completions", json=request_body) as resp:
             assert resp.status_code == 200
             body = b""

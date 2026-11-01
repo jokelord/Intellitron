@@ -517,3 +517,26 @@ test("background alpha getters fall back to defaults for missing or invalid valu
   assert.equal(getWebUIHeaderBackgroundAlpha({ layout: { header_background_alpha: 0.42 } }), 0.42);
   assert.equal(getWebUIFooterBackgroundAlpha({ layout: { footer_background_alpha: 0.33 } }), 0.33);
 });
+
+test("configured backend image assets use one same-origin proxy prefix for avatars and vision welcome", () => {
+  const id = "0123456789abcdef01234567";
+  for (const value of [`/v1/webui/assets/${id}`, `/api/backend/v1/webui/assets/${id}`]) {
+    const config = { components: {
+      message_avatar: { user_image_path: value, assistant_image_path: value },
+      vision_welcome: { icon_image_path: value },
+    } };
+    const expected = `/api/backend/v1/webui/assets/${id}`;
+    assert.equal(getWebUIAvatarPath(config, "user"), expected);
+    assert.equal(getWebUIAvatarPath(config, "assistant"), expected);
+    assert.equal(getWebUIVisionWelcomeConfig(config).iconImagePath, expected);
+    assert.equal(getWebUIAvatarPath({components:{message_avatar:{assistant_image_path:expected}}}, "assistant"), expected);
+  }
+});
+
+test("image URL normalization preserves external data blob static and unrelated API paths", () => {
+  for (const value of ["/avatars/a.png", "https://images.example/a.png", "http://images.example/a.png",
+                       "//images.example/a.png", "data:image/png;base64,ZXhhbXBsZQ==", "blob:https://example.test/img",
+                       "/v1/another-api/image"]) {
+    assert.equal(getWebUIAvatarPath({components:{message_avatar:{assistant_image_path:value}}}, "assistant"), value);
+  }
+});

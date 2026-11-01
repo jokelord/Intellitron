@@ -16,7 +16,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 PREFLIGHT = ROOT / "scripts/asr_preflight.py"
-LAUNCHER = ROOT / "scripts/2c_start_asr_sglang.sh"
+LAUNCHER = ROOT / "scripts/3_optional_start_ASR_sglang.sh"
 TLS_GENERATOR = ROOT / "scripts/generate_asr_tls_cert.sh"
 README = ROOT / "README.md"
 
@@ -232,71 +232,26 @@ def test_asr_preflight_supports_direct_script_execution():
     assert result.returncode == 0, result.stderr
 
 
-def test_tls_generator_and_launchers_use_configured_trust_without_global_bypass():
-    generator = TLS_GENERATOR.read_text()
-    backend = (ROOT / "scripts/3_start_backend.sh").read_text()
-    frontend = (ROOT / "scripts/4_start_frontend.sh").read_text()
-    assert "subject_alt_names" in generator
-    assert 'chmod 600 "$CA_KEY" "$SERVER_KEY"' in generator
-    assert "--ssl-keyfile" in backend and "--ssl-certfile" in backend
-    assert "--experimental-https-key" in frontend
-    assert "--experimental-https-cert" in frontend
-    assert "--experimental-https-ca" in frontend
-    assert "NODE_EXTRA_CA_CERTS" in frontend
-    assert "NODE_TLS_REJECT_UNAUTHORIZED=0" not in backend + frontend
-
-
-def test_backend_resolves_all_tls_paths_before_health_probe():
-    backend = (ROOT / "scripts/3_start_backend.sh").read_text()
-    assert '"ASR_CA_CERTIFICATE": resolve_path(' in backend
-    assert '"ASR_CERTIFICATE": resolve_path(' in backend
-    assert '"ASR_PRIVATE_KEY": resolve_path(' in backend
-    assert 'curl_tls=(--cacert "$ASR_CA_CERTIFICATE")' in backend
-    assert '[ -f "$ASR_CA_CERTIFICATE" ]' in backend
-    assert '"$PROJECT_ROOT/$ASR_CA_CERTIFICATE"' not in backend
-
-
-def test_https_launchers_report_secure_urls_and_android_ca_path():
-    backend = (ROOT / "scripts/3_start_backend.sh").read_text()
-    frontend = (ROOT / "scripts/4_start_frontend.sh").read_text()
-    assert 'BACKEND_SCHEME="https"' in backend
-    assert '${BACKEND_SCHEME}://${BACKEND_HOST}:${BACKEND_PORT}' in backend
-    assert '${BACKEND_SCHEME}://127.0.0.1:${BACKEND_PORT}' in backend
-    assert 'https://${LAN_HOST}:${FRONTEND_DEV_PORT}' in frontend
-    assert 'Android CA: $ASR_CA_CERTIFICATE' in frontend
-
-
-def test_backend_and_frontend_launchers_use_shared_typed_asr_validation():
-    backend = (ROOT / "scripts/3_start_backend.sh").read_text()
-    frontend = (ROOT / "scripts/4_start_frontend.sh").read_text()
-
-    for launcher in (backend, frontend):
-        assert "get_shared_sglang_python" in launcher
-        assert "load_asr_config" in launcher
-        assert 'if ! ASR_CONFIG_ASSIGNMENTS=' in launcher
-        assert 'eval "$ASR_CONFIG_ASSIGNMENTS"' in launcher
-
-
-def test_readme_documents_complete_asr_android_https_workflow():
-    readme = README.read_text()
-
-    for required in (
-        "silero-vad==6.2.0",
-        "scripts/asr_preflight.py",
-        "scripts/2c_start_asr_sglang.sh",
-        "scripts/generate_asr_tls_cert.sh",
-        "https_enabled: true",
-        "scripts/3_start_backend.sh",
-        "scripts/4_start_frontend.sh",
-        "Android",
-        "Voice",
-        "麦克风",
-    ):
-        assert required in readme
-    assert "LAN HTTP" in readme
-    assert "键盘文本" in readme
-    assert "bash scripts/2_start_backend.sh" not in readme
-    assert "bash scripts/3_start_frontend.sh" not in readme
+@pytest.mark.parametrize("launcher_name", ["4_start_backend.sh", "6_start_gateway.sh"])
+def test_unprovisioned_security_blocks_launcher_before_server_spawn(tmp_path, launcher_name):
+    from test_access_security_deployment import deployment_fixture
+    _, overall = deployment_fixture(tmp_path)
+    # This assertion covers strict LAN startup, not the explicitly supported
+    # local-only mode that may start without Web credentials/TLS materials.
+    security_path = tmp_path / 'security.yaml'
+    security = yaml.safe_load(security_path.read_text())
+    security['security']['access']['local_admin_bypass'] = False
+    security_path.write_text(yaml.safe_dump(security))
+    document = yaml.safe_load(overall.read_text())
+    for key, value in document.items():
+        document[key] = str(tmp_path / value)
+    overall.write_text(yaml.safe_dump(document))
+    env = os.environ.copy()
+    env["LLM_OVERALL_CONFIG"] = str(overall)
+    result = subprocess.run(["bash", str(ROOT / "scripts" / launcher_name)], env=env,
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode != 0
+    assert "Security administration failed" in result.stderr
 
 
 def _free_port() -> int:
@@ -465,6 +420,8 @@ def _start_launcher(
         enabled=enabled,
         shutdown_timeout=shutdown_timeout,
     )
+    overall = tmp_path / "local-overall.yaml"
+    overall.write_text(yaml.safe_dump({"asr":str(config)}))
     fake_python = _write_fake_sglang(tmp_path)
     output = tmp_path / "launcher.log"
     signal_file = tmp_path / "signal.txt"
@@ -473,6 +430,7 @@ def _start_launcher(
     env.update(
         {
             "ASR_CONFIG_PATH": str(config),
+            "LLM_OVERALL_CONFIG": str(overall),
             "ASR_LOG_DIR": str(tmp_path / "logs"),
             "ASR_STARTUP_POLL_INTERVAL_SECONDS": "0.05",
             "FAKE_ASR_MODE": mode,
@@ -632,11 +590,11 @@ def test_launcher_timeout_terminates_only_owned_child(tmp_path: Path):
 
 
 def test_launcher_timeout_caps_a_slow_health_probe(tmp_path: Path):
-    started = time.monotonic()
     process, output, signal_file = _start_launcher(
         tmp_path, mode="slow-health", timeout=0.2
     )
-
+    # Certificate provisioning belongs to fixture setup, not server readiness latency.
+    started = time.monotonic()
     assert process.wait(timeout=8) != 0
     elapsed = time.monotonic() - started
     assert elapsed < 1.5
@@ -730,113 +688,6 @@ def test_launcher_cleans_stubborn_descendant_when_owned_leader_exits(
                 pass
         sentinel.terminate()
         sentinel.wait(timeout=3)
-
-
-def _generate_launcher_certificates(
-    tmp_path: Path, sans: list[str]
-) -> tuple[Path, Path, Path]:
-    openssl = shutil.which("openssl")
-    if openssl is None:
-        pytest.skip("openssl is required for launcher TLS validation tests")
-    ca_key = tmp_path / "ca.key"
-    ca_cert = tmp_path / "ca.crt"
-    server_key = tmp_path / "server.key"
-    request = tmp_path / "server.csr"
-    server_cert = tmp_path / "server.crt"
-    extensions = tmp_path / "extensions.cnf"
-    extensions.write_text("[server]\nsubjectAltName=" + ",".join(sans) + "\n")
-    subprocess.run(
-        [openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(ca_key), "-out", str(ca_cert), "-subj", "/CN=Launcher Test CA", "-days", "1"],
-        check=True,
-        capture_output=True,
-    )
-    subprocess.run(
-        [openssl, "req", "-newkey", "rsa:2048", "-nodes", "-keyout", str(server_key), "-out", str(request), "-subj", "/CN=localhost"],
-        check=True,
-        capture_output=True,
-    )
-    subprocess.run(
-        [openssl, "x509", "-req", "-in", str(request), "-CA", str(ca_cert), "-CAkey", str(ca_key), "-CAcreateserial", "-out", str(server_cert), "-days", "1", "-sha256", "-extfile", str(extensions), "-extensions", "server"],
-        check=True,
-        capture_output=True,
-    )
-    return ca_cert, server_cert, server_key
-
-
-def _isolated_https_launcher_root(tmp_path: Path, launcher_name: str) -> tuple[Path, Path]:
-    root = tmp_path / launcher_name.replace(".sh", "")
-    (root / "scripts").mkdir(parents=True)
-    (root / "backend/asr").mkdir(parents=True)
-    (root / "config").mkdir()
-    (root / ".sglang/bin").mkdir(parents=True)
-    shutil.copy2(ROOT / "scripts" / launcher_name, root / "scripts" / launcher_name)
-    shutil.copy2(ROOT / "scripts/_workspace_paths.sh", root / "scripts/_workspace_paths.sh")
-    shutil.copy2(ROOT / "backend/asr/config.py", root / "backend/asr/config.py")
-    (root / "backend/__init__.py").write_text("")
-    (root / "backend/asr/__init__.py").write_text("")
-    (root / ".sglang/bin/activate").write_text("")
-    isolated_python = root / ".sglang/bin/python"
-    isolated_python.write_text(f"#!/bin/bash\nexec {sys.executable} \"$@\"\n")
-    isolated_python.chmod(0o755)
-
-    model = _fake_model(root)
-    ca_cert, server_cert, server_key = _generate_launcher_certificates(
-        root, ["DNS:localhost", "IP:127.0.0.1", "DNS:unexpected.local"]
-    )
-    asr = yaml.safe_load((ROOT / "config/config-asr.yaml").read_text())
-    asr["sglang"]["model_path"] = str(model)
-    asr["browser_security"].update(
-        {
-            "https_enabled": True,
-            "ca_certificate_path": str(ca_cert),
-            "certificate_path": str(server_cert),
-            "private_key_path": str(server_key),
-            "subject_alt_names": ["localhost", "127.0.0.1"],
-        }
-    )
-    (root / "config/config-asr.yaml").write_text(yaml.safe_dump(asr))
-    (root / "config/config-overall.yaml").write_text(
-        "server: config/config-server.yaml\ninfer: config/config-infer.yaml\nasr: config/config-asr.yaml\n"
-    )
-    (root / "config/config-server.yaml").write_text(
-        "server:\n  host: 127.0.0.1\n  port: 39991\n  workers: 1\nfrontend:\n  dev_port: 39992\n  api_base_url: http://127.0.0.1:39991\nocr:\n  enabled: false\n"
-    )
-    (root / "config/config-infer.yaml").write_text("{}\n")
-
-    marker = root / "spawned"
-    fake_bin = root / "fake-bin"
-    fake_bin.mkdir()
-    for command in ("python3", "npm"):
-        executable = fake_bin / command
-        executable.write_text(
-            f"#!/bin/bash\nprintf spawned > {marker!s}\nexit 97\n"
-        )
-        executable.chmod(0o755)
-    return root, marker
-
-
-@pytest.mark.parametrize("launcher_name", ["3_start_backend.sh", "4_start_frontend.sh"])
-def test_https_launcher_rejects_san_mismatch_before_server_spawn(
-    tmp_path: Path, launcher_name: str
-):
-    root, marker = _isolated_https_launcher_root(tmp_path, launcher_name)
-    env = os.environ.copy()
-    env["PATH"] = f"{root / 'fake-bin'}:{env['PATH']}"
-
-    result = subprocess.run(
-        ["bash", str(root / "scripts" / launcher_name)],
-        cwd=root,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=False,
-    )
-
-    assert result.returncode != 0
-    assert "typed/TLS config validation failed" in result.stdout
-    assert "unexpected SANs" in result.stderr
-    assert not marker.exists()
 
 
 @pytest.mark.parametrize("received_signal", [signal.SIGINT, signal.SIGHUP])

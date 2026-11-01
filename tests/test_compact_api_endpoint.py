@@ -32,11 +32,11 @@ def _patch_compact_orchestrator(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_compact_run_chat_mode_streams_started_completed(monkeypatch):
+async def test_compact_run_chat_mode_streams_started_completed(monkeypatch, access_security):
     _patch_compact_orchestrator(monkeypatch)
     from backend.main import app
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url=access_security.base_url, headers=access_security.headers) as client:
         body = {
             "mode": "chat",
             # v2 builder requires body_messages[0].role == "system" (spec §5.2).
@@ -67,7 +67,7 @@ async def test_compact_run_chat_mode_streams_started_completed(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_compact_run_chat_mode_handles_missing_system_message(monkeypatch):
+async def test_compact_run_chat_mode_handles_missing_system_message(monkeypatch, access_security):
     """Chat manual compact tolerates callers that omit a system message.
 
     The reliable compact path inserts the compact-specific system prompt and
@@ -76,7 +76,7 @@ async def test_compact_run_chat_mode_handles_missing_system_message(monkeypatch)
     _patch_compact_orchestrator(monkeypatch)
     from backend.main import app
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url=access_security.base_url, headers=access_security.headers) as client:
         body = {
             "mode": "chat",
             "messages": [{"role": "user", "content": "no system here"}],
@@ -93,11 +93,11 @@ async def test_compact_run_chat_mode_handles_missing_system_message(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_compact_run_with_custom_instructions(monkeypatch):
+async def test_compact_run_with_custom_instructions(monkeypatch, access_security):
     _patch_compact_orchestrator(monkeypatch)
     from backend.main import app
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url=access_security.base_url, headers=access_security.headers) as client:
         body = {
             "mode": "chat",
             "messages": [
@@ -116,7 +116,7 @@ async def test_compact_run_with_custom_instructions(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_compact_run_chat_mode_consumes_compact_metadata_before_body_messages(monkeypatch):
+async def test_compact_run_chat_mode_consumes_compact_metadata_before_body_messages(monkeypatch, access_security):
     from backend.main import app
     from backend.compact.types import CompactEvent
 
@@ -130,7 +130,7 @@ async def test_compact_run_chat_mode_consumes_compact_metadata_before_body_messa
 
     monkeypatch.setattr(app.state, "compact_orchestrator", _CapturingOrchestrator(), raising=False)
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url=access_security.base_url, headers=access_security.headers) as client:
         body = {
             "mode": "chat",
             "messages": [
@@ -162,7 +162,7 @@ async def test_compact_run_chat_mode_consumes_compact_metadata_before_body_messa
 
 
 @pytest.mark.asyncio
-async def test_compact_run_chat_mode_preserves_system_runtime_before_latest_compact_summary(monkeypatch):
+async def test_compact_run_chat_mode_preserves_system_runtime_before_latest_compact_summary(monkeypatch, access_security):
     from backend.main import app
     from backend.config import get_config
     from backend.compact.types import CompactEvent
@@ -181,7 +181,7 @@ async def test_compact_run_chat_mode_preserves_system_runtime_before_latest_comp
 
     monkeypatch.setattr(app.state, "compact_orchestrator", _CapturingOrchestrator(), raising=False)
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url=access_security.base_url, headers=access_security.headers) as client:
         body = {
             "mode": "chat",
             "messages": [
@@ -216,7 +216,7 @@ async def test_compact_run_chat_mode_preserves_system_runtime_before_latest_comp
 
 
 @pytest.mark.asyncio
-async def test_compact_run_chat_mode_builds_cache_first_source_when_prompt_control_enabled(monkeypatch):
+async def test_compact_run_chat_mode_builds_cache_first_source_when_prompt_control_enabled(monkeypatch, access_security):
     from backend.main import app
     from backend.config import get_config
     from backend.compact.types import CompactEvent
@@ -240,7 +240,7 @@ async def test_compact_run_chat_mode_builds_cache_first_source_when_prompt_contr
 
     monkeypatch.setattr(app.state, "compact_orchestrator", _CapturingOrchestrator(), raising=False)
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url=access_security.base_url, headers=access_security.headers) as client:
         body = {
             "mode": "chat",
             "messages": [
@@ -278,7 +278,7 @@ async def test_compact_run_chat_mode_builds_cache_first_source_when_prompt_contr
 
 
 @pytest.mark.asyncio
-async def test_compact_run_chat_mode_stays_reliable_only_when_prompt_control_disabled(monkeypatch):
+async def test_compact_run_chat_mode_stays_reliable_only_when_prompt_control_disabled(monkeypatch, access_security):
     from backend.main import app
     from backend.config import get_config
     from backend.compact.types import CompactEvent
@@ -297,7 +297,7 @@ async def test_compact_run_chat_mode_stays_reliable_only_when_prompt_control_dis
 
     monkeypatch.setattr(app.state, "compact_orchestrator", _CapturingOrchestrator(), raising=False)
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url=access_security.base_url, headers=access_security.headers) as client:
         body = {
             "mode": "chat",
             "messages": [{"role": "user", "content": "hello"}],
@@ -319,11 +319,11 @@ async def test_compact_run_chat_mode_stays_reliable_only_when_prompt_control_dis
 
 
 @pytest.mark.asyncio
-async def test_compact_run_returns_503_when_orchestrator_unavailable(monkeypatch):
+async def test_compact_run_returns_503_when_orchestrator_unavailable(monkeypatch, access_security):
     from backend.main import app
 
     monkeypatch.setattr(app.state, "compact_orchestrator", None, raising=False)
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url=access_security.base_url, headers=access_security.headers) as client:
         body = {
             "mode": "chat",
             "messages": [

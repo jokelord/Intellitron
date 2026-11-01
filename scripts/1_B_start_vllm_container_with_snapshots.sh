@@ -12,7 +12,9 @@ set -euo pipefail
 CONTAINER_TAG="nvcr.io/nvidia/vllm:26.06-py3"
 PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 source "$PROJECT_ROOT/scripts/_workspace_paths.sh"
-YAML_OVERALL="$(expand_home_path "${CONFIG_OVERALL_PATH:-$PROJECT_ROOT/config/config-overall.yaml}")"
+source "$PROJECT_ROOT/scripts/_security_preflight.sh"
+security_preflight vllm || exit 1
+YAML_OVERALL="$LLM_OVERALL_CONFIG"
 DOCKER_BIN="${VLLM_DOCKER_BIN:-docker}"
 
 # 旧版（26.03）引入的持久化编译缓存方案暂时禁用，供 26.06 端到端实验使用。

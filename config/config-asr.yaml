@@ -170,22 +170,8 @@ runtime:
   shutdown_timeout_seconds: 300
 
 browser_security:
-  # 是否让后端和前端启动脚本启用本地 HTTPS。
-  https_enabled: false
-  # 是否要求 Voice 只能运行在 HTTPS 或 localhost 安全上下文。
+  # TLS is shared security.tls, terminated only by the LAN gateway.
   require_secure_context_for_voice: true
-  # Android/Desktop 需要信任的本地 CA 证书路径。
-  ca_certificate_path: data/asr-tls/llm-deployment-ca.crt
-  # 后端和前端 HTTPS 使用的服务器证书路径。
-  certificate_path: data/asr-tls/llm-deployment-server.crt
-  # 服务器证书对应的私钥路径。
-  private_key_path: data/asr-tls/llm-deployment-server.key
-  # 证书必须精确包含的 DNS/IP SAN；修改后需要重新生成证书。
-  subject_alt_names:
-    - localhost
-    - 127.0.0.1
-    - 192.168.1.88
-    - 192.168.2.54
 
 debug:
   # 是否将成功转写的精确 WAV 通过 WebSocket 返回给当前页面用于回放；不落盘。

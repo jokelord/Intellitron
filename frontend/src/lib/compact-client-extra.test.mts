@@ -1,3 +1,5 @@
+import {withAuthenticatedAccess} from "./access-security-test-helpers.mts";
+withAuthenticatedAccess();
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { runCompactSSE } from "./compact-client.ts";
@@ -27,7 +29,7 @@ test("regression: runCompactSSE parses a single data: event and calls onEvent", 
   try {
     const events: unknown[] = [];
     await runCompactSSE({
-      url: "/v1/compact/run",
+      url: "/api/backend/v1/compact/run",
       body: { mode: "chat" },
       onEvent: (ev) => events.push(ev),
     });
@@ -63,7 +65,7 @@ test("regression: runCompactSSE streams multiple data: events as they arrive", a
   try {
     const events: { kind: string; text?: string }[] = [];
     await runCompactSSE({
-      url: "/v1/compact/run",
+      url: "/api/backend/v1/compact/run",
       body: { mode: "chat" },
       onEvent: (ev) => events.push(ev as { kind: string; text?: string }),
     });
@@ -94,7 +96,7 @@ test("regression: runCompactSSE handles events split across chunk boundaries", a
   try {
     const events: unknown[] = [];
     await runCompactSSE({
-      url: "/v1/compact/run",
+      url: "/api/backend/v1/compact/run",
       body: { mode: "chat" },
       onEvent: (ev) => events.push(ev),
     });
@@ -112,7 +114,7 @@ test("regression: runCompactSSE throws on non-2xx status", async () => {
   try {
     await assert.rejects(
       runCompactSSE({
-        url: "/v1/compact/run",
+        url: "/api/backend/v1/compact/run",
         body: { mode: "chat" },
         onEvent: () => {},
       }),

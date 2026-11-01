@@ -1,6 +1,7 @@
 /** Browser-camera manual photo capture backed by owner-leased media streams. */
 'use client';
 
+import {useManualMediaAdmission} from '../lib/use-manual-media-admission';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Camera, CameraOff, Circle, Loader2, RefreshCw } from 'lucide-react';
 import { llmClient } from '@/lib/api';
@@ -143,6 +144,11 @@ export default function CameraCapture({
   const [cameraStates, setCameraStates] = useState<Map<string, CameraState>>(new Map());
   const [isEnumerating, setIsEnumerating] = useState(false);
   const canCapture = currentImageCount < maxImages;
+  const resetDeniedMedia = useCallback(() => {
+    setCameraStates((previous) => new Map(Array.from(previous.keys()).map((key) => [key, { ...DEFAULT_CAMERA_STATE }])));
+    setIsEnumerating(false);
+  }, []);
+  const beginMediaOperation = useManualMediaAdmission(resetDeniedMedia);
 
   const updateCameraState = useCallback((deviceId: string, patch: Partial<CameraState>) => {
     setCameraStates((previous) => {
@@ -158,10 +164,13 @@ export default function CameraCapture({
   );
 
   const enumerateDevices = useCallback(async (refresh = false) => {
+    const isCurrent = beginMediaOperation();
+    if (!isCurrent()) return;
     setIsEnumerating(true);
     try {
       if (refresh) browserMediaSourceRegistry.clearDeviceCache();
       const cameras = await browserMediaSourceRegistry.enumerateCameraDevices();
+      if (!isCurrent()) return;
       setDevices(cameras);
       setCameraStates((previous) => {
         const next = new Map<string, CameraState>();
@@ -176,19 +185,21 @@ export default function CameraCapture({
         return next;
       });
     } catch {
-      setDevices([]);
+      if (isCurrent()) setDevices([]);
     } finally {
-      setIsEnumerating(false);
+      if (isCurrent()) setIsEnumerating(false);
     }
-  }, []);
+  }, [beginMediaOperation]);
 
   useEffect(() => {
     void enumerateDevices();
   }, [enumerateDevices]);
 
   const startCamera = useCallback(async (deviceId: string) => {
+    const isCurrent = beginMediaOperation();
+    if (!isCurrent()) return;
     const current = getCameraState(deviceId);
-    if (current.stream || current.isLoading) return;
+    if (current.stream?.active || current.isLoading) return;
     updateCameraState(deviceId, { isLoading: true, error: null });
     try {
       const lease = await browserMediaSourceRegistry.acquireCamera({
@@ -197,11 +208,12 @@ export default function CameraCapture({
         width: captureDimension,
         height: captureDimension,
       });
+      if (!isCurrent()) {lease.release();return;}
       updateCameraState(deviceId, { stream: lease.stream, isLoading: false });
     } catch (error) {
-      updateCameraState(deviceId, { isLoading: false, error: cameraError(error) });
+      if (isCurrent()) updateCameraState(deviceId, { isLoading: false, error: cameraError(error) });
     }
-  }, [captureDimension, getCameraState, updateCameraState]);
+  }, [beginMediaOperation, captureDimension, getCameraState, updateCameraState]);
 
   const stopCamera = useCallback((deviceId: string) => {
     browserMediaSourceRegistry.releaseSource(`camera:${deviceId}`, MANUAL_CAMERA_OWNER_ID);
@@ -209,9 +221,13 @@ export default function CameraCapture({
   }, [updateCameraState]);
 
   const capturePhoto = useCallback(async (deviceId: string) => {
+    const isCurrent = beginMediaOperation();
+    if (!isCurrent()) return;
     const canvas = canvasRef.current;
     const state = getCameraState(deviceId);
-    if (!canvas || !canCapture || !state.stream || state.isCapturing) return;
+    if (!canvas || !canCapture || !state.stream?.active || state.isCapturing) return;
+    const isCaptureCurrent = () => isCurrent()
+      && browserMediaSourceRegistry.getLeasedStream(`camera:${deviceId}`, MANUAL_CAMERA_OWNER_ID) === state.stream;
     const video = document.querySelector<HTMLVideoElement>(`video[data-device-id="${deviceId}"]`);
     const context = canvas.getContext('2d');
     if (!video || !context) return;
@@ -227,16 +243,18 @@ export default function CameraCapture({
       const blob = await new Promise<Blob>((resolve, reject) => {
         canvas.toBlob((value) => value ? resolve(value) : reject(new Error('canvas.toBlob 返回 null')), 'image/jpeg', 0.9);
       });
+      if (!isCaptureCurrent()) return;
       const file = new File([blob], 'capture.jpg', { type: 'image/jpeg' });
       const processed = await llmClient.processImageBinary(file, 'auto');
-      onCapture(processed.image);
+      if (isCaptureCurrent()) onCapture(processed.image);
     } catch (error) {
+      if (!isCaptureCurrent()) return;
       console.warn('图片后端处理失败，使用原始图片:', error);
       onCapture(canvas.toDataURL('image/jpeg', 0.9));
     } finally {
-      updateCameraState(deviceId, { isCapturing: false });
+      if (isCaptureCurrent()) updateCameraState(deviceId, { isCapturing: false });
     }
-  }, [canCapture, getCameraState, maxDimension, onCapture, updateCameraState]);
+  }, [beginMediaOperation, canCapture, getCameraState, maxDimension, onCapture, updateCameraState]);
 
   const closeAllCameras = useCallback(() => {
     stopAllCameraStreams();

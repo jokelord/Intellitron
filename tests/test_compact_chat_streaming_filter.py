@@ -106,8 +106,7 @@ def _spy_on_llm_chat(monkeypatch, captured: dict):
 
 
 async def test_chat_completions_streams_forwards_enable_thinking_extra_body(
-    monkeypatch, _restore_config
-):
+    monkeypatch, _restore_config, access_security):
     """Normal chat turns may opt into model reasoning via enable_thinking."""
     from backend.config import get_config
     cfg = get_config()
@@ -128,7 +127,7 @@ async def test_chat_completions_streams_forwards_enable_thinking_extra_body(
         "enable_thinking": True,
     }
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url=access_security.base_url, headers=access_security.headers) as client:
         async with client.stream("POST", "/v1/chat/completions", json=request_body) as resp:
             assert resp.status_code == 200
             body = b""
@@ -160,8 +159,7 @@ def _spy_on_llm_chat_completion(monkeypatch, captured: dict):
 
 
 async def test_chat_completions_streams_drops_pre_compact_messages(
-    monkeypatch, _restore_config
-):
+    monkeypatch, _restore_config, access_security):
     """The streaming chat endpoint must drop messages marked
     metadata.pre_compact: true before they reach the LLM."""
     from backend.config import get_config
@@ -191,7 +189,7 @@ async def test_chat_completions_streams_drops_pre_compact_messages(
         "temperature": 0.7,
     }
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url=access_security.base_url, headers=access_security.headers) as client:
         async with client.stream("POST", "/v1/chat/completions", json=request_body) as resp:
             assert resp.status_code == 200
             body = b""
@@ -215,8 +213,7 @@ async def test_chat_completions_streams_drops_pre_compact_messages(
 
 
 async def test_chat_completions_streams_replaces_compact_summary_with_envelope(
-    monkeypatch, _restore_config
-):
+    monkeypatch, _restore_config, access_security):
     """The streaming chat endpoint must replace compact_summary
     messages with the envelope and drop the pre-summary history."""
     from backend.config import get_config
@@ -247,7 +244,7 @@ async def test_chat_completions_streams_replaces_compact_summary_with_envelope(
         "temperature": 0.7,
     }
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url=access_security.base_url, headers=access_security.headers) as client:
         async with client.stream("POST", "/v1/chat/completions", json=request_body) as resp:
             assert resp.status_code == 200
             body = b""
@@ -276,8 +273,7 @@ async def test_chat_completions_streams_replaces_compact_summary_with_envelope(
 
 
 async def test_chat_completions_streams_no_op_when_no_metadata(
-    monkeypatch, _restore_config
-):
+    monkeypatch, _restore_config, access_security):
     """Defense-in-depth: if frontend sends messages WITHOUT metadata
     (e.g. external OpenAI client, or the broken pre-fix frontend),
     the filter must not crash. It is a graceful no-op and the LLM
@@ -305,7 +301,7 @@ async def test_chat_completions_streams_no_op_when_no_metadata(
         "temperature": 0.7,
     }
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url=access_security.base_url, headers=access_security.headers) as client:
         async with client.stream("POST", "/v1/chat/completions", json=request_body) as resp:
             assert resp.status_code == 200
             body = b""
@@ -325,8 +321,7 @@ async def test_chat_completions_streams_no_op_when_no_metadata(
 
 
 async def test_chat_completions_non_streaming_does_not_inject_compact_control_or_escape_sentinel(
-    monkeypatch, _restore_config
-):
+    monkeypatch, _restore_config, access_security):
     """Non-streaming chat must not receive compact-control prompt mutations."""
     from backend.config import get_config
     cfg = get_config()
@@ -351,7 +346,7 @@ async def test_chat_completions_non_streaming_does_not_inject_compact_control_or
         "temperature": 0.7,
     }
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url=access_security.base_url, headers=access_security.headers) as client:
         resp = await client.post("/v1/chat/completions", json=request_body)
 
     assert resp.status_code == 200
@@ -364,8 +359,7 @@ async def test_chat_completions_non_streaming_does_not_inject_compact_control_or
 
 
 async def test_responses_streaming_filters_metadata_without_compact_control_injection(
-    monkeypatch, _restore_config
-):
+    monkeypatch, _restore_config, access_security):
     """/responses streaming must pass original messages into the shared chat preprocessing path."""
     from backend.config import get_config
     cfg = get_config()
@@ -389,7 +383,7 @@ async def test_responses_streaming_filters_metadata_without_compact_control_inje
         "max_tokens": 50,
     }
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url=access_security.base_url, headers=access_security.headers) as client:
         async with client.stream("POST", "/v1/responses", json=request_body) as resp:
             assert resp.status_code == 200
             body = b""
@@ -408,8 +402,7 @@ async def test_responses_streaming_filters_metadata_without_compact_control_inje
 
 
 async def test_responses_non_streaming_does_not_inject_compact_control_or_escape_sentinel(
-    monkeypatch, _restore_config
-):
+    monkeypatch, _restore_config, access_security):
     """/responses non-streaming must use the same unmodified normal prompt path."""
     from backend.config import get_config
     cfg = get_config()
@@ -433,7 +426,7 @@ async def test_responses_non_streaming_does_not_inject_compact_control_or_escape
         "max_tokens": 50,
     }
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url=access_security.base_url, headers=access_security.headers) as client:
         resp = await client.post("/v1/responses", json=request_body)
 
     assert resp.status_code == 200

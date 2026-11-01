@@ -29,6 +29,7 @@ import re
 import yaml
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from backend.security.config import SecurityConfig, resolve_overall_config_path
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, List, Optional
 
@@ -1061,6 +1062,7 @@ class AppConfig:
     computer_use: ComputerUseConfig = field(default_factory=ComputerUseConfig)
     asr: Optional["AsrConfig"] = None
     local_memory: LocalMemoryConfig = field(default_factory=LocalMemoryConfig)
+    security: Optional["SecurityConfig"] = None
 
 
 class ConfigLoader:
@@ -1087,7 +1089,11 @@ class ConfigLoader:
         Args:
             config_path: 总配置文件路径，默认为 config/config-overall.yaml
         """
-        self.config_path = Path(config_path or CONFIG_PATH).expanduser()
+        # Explicit fixtures may replace CONFIG_PATH; environment overrides use
+        # the shared selector consumed by admin/preflight as well.
+        if config_path is None and not (os.environ.get("CONFIG_OVERALL_PATH") or os.environ.get("LLM_OVERALL_CONFIG")):
+            config_path = CONFIG_PATH
+        self.config_path = resolve_overall_config_path(config_path, PROJECT_ROOT)
         # 合并后的所有 YAML 章节数据（section -> dict）
         self._data: dict = {}
         self._config: Optional[AppConfig] = None
@@ -1234,7 +1240,11 @@ class ConfigLoader:
         # 3. 解析各模块配置（顺序敏感：sglang/vllm 先解析供 model fallback 使用；
         # vision_upload 先解析供 model 图片字段回退使用；此处为保持最小改动，
         # model 内部自行按 section fallback 读取，不依赖先解析的对象）。
+        from backend.security.config import load_security_config
+        security_config = (load_security_config(self.config_path, PROJECT_ROOT)
+                           if overall.get("security") else None)
         self._config = AppConfig(
+            security=security_config,
             model=self._parse_model_config(),
             inference=self._parse_inference_config(),
             kv_cache=self._parse_kv_cache_config(),
@@ -1583,11 +1593,13 @@ class ConfigLoader:
 
     def _parse_server_config(self) -> ServerConfig:
         """解析服务器配置"""
+        if self._get("server", "api_key") is not None:
+            raise ValueError("server.api_key is deprecated; migrate to overall security policy and per-IP tokens")
         return ServerConfig(
             host=self._get("server", "host", "0.0.0.0"),
             port=self._get_int("server", "port", 8090),
             workers=self._get_int("server", "workers", 1),
-            api_key=self._get("server", "api_key"),  # null → None（不启用认证）
+            api_key=None,  # Deprecated; access security owns authentication.
             cors_origins=self._get("server", "cors_origins", "*"),
             session_hub_heartbeat_seconds=self._get_float(
                 "server", "session_hub_heartbeat_seconds", 15.0

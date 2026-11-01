@@ -359,6 +359,8 @@ export function getWebUIAvatarPath(config: WebUIConfig | undefined, role: "user"
   if (/^(?:https?:)?\/\//i.test(trimmed) || trimmed.startsWith("data:") || trimmed.startsWith("blob:")) {
     return trimmed;
   }
+  if (trimmed.startsWith("/api/backend/v1/webui/assets/")) return trimmed;
+  if (trimmed.startsWith("/v1/webui/assets/")) return `/api/backend${trimmed}`;
 
   const publicMarker = "/public/";
   const normalized = trimmed.replace(/\\/g, "/");

@@ -34,14 +34,19 @@ function resolveBackendBaseUrl(): string {
 
   for (const candidate of candidates) {
     if (!candidate) continue;
+    let url: URL;
     try {
-      const url = new URL(candidate);
-      if (url.protocol === 'http:' || url.protocol === 'https:') {
-        return candidate.replace(/\/$/, '');
-      }
+      url = new URL(candidate);
     } catch {
       // Relative browser-only API bases such as /api/backend are not backend targets.
+      continue;
     }
+    if (!['http:', 'https:'].includes(url.protocol)
+        || !['localhost','127.0.0.1','[::1]'].includes(url.hostname)
+        || url.username || url.password) throw new Error('Backend proxy target must be loopback');
+    // Match the backend's real IPv4 loopback peer check independently of DNS.
+    if (url.hostname === 'localhost') url.hostname = '127.0.0.1';
+    return url.toString().replace(/\/$/, '');
   }
 
   return DEFAULT_BACKEND_API_BASE_URL;
@@ -62,6 +67,11 @@ function buildForwardHeaders(request: Request): Headers {
 
   if (contentType) headers.set('content-type', contentType);
   if (authorization) headers.set('authorization', authorization);
+  // The backend verifies the local browser authority and exact Origin. Never
+  // copy gateway credentials, cookies or any client/proxy identity headers.
+  headers.set('host', request.headers.get('host') ?? new URL(request.url).host);
+  const origin = request.headers.get('origin');
+  if (origin) headers.set('origin', origin);
 
   return headers;
 }
@@ -153,7 +163,10 @@ async function proxy(request: Request, context: RouteContext): Promise<Response>
     }
     throw error;
   }
-  const targetUrl = buildTargetUrl(request, path);
+  let targetUrl: string;
+  try {targetUrl = buildTargetUrl(request, path);} catch {
+    return Response.json({error:'invalid_backend_target'}, {status:502});
+  }
   const startedAt = Date.now();
   if (shouldLogProxySuccess()) {
     console.info(`[backend-proxy] -> ${method} ${targetUrl}`);

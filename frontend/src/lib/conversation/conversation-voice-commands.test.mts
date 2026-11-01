@@ -5,13 +5,19 @@ import test, { type TestContext } from 'node:test';
 const require = createRequire(import.meta.url);
 const { createRenderer, installTask6TypeScriptHook } = require('../vision-automation/react-component-renderer.cjs');
 installTask6TypeScriptHook(fileURLToPath(new URL('../../../', import.meta.url)));
+const {beforeEach} = require('node:test');
+beforeEach(async () => {
+  const previous=globalThis.fetch;
+  globalThis.fetch=async()=>Response.json({authenticated:true,client_ip:'192.168.1.30',method:'token',expires_at:2000000000});
+  try {await require('../access-security.ts').fetchAccessStatus();} finally {globalThis.fetch=previous;}
+});
 const React = require('react');
 const {useConversationState} = require('./use-conversation-state.ts');
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 // Only browser-native audio, sockets and storage are replaced; both shared hooks,
 // the existing useVoiceInput controller and the actual React renderer stay real.
-function harness(t: TestContext, init: Record<string, unknown> = {}) {
+function harness(t: TestContext, init: Record<string, unknown> = {}, localBackendPort?: number) {
   const {useConversationVoice} = require('./use-conversation-voice.ts');
   const {useConversationCommands} = require('./use-conversation-commands.ts');
   const tracks: any[] = [], contexts: any[] = [], worklets: any[] = [], sockets: any[] = [];
@@ -38,7 +44,8 @@ function harness(t: TestContext, init: Record<string, unknown> = {}) {
     static OPEN = 1;
     readyState = 0; bufferedAmount = 0; binaryType = ''; sent: unknown[] = [];
     onopen: any; onmessage: any; onclose: any; onerror: any;
-    constructor() {super(); sockets.push(this);}
+    url: string;
+    constructor(url: string) {super(); this.url=url; sockets.push(this);}
     open() {this.readyState = 1; this.onopen?.();}
     event(value: unknown) {const data = value instanceof ArrayBuffer ? value : JSON.stringify(value); this.onmessage?.({data}); this.dispatchEvent(new MessageEvent('message', {data}));}
     send(value: unknown) {this.sent.push(value); if(typeof value === 'string' && JSON.parse(value).type === 'abort') queueMicrotask(() => this.event({type: 'aborted'}));}
@@ -50,7 +57,8 @@ function harness(t: TestContext, init: Record<string, unknown> = {}) {
   const pageDocument = Object.assign(new EventTarget(), {visibilityState: 'visible', activeElement: null, hasFocus: () => pageDocument.visibilityState === 'visible'});
   const originalGlobals = new Map<string, PropertyDescriptor | undefined>();
   function setGlobal(name: string, value: unknown) {originalGlobals.set(name, Object.getOwnPropertyDescriptor(globalThis, name)); Object.defineProperty(globalThis, name, {configurable: true, writable: true, value});}
-  setGlobal('window', {AudioContext, AudioWorkletNode: Worklet, isSecureContext: true, location: {protocol: 'https:', hostname: 'localhost', port: '8090'}, localStorage: {getItem: (key: string) => storage.get(key) ?? null, setItem: (key: string, value: string) => storage.set(key,value), removeItem: (key: string) => storage.delete(key)}, setInterval: (fn: () => void) => {intervals.set(++timerId, fn); return timerId;}, clearInterval: (id: number) => intervals.delete(id)});
+  setGlobal('window', {AudioContext, AudioWorkletNode: Worklet, isSecureContext: true, location: {protocol: 'https:', hostname: 'localhost', host: 'localhost:8443', port: '8443'}, localStorage: {getItem: (key: string) => storage.get(key) ?? null, setItem: (key: string, value: string) => storage.set(key,value), removeItem: (key: string) => storage.delete(key)}, setInterval: (fn: () => void) => {intervals.set(++timerId, fn); return timerId;}, clearInterval: (id: number) => intervals.delete(id)});
+  if (localBackendPort !== undefined) Object.assign(window.location, {protocol:'http:',host:'localhost:3000',port:'3000'});
   setGlobal('document', pageDocument);
   setGlobal('navigator', {mediaDevices: {getUserMedia: async () => {permissionRequests++; if(failPermission) throw new Error('permission request failed'); const track = {stopped: false, onended: null, stop() {this.stopped = true;}}; tracks.push(track); return {getTracks: () => [track]};}}});
   setGlobal('AudioWorkletNode', Worklet); setGlobal('WebSocket', Socket);
@@ -59,6 +67,7 @@ function harness(t: TestContext, init: Record<string, unknown> = {}) {
   URL.revokeObjectURL = (url: string) => {revoked.push(url); originalRevoke(url);};
   t.mock.method(console, 'warn', () => {});
   const config = {enabled: true, sampleRateHz: 16000, captureFrameMs: 20, inputGainDb: 0, inputGainMinDb: -12, inputGainMaxDb: 30, inputGainStepDb: 1, clipLimit: .999, autoSend: true, streaming: false, websocketPath: '/v1/asr/stream', requireSecureContext: true, abortTimeoutSeconds: .05, maxBufferedFrames: 250, dictationMagicSend: {commands: [], pollIntervalMs: 100}, browserConstraints: {echoCancellation: false, noiseSuppression: false, autoGainControl: false}, backendPort: 8090};
+  if (localBackendPort !== undefined) config.backendPort = localBackendPort;
   const options: any = {busy: false, pendingAcceptance: false, cycleRunning: false, cycleStatus: 'idle', pageMode: 'text', ...init};
   let current: any;
   let compactResponder = async (_body: any, _event: any) => {};
@@ -87,6 +96,12 @@ function harness(t: TestContext, init: Record<string, unknown> = {}) {
   };
   return {get current() {return current;}, renderer, act, refresh, start, options, config, sends, compactRequests, storage, intervals, tracks, contexts, worklets, sockets, revoked, permissionRequests: () => permissionRequests, failPermission(value: boolean) {failPermission = value;}, visibility(value: string) {act(() => {pageDocument.visibilityState = value; pageDocument.dispatchEvent(new Event('visibilitychange'));});}, compactResponder(fn: typeof compactResponder) {compactResponder = fn;}, pageDocument};
 }
+
+test('mounted local voice opens the authenticated configured backend port without a gateway socket',async t=>{
+  const h=harness(t,{},9127);const socket=await h.start();
+  assert.equal(socket.url,'ws://127.0.0.1:9127/v1/asr/stream');
+  assert.equal(h.sends.length,0);
+});
 
 // Visibility is a reactive retry signal, while terminal/admission own resume.
 // Hiding a page must never suspend its existing user-activated capture graph.

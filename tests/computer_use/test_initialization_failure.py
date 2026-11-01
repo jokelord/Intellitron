@@ -13,7 +13,7 @@ import yaml
     ("disabled", "UNAVAILABLE"),
 ])
 async def test_initialization_status_survives_startup_to_command_and_config(
-        tmp_path, monkeypatch, caplog, failure_mode, expected_code):
+        tmp_path, monkeypatch, caplog, failure_mode, expected_code, access_security):
     import backend.main as main
     from fastapi.testclient import TestClient
     from backend.computer_use.executable_protocol import execute_vision_desktop_command
@@ -56,7 +56,7 @@ async def test_initialization_status_survives_startup_to_command_and_config(
         assert ('NATIVE_PLATFORM_INTEGRATION_UNIMPLEMENTED' in result.text) == (failure_mode == 'disabled')
         assert 'private startup details' not in result.text
         assert result.attachment is None
-        status = TestClient(main.app).get('/config').json()['computer_use']
+        status = access_security.client(main.app).get('/config').json()['computer_use']
         assert status['runtime_mode'] == 'unavailable'
         assert status['initialization_error_code'] == (None if failure_mode == 'disabled' else expected_code)
         if failure_mode == 'operator':

@@ -13,7 +13,7 @@ import pytest
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-LAUNCHER = PROJECT_ROOT / "scripts/2_start_OCR_LM_with_SGLang_backend.sh"
+LAUNCHER = PROJECT_ROOT / "scripts/2_optional_A_start_OCR_LM_with_SGLang_backend.sh"
 WORKSPACE_HELPERS = PROJECT_ROOT / "scripts/_workspace_paths.sh"
 
 
@@ -73,6 +73,9 @@ def _write_fake_workspace(tmp_path: Path) -> tuple[Path, dict[str, str], int, in
     )
     launcher.chmod(0o755)
     (scripts / "_workspace_paths.sh").write_text(WORKSPACE_HELPERS.read_text())
+    import shutil
+    for name in ("_security_preflight.sh", "security_admin.py", "path_utils.py"):
+        shutil.copy2(PROJECT_ROOT / "scripts" / name, scripts / name)
     (scripts / "paddle_ocr_service.py").write_text("# fake wrapper marker\n")
     model_dir = project / "models/PaddleOCR-VL-1.6"
     model_dir.mkdir(parents=True)
@@ -108,7 +111,7 @@ LLMDeploymentSGLangBackend:
     )
     (config / "paddleocr-vl-thor-model-manifest.json").write_text("{}")
     (config / "config-overall.yaml").write_text(
-        "server: config/config-server.yaml\nmisc: config/config-misc.yaml\n"
+        "server: config/config-server.yaml\nagent_operation: config/config-misc.yaml\n"
     )
     (config / "config-server.yaml").write_text("ocr:\n  cuda_memory_limit_gb: 16\n")
     (config / "config-misc.yaml").write_text(
@@ -229,7 +232,7 @@ with events.open("a") as stream:
     fake_python.write_text(
         """#!/bin/bash
 set -euo pipefail
-if [ "${1:-}" = "-" ] || [[ "${1:-}" == *paddle_ocr_preflight.py ]]; then
+if [ "${1:-}" = "-" ] || [[ "${1:-}" == *paddle_ocr_preflight.py ]] || [[ "${1:-}" == *security_admin.py ]]; then
     exec "$REAL_PYTHON" "$@"
 fi
 exec "$REAL_PYTHON" "$FAKE_COMPONENT_PROGRAM" "$@"
@@ -287,6 +290,7 @@ raise SystemExit(1)
     env = {
         **os.environ,
         "REAL_PYTHON": sys.executable,
+        "PYTHONPATH": str(PROJECT_ROOT),
         "FAKE_COMPONENT_PROGRAM": str(component_program),
         "FAKE_EVENT_LOG": str(event_log),
         "OCR_PREFLIGHT": str(preflight),
@@ -635,6 +639,47 @@ def test_cleanup_kills_descendant_when_leader_exits_after_group_term(
     assert "signal:sglang:SIGTERM" in events
     assert "signal:sglang-descendant:SIGTERM" in events
     assert _port_is_free(sglang_port)
+
+
+def test_recorded_group_exit_between_poll_and_escalation_is_safe_completion():
+    command = f"""
+set -euo pipefail
+source {shlex.quote(str(LAUNCHER))}
+setsid sleep 30 &
+owned=$!
+trap 'if [ -n "$owned" ]; then kill -TERM -- "-$owned" 2>/dev/null || true; fi' EXIT
+while true; do
+    process_stat_fields "$owned"
+    if [ "${{PROCESS_STAT_FIELDS[2]}}" = "$owned" ] && [ "${{PROCESS_STAT_FIELDS[3]}}" = "$owned" ]; then break; fi
+    kill -0 "$owned"
+    sleep 0.005
+done
+record_or_report_early_exit sglang "$owned"
+kill -TERM -- "-$owned"
+wait "$owned" 2>/dev/null || true
+owned=""
+# Emulate completion after stop_component's membership poll but before KILL.
+signal_verified_component sglang KILL
+"""
+    result = subprocess.run(["bash","-c",command],capture_output=True,text=True,timeout=3)
+    assert result.returncode == 0, (result.stdout,result.stderr)
+    assert "Refusing to signal" not in result.stderr
+
+
+def test_identity_capture_rejects_child_before_it_owns_a_session():
+    child = subprocess.Popen(["sleep", "30"])
+    try:
+        command = f"""
+set -euo pipefail
+source {shlex.quote(str(LAUNCHER))}
+if record_component_identity sglang {child.pid}; then exit 42; fi
+"""
+        result=subprocess.run(["bash","-c",command],capture_output=True,text=True,timeout=3)
+        assert result.returncode==0,(result.stdout,result.stderr)
+        assert child.poll() is None
+    finally:
+        child.terminate()
+        child.wait(timeout=3)
 
 
 def test_identity_mismatch_refuses_to_signal_replacement_process(tmp_path: Path) -> None:

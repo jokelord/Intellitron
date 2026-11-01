@@ -1,3 +1,4 @@
+import {getAccessSnapshot, subscribeAccess} from "../access-security.ts";
 import { useEffect, useRef, useState } from "react";
 
 import type { KnownRequestRejection } from "../api.ts";
@@ -335,6 +336,8 @@ class RecoverableCaptureSource implements CaptureSource {
   }
 }
 
+const ACCESS_SUSPENDED_NOTICE = '访问权限失效，采样已暂停；重新登录后请手动结束并重新开始';
+
 export class VisionAutomationController {
   private options: VisionAutomationControllerOptions;
   private state = createInitialVisionAutomationState();
@@ -345,6 +348,7 @@ export class VisionAutomationController {
   private sources: readonly RecoverableCaptureSource[] = [];
   private transaction: SubmissionTransaction | null = null;
   private disposed = false;
+  private captureSuspended = false;
   private failedSourceState: FailedSourceState | null = null;
   private pendingRecoveryCycleState: PendingRecoveryCycleState | null = null;
   private acceptedImageBlockState: AcceptedImageBlockState | null = null;
@@ -396,6 +400,7 @@ export class VisionAutomationController {
   }
 
   getRecoveryError(): string | null {
+    if (this.captureSuspended) return ACCESS_SUSPENDED_NOTICE;
     return this.recoveryError ?? this.cleanupTransportState?.registrationError ?? null;
   }
 
@@ -437,6 +442,21 @@ export class VisionAutomationController {
     return () => this.listeners.delete(listener);
   }
 
+  /** Access loss is local capture suspension, never an automation Abort. */
+  async suspendCapture(): Promise<void> {
+    if (!this.state.armed || this.captureSuspended) return;
+    this.captureSuspended = true;
+    this.recoveryError = ACCESS_SUSPENDED_NOTICE;
+    this.acquisitionController?.abort(new DOMException('Capture access suspended', 'AbortError'));
+    const coordinator = this.coordinator;
+    this.coordinator = null;
+    const sources = this.sources;
+    const stopped = coordinator?.abort();
+    sources.forEach(source => source.dispose());
+    await stopped;
+    this.emit();
+  }
+
   async start(binding: AutomationBinding): Promise<boolean> {
     if (this.disposed) throw new Error("Vision automation controller is disposed");
     if (!this.options.config.enabled) throw new Error("Vision automation is disabled");
@@ -469,6 +489,7 @@ export class VisionAutomationController {
         await this.cancelCleanup(cleanup, { destroyContext: true });
       }
     }
+    this.captureSuspended = false;
     const sourceAttemptId = this.id("source");
     this.dispatch({
       type: "start_requested",
@@ -484,6 +505,7 @@ export class VisionAutomationController {
   }
 
   async retrySources(): Promise<boolean> {
+    if (this.captureSuspended) return false;
     const binding = this.state.binding;
     if (binding === null || this.state.phase !== "waiting_for_sources") {
       throw new Error("Vision automation is not waiting for sources");
@@ -498,6 +520,7 @@ export class VisionAutomationController {
   }
 
   async retryFailedSource(failedSource: FailedSourceIdentity): Promise<boolean> {
+    if (this.captureSuspended) return false;
     const binding = this.state.binding;
     const failedState = this.failedSourceState;
     if (binding === null || this.state.phase !== "paused_source_error" || failedState === null) {
@@ -564,6 +587,7 @@ export class VisionAutomationController {
   }
 
   async send(userText: string): Promise<boolean> {
+    if (this.captureSuspended) return false;
     if (this.options.isModelBusy()) {
       throw new Error("Cannot send Vision automation while the model is busy");
     }
@@ -1238,6 +1262,7 @@ export class VisionAutomationController {
     captureCycleId: string,
     selectedToken?: FullCaptureCallbackToken,
   ): Promise<void> {
+    if (this.captureSuspended) return;
     const binding = this.state.binding;
     if (binding === null || this.state.captureCycleId !== captureCycleId) {
       throw new Error("Cannot create a stale Vision automation capture cycle");
@@ -1985,6 +2010,9 @@ export function useVisionAutomation(
   const manualImageCount = controllerOptions.getManualDataUrls().length;
 
   useEffect(() => controller.subscribe((next) => setState({ ...next })), [controller]);
+  useEffect(() => subscribeAccess(() => {
+    if (!getAccessSnapshot().status?.authenticated) void controller.suspendCapture();
+  }), [controller]);
   useEffect(() => controller.setManualImageCount(manualImageCount), [controller, manualImageCount]);
   useEffect(() => {
     return () => {

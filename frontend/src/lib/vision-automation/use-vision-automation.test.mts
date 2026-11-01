@@ -1900,3 +1900,80 @@ test("tick counters stay cumulative while image and exact Data URL byte gauges r
   );
   await controller.dispose();
 });
+
+test('access suspension releases local capture without Abort, history changes or cleanup permission', async()=>{
+  const disposals={count:0};let commits=0, registrations=0;
+  const controller=createVisionAutomationController(createOptions({
+    acquireSources:async()=>[source(disposals)],
+    commitMessages:()=>{commits++;},registerAgentAbort:async()=>{registrations++;},
+  }));
+  try{
+    await controller.start(binding);
+    const before=controller.getState();const bundles=controller.getBundles();
+    assert.equal(typeof controller.suspendCapture,'function');
+    await controller.suspendCapture();
+    assert.equal(disposals.count,1);
+    assert.equal(controller.getState().armed,true);assert.deepEqual(controller.getState().binding,before.binding);
+    assert.equal(controller.getState().cleanupPending,null);assert.equal(commits,0);assert.equal(registrations,0);
+    assert.deepEqual(controller.getBundles(),bundles);assert.match(controller.getRecoveryError()??'',/访问/);
+    assert.equal(await controller.send('must not submit while suspended'),false);
+  }finally{await controller.dispose();}
+});
+test('late source permission after suspension cannot restart capture or touch another controller owner',async()=>{
+  const permission=deferred<readonly CaptureSource[]>();const staleDisposals={count:0};const otherDisposals={count:0};
+  const controller=createVisionAutomationController(createOptions({acquireSources:()=>permission.promise}));
+  const other=createVisionAutomationController(createOptions({acquireSources:async()=>[source(otherDisposals)]}));
+  try{
+    const starting=controller.start(binding);await other.start({...binding,automationTaskId:'other-task-00000001'});
+    await controller.suspendCapture();permission.resolve([source(staleDisposals)]);
+    assert.equal(await starting,false);assert.equal(staleDisposals.count,1);assert.equal(otherDisposals.count,0);
+    assert.equal(controller.getBundles().length,0);assert.equal(controller.getState().cleanupPending,null);
+    assert.equal(other.getState().armed,true);
+  }finally{await controller.dispose();await other.dispose();}
+});
+test('late admitted request callbacks cannot restart a suspended capture cycle or erase its notice',async()=>{
+  const disposals={count:0};let captures=0;let submitted:any;const completed=deferred<void>();
+  const original=source(disposals);
+  const controller=createVisionAutomationController(createOptions({
+    config:{...config,captureDuringInference:true},
+    acquireSources:async()=>[{...original,capture:async(signal)=>{captures++;return original.capture(signal);}}],
+    submit:async(input)=>{submitted=input;await completed.promise;},
+  }));
+  try{
+    await controller.start(binding);const sending=controller.send('Already submitted');await waitFor(()=>Boolean(submitted));
+    await controller.suspendCapture();const capturedBefore=captures;
+    await submitted.lifecycle.onRequestAccepted({type:'request_accepted',requestId:submitted.requestId});
+    await submitted.lifecycle.onStableTerminal({requestId:submitted.requestId,status:'terminal'});
+    completed.resolve();await sending;
+    assert.equal(captures,capturedBefore);assert.equal(disposals.count,1);assert.equal(controller.getState().armed,true);
+    assert.equal(controller.getState().cleanupPending,null);assert.match(controller.getRecoveryError()??'',/访问权限失效/);
+  }finally{completed.resolve();await controller.dispose();}
+});
+
+test('auth loss and regrant preserve existing cleanup token and its original context ownership without restarting sampling',async()=>{
+  const {fetchAccessStatus}=await import('../access-security.ts');const previous=globalThis.fetch;let allowed=true;let acquisitions=0;let adapter:any;
+  let messages=[historyMessage()];
+  globalThis.fetch=async()=>Response.json({authenticated:allowed,client_ip:'192.168.1.30',method:allowed?'token':null,expires_at:allowed?2000000000:null});
+  const options=createOptions({getMessages:()=>messages,commitMessages:next=>{messages=next;},acquireSources:async()=>{acquisitions++;return[source({count:0})];}});
+  function Harness(){adapter=useVisionAutomation({...options,disposeOnUnmount:false});return React.createElement('div');}
+  await fetchAccessStatus();const renderer=createRenderer(React.createElement(Harness));
+  try{
+    await adapter.start(binding);await adapter.send('Accepted image block');await adapter.abort();renderer.flush();
+    const cleanup=adapter.controller.getState().cleanupPending;assert.ok(cleanup);const before=JSON.stringify(messages);
+    allowed=false;await fetchAccessStatus();renderer.flush();allowed=true;await fetchAccessStatus();renderer.flush();
+    assert.equal(acquisitions,1);assert.equal(adapter.controller.getState().cleanupPending,cleanup);assert.equal(JSON.stringify(messages),before);
+    for(const foreign of [{...binding,pageGeneration:2},{...binding,mode:'agent' as const},{...binding,contextId:'other-context'}]){
+      assert.equal(await adapter.stageCleanupSend(foreign,'foreign-cleanup-request'),null);assert.equal(adapter.controller.getState().cleanupPending,cleanup);
+    }
+    await adapter.start({...binding,automationTaskId:'task-00000000002'});renderer.flush();const capturesBeforeLoss=acquisitions;
+    allowed=false;await fetchAccessStatus();renderer.flush();allowed=true;await fetchAccessStatus();renderer.flush();
+    assert.equal(acquisitions,capturesBeforeLoss);assert.equal(adapter.controller.getState().cleanupPending,cleanup);
+    assert.equal(adapter.controller.getState().binding.contextId,binding.contextId);assert.equal(await adapter.send('No automatic restart'),false);
+    assert.equal(JSON.stringify(messages),before);
+    // Ordinary pre-accept staging also cannot consume the permission.
+    const staged=await adapter.stageCleanupSend(binding,'same-context-cleanup-request');assert.ok(staged);staged.discard();
+    assert.equal(adapter.controller.getState().cleanupPending,cleanup);assert.equal(JSON.stringify(messages),before);
+    await adapter.controller.cancelCleanup(cleanup,{destroyContext:true});assert.equal(adapter.controller.getState().cleanupPending,null);
+    assert.equal(await adapter.stageCleanupSend({...binding,contextId:'replacement-context'},'replacement-cleanup-request'),null);
+  }finally{renderer.unmount();await adapter.controller.dispose();globalThis.fetch=previous;}
+});

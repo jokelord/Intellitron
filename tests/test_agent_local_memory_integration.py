@@ -397,7 +397,7 @@ def test_budget_never_discovers_mcp_for_future_routed_profile(monkeypatch, profi
 
 
 @pytest.mark.asyncio
-async def test_lifespan_binds_one_started_memory_service_and_config_uses_actual_snapshot(monkeypatch):
+async def test_lifespan_binds_one_started_memory_service_and_config_uses_actual_snapshot(monkeypatch, access_security):
     import backend.main as main
     events = []
     runtime_status = {"default_enabled": False, "available": False, "status": "degraded",
@@ -443,6 +443,7 @@ async def test_lifespan_binds_one_started_memory_service_and_config_uses_actual_
     monkeypatch.setattr("backend.agent.agent_runner.AgentRunner", Runner)
     monkeypatch.setattr("backend.asr.service.AsrService", Asr)
     monkeypatch.setitem(sys.modules, "backend.retrieval.local_memory", SimpleNamespace(LocalMemoryService=LocalMemory))
+    access_security.install(test_app)
     async with main.lifespan(test_app):
         memory = test_app.state.local_memory_service
         assert test_app.state.agent_runner.local_memory_service is memory
