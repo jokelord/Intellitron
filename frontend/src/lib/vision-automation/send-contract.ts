@@ -3,7 +3,7 @@ import {
   MAX_MANUAL_IMAGE_COUNT,
   MAX_REAL_IMAGES_PER_TURN,
 } from "./bundle-sampler.ts";
-import type { AgentToolConfigurationSnapshot } from "../agent-tool-configuration.ts";
+import { readAgentToolConfigurationSnapshot, type AgentToolConfigurationSnapshot } from "../agent-tool-configuration.ts";
 
 export type RequestLifecycleStatus = "unknown" | "accepted" | "running" | "terminal";
 
@@ -219,27 +219,9 @@ export function parseRequestAcceptedEvent(
   }
   let toolConfiguration: AgentToolConfigurationSnapshot | undefined;
   if (event.tool_configuration !== undefined) {
-    if (typeof event.tool_configuration !== "object" || event.tool_configuration === null || Array.isArray(event.tool_configuration)) {
-      throw new RequestAcceptanceIdentityError("request_accepted tool_configuration must be an object");
-    }
-    const raw = event.tool_configuration as Record<string, unknown>;
-    const isStringArray = (value: unknown): value is string[] => Array.isArray(value) && value.every((item) => typeof item === "string");
-    if (raw.locked !== true
-      || typeof raw.schema_version !== "number"
-      || typeof raw.catalog_revision !== "string"
-      || typeof raw.fingerprint !== "string"
-      || !isStringArray(raw.manager_agent_tools)
-      || !isStringArray(raw.basic_agent_tools)) {
-      throw new RequestAcceptanceIdentityError("request_accepted tool_configuration metadata is invalid");
-    }
-    toolConfiguration = {
-      locked: true,
-      schema_version: raw.schema_version,
-      catalog_revision: raw.catalog_revision,
-      fingerprint: raw.fingerprint,
-      manager_agent_tools: [...raw.manager_agent_tools],
-      basic_agent_tools: [...raw.basic_agent_tools],
-    };
+    const snapshot = readAgentToolConfigurationSnapshot(event.tool_configuration);
+    if (!snapshot) throw new RequestAcceptanceIdentityError("request_accepted tool_configuration metadata is invalid");
+    toolConfiguration = snapshot;
   }
   return {
     type: "request_accepted",

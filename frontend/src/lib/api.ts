@@ -584,6 +584,8 @@ export interface ConfigResponse {
     entry_agent_name?: string;
     business_tool_catalog?: AgentBusinessToolCatalog['tools'];
     default_profile_tools?: AgentBusinessToolCatalog['default_profile_tools'];
+    mcp_servers?: AgentBusinessToolCatalog['mcp_servers'];
+    default_profile_mcp_servers?: AgentBusinessToolCatalog['default_profile_mcp_servers'];
     tool_configuration_schema_version?: number;
     tool_catalog_revision?: string;
     schema_version?: number;
@@ -595,6 +597,9 @@ export interface ConfigResponse {
       catalog_revision: string;
       tools: AgentBusinessToolCatalog['tools'];
       defaults: AgentBusinessToolCatalog['default_profile_tools'];
+      default_profile_tools?: AgentBusinessToolCatalog['default_profile_tools'];
+      mcp_servers?: AgentBusinessToolCatalog['mcp_servers'];
+      default_profile_mcp_servers?: AgentBusinessToolCatalog['default_profile_mcp_servers'];
     };
   };
   cycle?: CycleConfigResponse;

@@ -149,3 +149,54 @@ test('structured tool configuration errors have stable, actionable messages', ()
   assert.match(formatAgentToolConfigurationRejection('tool_configuration_locked', 'A'), /session A/);
   assert.match(formatAgentToolConfigurationRejection('invalid_tool_configuration', 'A'), /无效/);
 });
+
+const mcpServers = [
+  {name:'rea',transport:'stdio',available:true,tool_count:229,catalog_revision:'rea-r1',exposure_mode:'full'},
+  {name:'empty',transport:'stdio',available:true,tool_count:0,catalog_revision:'empty-r1',exposure_mode:'full'},
+  {name:'offline',transport:'stdio',available:false,tool_count:null,catalog_revision:'',exposure_mode:'full',reason_code:'startup_failed',reason:'Server unavailable'},
+];
+const v2Config = () => ({
+  business_tool_catalog:catalog.tools,default_profile_tools:catalog.default_profile_tools,
+  tool_configuration_schema_version:2,tool_catalog_revision:'combined',
+  tool_configuration:{schema_version:2,catalog_revision:'combined',tools:catalog.tools,defaults:catalog.default_profile_tools,mcp_servers:mcpServers,default_profile_mcp_servers:{manager_agent:[],basic_agent:[]}},
+});
+test('v2 config reads nested MCP metadata with consistent aliases and preserves zero/unavailable distinction',()=>{
+  const parsed=readAgentToolServerConfig(v2Config())!;
+  assert.deepEqual(parsed.mcp_servers,mcpServers);
+  assert.deepEqual(parsed.default_profile_mcp_servers,{manager_agent:[],basic_agent:[]});
+  const config=v2Config();config.tool_configuration.schema_version=1;
+  assert.equal(readAgentToolServerConfig(config),null);
+  assert.equal(readAgentToolServerConfig({...v2Config(),tool_catalog_revision:'stale'}),null);
+  assert.equal(readAgentToolServerConfig({...v2Config(),tool_configuration:{...v2Config().tool_configuration,mcp_servers:[{...mcpServers[0],tool_count:null}]}}),null);
+});
+test('v2 cache uses independent keys, empty defaults, YAML order and removes unavailable/removed selections',()=>{
+  const parsed=readAgentToolServerConfig(v2Config())!;
+  assert.deepEqual(resolveAgentToolDefaults(parsed,{}).managerAgentMcpServers,[]);
+  const defaults=resolveAgentToolDefaults(parsed,{managerAgentMcpServers:[],basicAgentMcpServers:['offline','empty','rea','removed','rea']});
+  assert.deepEqual(defaults.managerAgentMcpServers,[]);
+  assert.deepEqual(defaults.basicAgentMcpServers,['rea','empty']);
+  assert.deepEqual(resolveAgentToolDefaults(parsed,{managerAgentMcpServers:'rea',basicAgentMcpServers:[1]}).basicAgentMcpServers,[]);
+  assert.deepEqual(getUnknownAgentToolIds(parsed,{managerAgentMcpServers:['offline','removed']}),['offline','removed']);
+  const built=buildAgentToolConfigurationCandidate({...defaults,managerAgentTools:['read_file'],basicAgentTools:[]},parsed);
+  assert.deepEqual(built,{schema_version:2,catalog_revision:'combined',manager_agent_tools:['read_file'],basic_agent_tools:[],manager_agent_mcp_servers:[],basic_agent_mcp_servers:['rea','empty']});
+});
+test('v2 accepted snapshot preserves MCP revisions and detached arrays; malformed mixed versions fail closed',()=>{
+  const raw={schema_version:2,catalog_revision:'combined',manager_agent_tools:[],basic_agent_tools:['read_file'],manager_agent_mcp_servers:[],basic_agent_mcp_servers:['rea'],mcp_catalog_revisions:{rea:'rea-r1'},locked:true,fingerprint:'v2-lock'};
+  const event={type:'request_accepted',request_id:'request-A',session_id:'A',tool_configuration:raw};
+  const accepted=parseRequestAcceptedEvent(event,'request-A')!.toolConfiguration!;
+  assert.deepEqual(accepted,raw);
+  raw.basic_agent_mcp_servers.push('other');raw.mcp_catalog_revisions.rea='mutated';
+  assert.deepEqual(accepted.basic_agent_mcp_servers,['rea']);assert.equal(accepted.mcp_catalog_revisions?.rea,'rea-r1');
+  assert.throws(()=>parseRequestAcceptedEvent({...event,tool_configuration:{...raw,basic_agent_mcp_servers:undefined}},'request-A'),/invalid/);
+  assert.throws(()=>parseRequestAcceptedEvent({...event,tool_configuration:{...raw,mcp_catalog_revisions:{}}},'request-A'),/invalid/);
+  assert.throws(()=>parseRequestAcceptedEvent({...event,tool_configuration:{...snapshot,basic_agent_mcp_servers:[]}},'request-A'),/invalid/);
+});
+test('pending candidates distinguish MCP selections and own their arrays',()=>{
+  const base={...candidate,schema_version:2,manager_agent_mcp_servers:[],basic_agent_mcp_servers:['rea']};
+  const first=reduceAgentToolSessionState(EMPTY_AGENT_TOOL_SESSION_STATE,{type:'begin',sessionId:'A',requestId:'r',candidate:base});
+  assert.deepEqual(first.sessions.A?.kind==='pending'&&first.sessions.A.candidate.basic_agent_mcp_servers,['rea']);
+  const changed=reduceAgentToolSessionState(first,{type:'begin',sessionId:'A',requestId:'r',candidate:{...base,basic_agent_mcp_servers:[]}});
+  assert.notEqual(changed,first);
+  base.basic_agent_mcp_servers.push('other');
+  assert.deepEqual(first.sessions.A?.kind==='pending'&&first.sessions.A.candidate.basic_agent_mcp_servers,['rea']);
+});

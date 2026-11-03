@@ -7,6 +7,8 @@ Agent 调度与会话管理 (Agent Runner)
 
 import asyncio
 import contextvars
+
+from backend.agent.mcp_tools import MCPToolProxy
 import hashlib
 import json
 import os
@@ -16,6 +18,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Collection
+from contextlib import aclosing
 from copy import copy, deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -430,7 +433,6 @@ def _cleanup_session_images(
 
 
 from smolagents import (
-    MCPClient,
     Tool,
     ToolCallingAgent,
     tool,
@@ -982,18 +984,7 @@ def _get_tools(
         tools.append(wikipedia_search_and_fetch_tool)
 
     if mcp_servers:
-        from mcp import StdioServerParameters
-
-        for srv in mcp_servers:
-            if srv.command and srv.args:
-                server_params = StdioServerParameters(
-                    command=srv.command,
-                    args=srv.args,
-                    env=srv.env if srv.env else None,
-                )
-                mcp_client = MCPClient(server_params)
-                mcp_tools = mcp_client.get_tools()
-                tools.extend(mcp_tools)
+        raise ValueError("Unmanaged MCP discovery is disabled; use an admitted MCP catalog selection")
 
     return tools
 
@@ -1006,10 +997,6 @@ def get_tools_from_config(
     """从 AppConfig 构建工具列表"""
     from backend.security.environment_builder import CommandRuntimeConfig
 
-    mcp_servers = []
-    if config.mcp and config.mcp.servers:
-        mcp_servers = config.mcp.servers
-
     if enable_selectable_wikipedia:
         enable_wikipedia = True
     elif config.web_tools:
@@ -1018,7 +1005,6 @@ def get_tools_from_config(
         enable_wikipedia = True
 
     return _get_tools(
-        mcp_servers=mcp_servers,
         enable_wikipedia=enable_wikipedia,
         command_runtime_config=CommandRuntimeConfig.from_agent_config(config.agent),
     )
@@ -1144,7 +1130,7 @@ class SmartToolCallingAgent(ToolCallingAgent):
         prompt_visible_tools = {
             name: t
             for name, t in self.tools.items()
-            if name not in self._PROMPT_HIDDEN_TOOL_NAMES
+            if name not in self._PROMPT_HIDDEN_TOOL_NAMES and not isinstance(t, MCPToolProxy)
         }
         agent_python_executable = (
             getattr(self, "_agent_python_executable", None) or "~/.agent/bin/python"
@@ -1206,6 +1192,10 @@ class SmartToolCallingAgent(ToolCallingAgent):
                         "tool_prompt_render_failed",
                         f"unselected business tool {business_name!r} leaked into rendered prompt",
                     )
+        if not self.native_tool_protocol:
+            external = [tool.mcp_tool_schema for tool in self.tools.values() if isinstance(tool, MCPToolProxy)]
+            if external:
+                system_prompt += "\n\nMCP tools (complete frozen definitions). Call with one arguments object; calls to the same server must use separate turns:\n" + json.dumps(external, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         return system_prompt
 
     def execute_tool_call(self, tool_name: str, arguments: dict[str, str] | str) -> Any:
@@ -1619,6 +1609,23 @@ class SmartToolCallingAgent(ToolCallingAgent):
         from backend.agent.orchestrator import ToolResult
 
         tool_calls = chat_message.tool_calls or []
+        mcp_servers = [self.tools[call.function.name].definition.server_name for call in tool_calls
+                       if call.function.name in self.tools and isinstance(self.tools[call.function.name], MCPToolProxy)]
+        if len(mcp_servers) != len(set(mcp_servers)):
+            from smolagents.utils import AgentParsingError
+            duplicate_servers=sorted({name for name in mcp_servers if mcp_servers.count(name)>1})
+            raise AgentParsingError(f"Calls to the same MCP server ({', '.join(duplicate_servers)}) must be issued in separate Agent turns; entire turn rejected before execution. No tool was executed.", self.logger)
+        has_mcp = bool(mcp_servers)
+        if has_mcp:
+            from backend.mcp.catalog import validate_instance
+            from smolagents.utils import AgentParsingError
+            for call in tool_calls:
+                proxy = self.tools.get(call.function.name)
+                if proxy is not None and isinstance(proxy, MCPToolProxy):
+                    try:
+                        validate_instance(proxy.mcp_tool_schema["function"]["parameters"], call.function.arguments)
+                    except ValueError as exc:
+                        raise AgentParsingError(f"MCP {proxy.name} arguments: {exc}. No tool was executed.", self.logger) from exc
         # A computer-use executable operation is stateful: the next operation
         # must consume the image returned by the previous one.  The
         # orchestrator intentionally runs one model turn as one stage, so two
@@ -1711,7 +1718,7 @@ class SmartToolCallingAgent(ToolCallingAgent):
             for call in tool_calls
         )
         has_vision_desktop = bool(vision_desktop_calls)
-        if len(tool_calls) <= 1 and not has_dispatch:
+        if len(tool_calls) <= 1 and not has_dispatch and not has_mcp:
             if not has_vision_desktop:
                 if not self.native_tool_protocol:
                     yield from super().process_tool_calls(chat_message, memory_step)
@@ -1921,7 +1928,7 @@ class SmartToolCallingAgent(ToolCallingAgent):
                 else:
                     normal_parts.append(
                         f"[Tool {tc.function.name}] (call_id={tc.id}): "
-                        f"status={result.status}, error={result.error}"
+                        f"status={result.status}, error={result.error}\n{result.output if result.output is not None else ''}"
                     )
 
         combined_parts = list(normal_parts)
@@ -1970,7 +1977,8 @@ class SmartToolCallingAgent(ToolCallingAgent):
                 elif result is not None and status == "completed":
                     content = str(result.output)
                 else:
-                    content = f"status={status}, error={result.error if result is not None else 'No result'}"
+                    content = (str(result.output) if result is not None and result.output is not None else
+                               f"status={status}, error={result.error if result is not None else 'No result'}")
                 typed_results.append(CanonicalToolResult(tc.id, tc.function.name, content, status))
             memory_step.canonical_tool_results = typed_results
 
@@ -3072,10 +3080,20 @@ class AgentRunner:
         config: AppConfig,
         compact_orchestrator=None,
         session_hub_runtime: SessionHubRuntime | None = None,
+        mcp_runtime=None,
     ):
         self.llm_service = llm_service
         self.config = config
-        self.tool_catalog = build_business_tool_catalog(config)
+        self.mcp_runtime = mcp_runtime
+        self._mcp_cleanup_tasks = set()
+        self._mcp_cleanup_pending = {}
+        try:
+            self._mcp_host_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._mcp_host_loop = None
+        self._mcp_cleanup_failures = {}
+        self._mcp_admissions_sealed = False
+        self.tool_catalog = build_business_tool_catalog(config, mcp_catalog=getattr(mcp_runtime, "catalog", None))
         self.default_tool_configuration_snapshot = self.tool_catalog.resolve_candidate(None)
         self.sessions = SessionStore(
             session_hub_runtime=session_hub_runtime,
@@ -3103,6 +3121,67 @@ class AgentRunner:
         self._session_disposal_tasks: dict[
             str, tuple[AgentSession, asyncio.Task[dict[str, str]]]
         ] = {}
+
+    def _cancel_mcp_scopes(self, session, scopes=None):
+        runtime = getattr(self, "mcp_runtime", None)
+        if runtime is not None:
+            runtime.cancel_scopes(session, session.capture_active_run_scopes() if scopes is None else scopes)
+
+    async def _close_mcp_context(self, session):
+        runtime = getattr(self, "mcp_runtime", None)
+        if runtime is None:
+            return
+        key = id(session)
+        self._mcp_cleanup_pending[key] = session
+        try:
+            receipt = await runtime.close_context(session)
+            if not receipt.ok:
+                self._mcp_cleanup_failures[key] = receipt
+                raise RuntimeError("MCP context cleanup remains pending or failed")
+            self._mcp_cleanup_pending.pop(key, None)
+            self._mcp_cleanup_failures.pop(key, None)
+        except BaseException as exc:
+            self._mcp_cleanup_failures[key] = exc
+            raise
+
+    def _schedule_mcp_context_close(self, session):
+        if getattr(self, "mcp_runtime", None) is None:
+            return
+        self._mcp_cleanup_pending[id(session)] = session
+        loop = self._mcp_host_loop
+        if loop is None or loop.is_closed():
+            return  # retained for explicit shutdown/retry, never forgotten
+        def schedule():
+            task = loop.create_task(self._close_mcp_context(session))
+            self._mcp_cleanup_tasks.add(task)
+            def settled(done):
+                self._mcp_cleanup_tasks.discard(done)
+                if not done.cancelled():
+                    done.exception()  # failure ownership stays in pending/failures
+            task.add_done_callback(settled)
+        loop.call_soon_threadsafe(schedule)
+
+    async def shutdown(self):
+        with self._agent_admission_lock:
+            self._mcp_admissions_sealed = True
+        sessions = self.sessions.exact_items()
+        for _, session in sessions:
+            self._cancel_mcp_scopes(session)
+        outcomes = await asyncio.gather(*(self.dispose_session_exact(sid, expected_session=session)
+            for sid, session in sessions if not session.is_child_context), return_exceptions=True)
+        for outcome in outcomes:
+            if isinstance(outcome, BaseException):
+                logger.error("Agent shutdown disposal incomplete: %s", outcome)
+        pending = tuple(self._mcp_cleanup_pending.values())
+        await asyncio.gather(*(self._close_mcp_context(session) for session in pending), return_exceptions=True)
+        if self._mcp_cleanup_tasks:
+            await asyncio.gather(*tuple(self._mcp_cleanup_tasks), return_exceptions=True)
+        runtime = getattr(self, "mcp_runtime", None)
+        if runtime is not None:
+            receipt = await runtime.shutdown()
+            if not receipt.ok:
+                logger.error("MCP shutdown cleanup remains pending/failed")
+            return receipt
 
     def _is_session_disposal_active(self, session_id: str) -> bool:
         return session_id in self._session_disposal_tasks
@@ -3704,6 +3783,7 @@ class AgentRunner:
         captured_request_id = self.get_current_request_id(child_session.session_id)
 
         if request_abort:
+            self._cancel_mcp_scopes(child_session, captured_scope_ids)
             child_session.abort()
             abort_manager.abort(child_session.session_id)
             child_session.abort_active_runs()
@@ -3820,6 +3900,7 @@ class AgentRunner:
             operation="reset",
         )
 
+        self._schedule_mcp_context_close(child_session)
         self._release_session_resources(
             child_session,
             set(),
@@ -3881,8 +3962,9 @@ class AgentRunner:
         )
         if entry is None or entry.kind != "agent" or entry.hub.released:
             raise KeyError(child_run_id)
-        async for frame in subscribe_session_hub(entry, 0):
-            yield frame
+        async with aclosing(subscribe_session_hub(entry, 0)) as subscription:
+            async for frame in subscription:
+                yield frame
 
     async def _dispatching_parallel_agent_for_session(
         self,
@@ -4000,7 +4082,8 @@ class AgentRunner:
                         mode=manager_session.mode,
                         tool_configuration_snapshot=expected_tool_snapshot,
                         capability=derive_child_capability(
-                            manager_session.capability, child_session_id
+                            manager_session.capability, child_session_id,
+                            mcp_server_grants=expected_tool_snapshot.mcp_grants_for_profile("basic_agent"),
                         ),
                         current_agent_name="basic_agent",
                         is_child_context=True,
@@ -4326,20 +4409,13 @@ class AgentRunner:
             tools.append(self._build_dispatching_parallel_agent_tool(session))
         elif profile_name == "basic_agent":
             selected_plan = tool_snapshot.basic_agent
-            selected_business_tools = _selected_business_tools(selected_plan)
-            # basic_agent previously used PROFILE_TOOL_ALLOWLIST=None, so MCP
-            # and other externally discovered non-business tools were visible.
-            # The new checklist owns BUSINESS_TOOL_NAMES only and must not
-            # silently revoke that unrelated legacy capability.
-            non_business_tools = [
-                tool
-                for tool in available_tools
-                if getattr(tool, "name", None) not in BUSINESS_TOOL_NAMES
-            ]
-            tools = selected_business_tools + non_business_tools
+            tools = _selected_business_tools(selected_plan)
         else:
             selected_plan = None
             tools = self._filter_tools_for_profile(profile_name, available_tools)
+
+        tools.extend(MCPToolProxy(definition, runtime=self.mcp_runtime, session=session, profile_name=profile_name)
+                     for definition in tool_snapshot.mcp_tools_for_profile(profile_name))
 
         if (
             profile_name in COORDINATOR_ROUTER_PROFILE_NAMES
@@ -6458,6 +6534,8 @@ class AgentRunner:
             _tool_obj._injected_session_id = session_id
             _tool_obj._injected_abort_scope_id = abort_scope_id
             _tool_obj._injected_capability = capability
+            if isinstance(_tool_obj, MCPToolProxy):
+                _tool_obj._session = getattr(agent, "_agent_session", None)
 
     @staticmethod
     def _canonical_task_image_count(session: AgentSession) -> int:
@@ -6498,6 +6576,8 @@ class AgentRunner:
     ) -> AgentRequestAdmissionStage:
         """Freeze the post-omission shape without mutating canonical history."""
 
+        if self._mcp_admissions_sealed:
+            raise SessionBusyError(session_id or "shutdown")
         normalize_agent_mode(mode or self.config.agent.agent_mode)
         if session_id is not None:
             PathPolicy.validate_session_id(session_id)
@@ -6681,6 +6761,7 @@ class AgentRunner:
             session_id=session_id,
             mode=resolved_mode,
         )
+        capability = replace(capability, mcp_server_grants=tool_snapshot.mcp_server_grants)
         entry_profile_name = self.config.agent.entry_agent_name
         runtime_context = self._build_runtime_context_for_profile(entry_profile_name)
         agent = self._build_profile_agent(
@@ -6826,6 +6907,8 @@ class AgentRunner:
         self, session_id: str | None, resolved_mode: str
     ) -> AgentSession:
         """Resolve and prepare a session while admission ownership is held."""
+        if self._mcp_admissions_sealed:
+            raise SessionBusyError(session_id or "shutdown")
         if session_id is not None:
             PathPolicy.validate_session_id(session_id)
         if session_id:
@@ -6989,6 +7072,7 @@ class AgentRunner:
         for session_id in expired_session_ids:
             expired_session = session_snapshot.get(session_id)
             if expired_session is not None:
+                self._schedule_mcp_context_close(expired_session)
                 self._release_session_resources(
                     expired_session, seen_images, release_hub=False
                 )
@@ -7002,6 +7086,7 @@ class AgentRunner:
                 for child_run in manager_runs.get(manager_id, ())
             )
         for child_session in cascade_children.values():
+            self._schedule_mcp_context_close(child_session)
             self._release_session_resources(
                 child_session, seen_images, release_hub=False
             )
@@ -7222,6 +7307,7 @@ class AgentRunner:
             async with asyncio.timeout(timeout_seconds):
                 captured_scopes[session_id] = session.capture_active_run_scopes()
                 captured_requests[session_id] = self.get_current_request_id(session_id)
+                self._cancel_mcp_scopes(session, captured_scopes[session_id])
                 session.abort()
                 abort_manager.abort(session_id)
                 session.abort_active_runs()
@@ -7240,6 +7326,7 @@ class AgentRunner:
                     captured_requests[child_session.session_id] = (
                         self.get_current_request_id(child_session.session_id)
                     )
+                    self._cancel_mcp_scopes(child_session, captured_scopes[child_session.session_id])
                     child_session.abort()
                     abort_manager.abort(child_session.session_id)
                     child_session.abort_active_runs()
@@ -7286,6 +7373,7 @@ class AgentRunner:
                             child_session.session_id
                         )
                         captured_requests[child_session.session_id] = late_request_id
+                        self._cancel_mcp_scopes(child_session, late_scopes)
                         child_session.abort()
                         abort_manager.abort(child_session.session_id)
                         child_session.abort_active_runs()
@@ -7305,6 +7393,8 @@ class AgentRunner:
                 if late_barriers:
                     await asyncio.gather(*late_barriers)
 
+                await asyncio.gather(*(self._close_mcp_context(target)
+                    for target in (session, *child_sessions.values())))
                 disposed_child_runs, _ = self._manager_child_snapshot(session_id)
                 for child_run in disposed_child_runs:
                     self._ensure_disposed_child_terminal_replay(child_run)
@@ -8307,8 +8397,6 @@ class AgentRunner:
                     paths.append(("coordinator_2", "basic_agent"))
             elif source == "coordinator_2" and "basic_agent" in self.config.agent.enabled_agent_profiles:
                 paths = [("basic_agent",)]
-            if paths and getattr(getattr(self.config, "mcp", None), "servers", ()):
-                raise ValueError("routed_mcp_schema_unavailable")
 
             from smolagents.memory import ToolCall as MemoryToolCall
             normal_output = resolve_effective_max_tokens(self.config, backend)
@@ -8883,6 +8971,7 @@ class AgentRunner:
         """
         session = self.sessions.get(session_id)
         if session:
+            self._cancel_mcp_scopes(session)
             session.abort()
             abort_manager.abort(session_id)
             session.abort_active_runs()
@@ -8927,6 +9016,7 @@ class AgentRunner:
                 child_session = self.sessions.get(child_session_id)
                 if child_session is None:
                     continue
+                self._cancel_mcp_scopes(child_session)
                 child_session.abort()
                 abort_manager.abort(child_session_id)
                 child_session.abort_active_runs()

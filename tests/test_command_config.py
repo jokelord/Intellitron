@@ -10,7 +10,7 @@ from backend.security.command_policy import CommandPolicy
 from backend.tools.sys_ops import exec_command
 
 
-def _load_agent_config(monkeypatch, tmp_path: Path, agent: dict):
+def _load_agent_config(monkeypatch, tmp_path: Path, agent: dict, *, mcp=None, full=False):
     config_dir = tmp_path / "config"
     config_dir.mkdir(parents=True, exist_ok=True)
     (config_dir / "config-overall.yaml").write_text(
@@ -24,13 +24,14 @@ def _load_agent_config(monkeypatch, tmp_path: Path, agent: dict):
     )
     (config_dir / "misc.yaml").write_text("compact: {}\n", encoding="utf-8")
     (config_dir / "agent-operation.yaml").write_text(
-        yaml.safe_dump({"agent": agent}), encoding="utf-8"
+        yaml.safe_dump({"agent": agent, **({"mcp": mcp} if mcp is not None else {})}), encoding="utf-8"
     )
 
     import backend.config as config_module
 
     monkeypatch.setattr(config_module, "PROJECT_ROOT", tmp_path)
-    return ConfigLoader(config_path=config_dir / "config-overall.yaml").load().agent
+    loaded = ConfigLoader(config_path=config_dir / "config-overall.yaml").load()
+    return loaded if full else loaded.agent
 
 
 def test_command_config_loads_validated_policy_settings(monkeypatch, tmp_path):
@@ -117,9 +118,12 @@ def test_command_config_expands_trusted_home_roots_before_policy_validation(
         ("termination_grace_seconds", float("inf"), "termination_grace_seconds"),
         ("allow_browser", "yes", "allow_browser"),
         ("work_dir", "", "work_dir"),
+        ("work_dir", "  ", "work_dir"),
+        ("work_dir", "bad\x00path", "work_dir"),
+        ("work_dir", None, "work_dir"),
+        ("work_dir", 42, "work_dir"),
         ("python_executable", "", "python_executable"),
         ("nvm_dir", "", "nvm_dir"),
-        ("work_dir", "relative/work", "work_dir"),
         ("python_executable", "python", "python_executable"),
         ("nvm_dir", "relative/nvm", "nvm_dir"),
         ("playwright_profile_dir", "relative/profile", "playwright_profile_dir"),
@@ -353,3 +357,37 @@ def test_public_browser_binding_rejects_multiple_allowlisted_launcher_invocation
 
     assert "invalid_browser_skill_invocation" in result
     assert not marker.exists()
+
+
+def test_project_relative_work_dir_loads_outside_project_and_matches_mcp(monkeypatch, tmp_path):
+    from backend.security.environment_builder import CommandRuntimeConfig, EnvironmentBuilder
+    project = tmp_path / 'project'
+    project.mkdir()
+    work = project / '.agent_workdir'
+    work.mkdir()
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    monkeypatch.chdir(outside)
+    config = _load_agent_config(monkeypatch, project, {'work_dir': './.agent_workdir'},
+        mcp={'servers': [{'name': 'fixture', 'command': 'python'}]}, full=True)
+    runtime = CommandRuntimeConfig.from_agent_config(config.agent)
+    assert config.agent.work_dir == str(work)
+    assert EnvironmentBuilder(runtime).build_environment().cwd == str(work)
+    assert config.mcp.servers[0].cwd == str(work)
+
+
+def test_relative_work_dir_keeps_symlink_for_runtime_validation(monkeypatch, tmp_path):
+    from backend.security.environment_builder import CommandRuntimeConfig, EnvironmentBuilder
+    actual = tmp_path / 'actual'
+    actual.mkdir()
+    (tmp_path / 'linked').symlink_to(actual, target_is_directory=True)
+    config = _load_agent_config(monkeypatch, tmp_path, {'work_dir': './linked'})
+    assert config.work_dir == str(tmp_path / 'linked')
+    with pytest.raises(ValueError, match='work_dir'):
+        EnvironmentBuilder(CommandRuntimeConfig.from_agent_config(config)).build_environment()
+
+
+def test_missing_mcp_default_cwd_fails_closed(monkeypatch, tmp_path):
+    with pytest.raises(ValueError, match='mcp.*cwd'):
+        _load_agent_config(monkeypatch, tmp_path, {'work_dir': './missing'},
+            mcp={'servers': [{'name': 'fixture', 'command': 'python'}]})

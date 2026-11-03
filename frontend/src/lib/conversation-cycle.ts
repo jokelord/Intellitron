@@ -191,7 +191,7 @@ export function createConversationCycleController(env: ConversationCycleEnvironm
           cycle_run_id: run.runId, steps: validation.program.steps, scheduled_messages: validation.program.scheduledMessages,
           ...(timezone ? { timezone } : {}), agent_mode: settings.agent_mode,
           enable_thinking: settings.enable_thinking, enable_local_memory: settings.enable_local_memory,
-          ...(settings.tool_configuration ? { tool_configuration: settings.tool_configuration } : {}),
+          ...(settings.agent_mode && settings.tool_configuration ? { tool_configuration: settings.tool_configuration } : {}),
           share_context: shareContext, show_agent_steps: showAgentSteps,
         };
         run.submitted = true;

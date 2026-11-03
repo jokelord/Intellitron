@@ -110,6 +110,7 @@ def test_derive_child_capability_is_monotonic_and_accepts_no_task_authority(tmp_
     assert inspect.signature(derive_child_capability).parameters.keys() == {
         "parent",
         "child_id",
+        "mcp_server_grants",
     }
     assert child is not parent
     assert child.session_id == "child-context"

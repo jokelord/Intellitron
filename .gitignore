@@ -177,8 +177,6 @@ weights/
 vllm-main/
 sglang-main/
 aider-main/
-smolagents-main/
-hermes-agent-main/
 ref_src/
 
 # searXNG 部署相关
@@ -224,6 +222,7 @@ frontend/public/*.png
 computer-use-diagrams/
 .agents/
 computer_use_fixture/
+.agent_workdir/
 
 # Generated local Agent memory indexes and prepared encoder artifacts
 /data/agent-local-memory/

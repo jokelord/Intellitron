@@ -24,9 +24,9 @@ SSE/recovery fixtures **须核对** `backend/session_hub_runtime.py` 的 `Sessio
 
 | 层级 | 路径 | 技术栈 | 启动脚本 |
 |------|------|--------|----------|
-| 推理引擎 | SGLang 服务 | SGLang + Qwen3/3.5 系列模型 | `scripts/1_start_sglang.sh` |
-| 后端 API | `backend/` | Python + FastAPI + smolagents | `scripts/2_start_backend.sh` |
-| 前端 UI | `frontend/` | Next.js 14 + React + Tailwind | `scripts/3_start_frontend.sh` |
+| 推理引擎 | SGLang 服务 | SGLang + Qwen3/3.5 系列模型 | `scripts/1_A_start_sglang.sh` |
+| 后端 API | `backend/` | Python + FastAPI + smolagents | `scripts/4_start_backend.sh` |
+| 前端 UI | `frontend/` | Next.js 14 + React + Tailwind | `scripts/5_start_frontend.sh` |
 
 ## Python Env
 Path: ./.sglang

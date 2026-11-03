@@ -40,7 +40,7 @@ export function rejectConversationToolAdmission(options: ConversationToolRejecti
       const unknown = getUnknownAgentToolIds(refreshed, cached);
       if (unknown.length > 0 && !state.unknownAgentToolNoticeShownRef.current) {
         state.unknownAgentToolNoticeShownRef.current = true;
-        state.setAgentToolNotice(`已忽略浏览器缓存中的未知工具：${unknown.join('、')}。它们不会被发送给 Agent。`);
+        state.setAgentToolNotice(`已忽略浏览器缓存中已移除或不可用的工具 / MCP 服务器：${unknown.join('、')}。它们不会被发送给 Agent。`);
       }
       const defaults = resolveAgentToolDefaults(refreshed, cached);
       state.setSettings(current => ({
@@ -49,7 +49,9 @@ export function rejectConversationToolAdmission(options: ConversationToolRejecti
       }));
       state.setServerDefaults(current => current ? {
         ...current,
-        ...defaults
+        ...defaults,
+        managerAgentMcpServers: [],
+        basicAgentMcpServers: [],
       } : current);
     }).catch(() => undefined)
     : Promise.resolve();

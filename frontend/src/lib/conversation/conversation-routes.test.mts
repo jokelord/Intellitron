@@ -298,3 +298,68 @@ test('successful Stop cannot reclassify a transport already aborted by inactivit
   assert.equal(controller.signal.reason,timeoutReason);
   assert.equal(wasConversationStopped(controller),false,'an existing timeout must remain eligible for recovery Retry');
 });
+
+for(const pageMode of ['text','vision'] as const)for(const agentMode of [false,true])test(`${pageMode} v2 ${agentMode?'Agent':'Chat'} sends MCP only at Agent admission and retains locked settings after Stop`,async t=>{
+  const h=routeHarness(t,pageMode,agentMode,pageMode,{toolConfigurationVersion:2,mcpCache:{managerAgentMcpServers:[],basicAgentMcpServers:['rea','removed','offline']}});
+  await h.settle();h.holdResponses();await h.submit('MCP request');
+  const first=h.calls[0].body;
+  if(agentMode)assert.deepEqual(first.tool_configuration,{schema_version:2,catalog_revision:'route-combined',manager_agent_tools:['read_file'],basic_agent_tools:['read_file'],manager_agent_mcp_servers:[],basic_agent_mcp_servers:['rea']});
+  else assert.equal('tool_configuration'in first,false);
+  await h.openAdvanced();
+  const boxes=()=>h.renderer.findAll((n:any)=>n.type==='input'&&n.props['aria-label']?.includes(' MCP '));
+  if(agentMode){
+    assert.equal(boxes().length,4);assert.equal(boxes().every((n:any)=>n.props.disabled),true);
+    assert.equal(boxes().find((n:any)=>n.props['aria-label']==='basic_agent MCP rea').props.checked,true);
+    assert.match(h.text(),/已移除或不可用/);
+  }else assert.equal(boxes().length,0);
+  h.renderer.click(h.renderer.findOne((n:any)=>n.type==='button'&&h.renderer.text(n)==='取消'));await h.settle();
+  h.renderer.click(h.renderer.findOne((n:any)=>n.type==='button'&&n.props.title==='停止'));await h.settle();
+  await h.submit('After MCP Stop');assert.equal('tool_configuration'in h.calls.at(-1)!.body,false);
+  h.finishHeld(1,' done');await h.settle();
+});
+
+for(const pageMode of ['text','vision'] as const)test(`${pageMode} v2 pending request renders captured MCP selection and Clear unlocks it`,async t=>{
+  const h=routeHarness(t,pageMode,true,pageMode,{toolConfigurationVersion:2,delayAcceptance:true,mcpCache:{basicAgentMcpServers:['rea']}});
+  await h.settle();await h.submit('Pending MCP');await h.openAdvanced();
+  const checkbox=h.renderer.findOne((n:any)=>n.props['aria-label']==='basic_agent MCP rea');assert.equal(checkbox.props.checked,true);assert.equal(checkbox.props.disabled,true);
+  h.renderer.click(h.renderer.findOne((n:any)=>n.type==='button'&&h.renderer.text(n)==='取消'));await h.settle();
+  h.releaseAcceptance();await h.settle();assert.deepEqual(h.accepted[0].tool_configuration.mcp_catalog_revisions,{rea:'rea-r1'});
+  h.renderer.click(h.renderer.findOne((n:any)=>n.type==='button'&&n.props['aria-label']==='清空对话'));await h.settle();
+  await h.openAdvanced();assert.equal(h.renderer.findOne((n:any)=>n.props['aria-label']==='basic_agent MCP rea').props.disabled,false);
+});
+
+for(const pageMode of ['text','vision'] as const)test(`${pageMode} recovered v2 snapshot remains authoritative through Retry and removed catalog entries`,async t=>{
+  const snapshot={schema_version:2,catalog_revision:'old-combined',manager_agent_tools:[],basic_agent_tools:['read_file'],manager_agent_mcp_servers:['removed'],basic_agent_mcp_servers:[],locked:true,fingerprint:'old-lock',mcp_catalog_revisions:{removed:'old-r'}};
+  const h=routeHarness(t,pageMode,true,pageMode,{toolConfigurationVersion:2,recover:true,recoveryFailure:'transient',recoveredToolConfiguration:snapshot,mcpCache:{basicAgentMcpServers:['rea']}});
+  await h.settle();await h.restore();h.renderer.click(h.renderer.findOne((n:any)=>n.type==='button'&&h.renderer.text(n)==='Retry'));await h.settle();
+  await h.openAdvanced();
+  const removed=h.renderer.findOne((n:any)=>n.props['aria-label']==='manager_agent MCP removed');assert.equal(removed.props.checked,true);assert.equal(removed.props.disabled,true);
+  assert.equal(h.renderer.findOne((n:any)=>n.props['aria-label']==='basic_agent MCP rea').props.checked,false);
+  h.renderer.click(h.renderer.findOne((n:any)=>n.type==='button'&&h.renderer.text(n)==='取消'));await h.settle();
+  h.finishRecovery(' done');await h.settle();await h.submit('Continue frozen MCP context');assert.equal('tool_configuration'in h.calls.at(-1)!.body,false);
+});
+
+for(const pageMode of ['text','vision'] as const)for(const agentMode of [false,true])test(`${pageMode} v2 ${agentMode?'Agent':'Chat'} Cycle captures only its submitted candidate`,async t=>{
+  const h=routeHarness(t,pageMode,agentMode,pageMode,{toolConfigurationVersion:2,mcpCache:{managerAgentMcpServers:['rea'],basicAgentMcpServers:[]},cycleEnabled:true,cycleProgram:scheduledProgram});
+  await h.settle();await h.openCycle();await h.startCycle();const body=h.calls.find(c=>c.path==='/v1/cycle/start')!.body;
+  if(agentMode){assert.deepEqual(body.tool_configuration.manager_agent_mcp_servers,['rea']);assert.deepEqual(body.tool_configuration.basic_agent_mcp_servers,[]);}
+  else assert.equal('tool_configuration'in body,false);
+  const bookmark=JSON.parse(h.storage.get(`cycle-active-run:v2:${pageMode}`)!);assert.equal('tool_configuration'in bookmark,false);assert.equal('managerAgentMcpServers'in bookmark,false);
+  h.renderer.click(h.renderer.findOne((n:any)=>n.type==='button'&&h.renderer.text(n)==='Stop'));await h.settle();
+});
+
+for(const pageMode of ['text','vision'] as const)test(`${pageMode} v2 admission rejection unlocks MCP and does not freeze a context`,async t=>{
+  const h=routeHarness(t,pageMode,true,pageMode,{toolConfigurationVersion:2,toolRejection:'invalid_tool_configuration',mcpCache:{managerAgentMcpServers:['rea'],basicAgentMcpServers:[]}});
+  await h.settle();await h.submit('Rejected MCP candidate');assert.equal(h.accepted.length,0);assert.match(h.text(),/工具配置无效/);
+  await h.openAdvanced();const box=h.renderer.findOne((n:any)=>n.props['aria-label']==='manager_agent MCP rea');assert.equal(box.props.disabled,false);assert.equal(box.props.checked,true);
+  h.renderer.click(h.renderer.findOne((n:any)=>n.type==='button'&&h.renderer.text(n)==='重置为服务器默认值'));await h.settle();
+  assert.equal(h.renderer.findOne((n:any)=>n.props['aria-label']==='manager_agent MCP rea').props.checked,false);
+  h.renderer.click(h.renderer.findOne((n:any)=>n.type==='button'&&h.renderer.text(n)==='确认'));await h.settle();
+  await h.submit('New MCP candidate');assert.equal(h.accepted.length,1);assert.deepEqual(h.calls.at(-1)!.body.tool_configuration.manager_agent_mcp_servers,[]);
+});
+
+for(const pageMode of ['text','vision'] as const)test(`${pageMode} mismatched v2 config aliases show a refresh notice instead of a downgraded catalog`,async t=>{
+  const h=routeHarness(t,pageMode,true,pageMode,{toolConfigurationVersion:2,malformedToolConfig:true,mcpCache:{basicAgentMcpServers:['rea']}});await h.settle();await h.openAdvanced();
+  assert.match(h.text(),/工具目录.*无效.*刷新/);
+  assert.equal(h.renderer.findOne((n:any)=>n.type==='button'&&n.props['aria-label']==='发送').props.disabled,true);
+});

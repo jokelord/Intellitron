@@ -47,6 +47,7 @@ class _ActiveProcess:
     cleanup_lock: threading.Lock = field(default_factory=threading.Lock)
     termination_reason: str | None = None
     cleanup_failed: bool = False
+    stdio_owner: object | None = None
 
 
 class _BoundedOutput:
@@ -226,7 +227,10 @@ class ProcessSupervisor:
                     entry.termination_reason = "shutdown"
                 entry.stop_requested.set()
         for entry in active:
-            self._terminate_process_group(entry)
+            if entry.stdio_owner is not None:
+                entry.stdio_owner.close(time.monotonic()+self.termination_grace_seconds+1)
+            else:
+                self._terminate_process_group(entry)
 
     def start_managed(self, plan, *, pass_fds: tuple[int, ...], owner_session_id: str,
                       check_abort: AbortCheck | None = None) -> "ManagedProcess":
@@ -258,6 +262,29 @@ class ProcessSupervisor:
             with self._lock:
                 self._active.pop(id(entry), None)
             raise
+        return handle
+
+    def start_stdio(self, plan, *, owner_session_id: str, max_stderr_bytes: int):
+        """Start an authorized persistent duplex process; caller owns stdout/stdin.
+
+        Unlike start_managed, no supervisor reader touches the protocol stream.
+        Failed cleanup stays registered for a later owner retry.
+        """
+        from .process_ownership import ProcessOwnership, OWNER_ENV
+        ownership = ProcessOwnership()
+        ownership.check_support()
+        environment = dict(plan.env)
+        environment[OWNER_ENV] = ownership.token
+        with self._lock:
+            if self._shutdown:
+                raise RuntimeError("ProcessSupervisor is shut down")
+            process = self._popen_factory(self._validate_argv(plan.argv), cwd=plan.cwd,
+                env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=False, bufsize=0, start_new_session=True)
+            entry = _ActiveProcess(process)
+            self._active[id(entry)] = entry
+            handle = OwnedStdioProcess(self, entry, ownership, owner_session_id, max_stderr_bytes)
+            entry.stdio_owner = handle
         return handle
 
     def _run(
@@ -567,3 +594,75 @@ class ManagedProcess:
 
 
 __all__ = ["ProcessResult", "ProcessSupervisor", "ManagedProcess"]
+
+
+class OwnedStdioProcess:
+    """Duplex stdio handle with a single bounded stderr reader."""
+    def __init__(self, supervisor, entry, ownership, owner_session_id, stderr_limit):
+        self.supervisor, self.entry, self.ownership = supervisor, entry, ownership
+        self.owner_session_id = owner_session_id
+        self.process = entry.process
+        self.stderr = bytearray()
+        self.stderr_limit = stderr_limit
+        self._close_lock = threading.Lock()
+        self._closed = False
+        self._group_cleanup_complete = False
+        self._stderr_thread = threading.Thread(target=self._read_stderr, name="mcp-stderr", daemon=True)
+        self._stderr_thread.start()
+
+    def _read_stderr(self):
+        try:
+            while True:
+                chunk = os.read(self.process.stderr.fileno(), 65536)
+                if not chunk:
+                    break
+                available = max(0, self.stderr_limit - len(self.stderr))
+                self.stderr.extend(chunk[:available])
+        except (OSError, ValueError):
+            pass
+
+    def close(self, deadline):
+        with self._close_lock:
+            if self._closed:
+                return True
+            self.supervisor._close_pipe(self.process.stdin)
+            if not self._group_cleanup_complete:
+                # WNOWAIT leaves even an exited leader unreaped, pinning its
+                # PID/PGID until both group signals and token cleanup finish.
+                # ECHILD means ownership is no longer provable: never signal a
+                # numeric group which may now belong to an unrelated process.
+                try:
+                    os.waitid(os.P_PID,self.process.pid,os.WEXITED|os.WNOHANG|os.WNOWAIT)
+                    pinned = self.process.returncode is None
+                except (ChildProcessError, OSError):
+                    pinned = False
+                if not pinned:
+                    self.ownership.cleanup(deadline)
+                    self.entry.cleanup_failed = True
+                    return False
+                self.entry.cleanup_failed = False
+                self.supervisor._signal_process_group(self.entry, signal.SIGTERM)
+                grace = min(deadline,time.monotonic()+self.supervisor.termination_grace_seconds)
+                while time.monotonic()<grace:
+                    time.sleep(min(.01,max(0,grace-time.monotonic())))
+                self.supervisor._signal_process_group(self.entry, signal.SIGKILL)
+                clean = self.ownership.cleanup(deadline) and not self.entry.cleanup_failed
+                if not clean:
+                    self.entry.cleanup_failed = True
+                    return False
+                self._group_cleanup_complete = True
+            try:
+                self.process.wait(timeout=max(0,deadline-time.monotonic()))
+            except subprocess.TimeoutExpired:
+                self.entry.cleanup_failed = True
+                return False
+            self._stderr_thread.join(timeout=max(0,deadline-time.monotonic()))
+            clean = not self._stderr_thread.is_alive()
+            self.entry.cleanup_failed = not clean
+            if clean:
+                self._closed = True
+                for pipe in (self.process.stdout,self.process.stderr):
+                    self.supervisor._close_pipe(pipe)
+                with self.supervisor._lock:
+                    self.supervisor._active.pop(id(self.entry),None)
+            return clean

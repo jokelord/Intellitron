@@ -332,3 +332,23 @@ test('Vision route defers automation disposal to its page lifecycle cleanup', ()
   assert.equal(disposal?.initializer.kind, ts.SyntaxKind.FalseKeyword,
     'disposeOnUnmount must stay explicitly false so StrictMode/BFCache unmount uses the deferred route-owned cleanup');
 });
+
+test('shared advanced MCP checklists display exact pending/locked selections including removed servers',()=>{
+  const Component=require('../AgentAdvancedSettingsPanel.tsx').AgentAdvancedSettingsPanel;
+  const props={agentMode:true,systemPrompt:'',catalog:[],managerTools:[],basicTools:[],managerMcpServers:[],basicMcpServers:['rea'],
+    mcpServers:[{name:'rea',transport:'stdio',available:true,tool_count:229,catalog_revision:'r',exposure_mode:'full'},{name:'offline',transport:'stdio',available:false,tool_count:null,catalog_revision:'',exposure_mode:'full',reason:'Startup unavailable'}],sessionRecord:null,onAgentModeChange:noop,onSystemPromptChange:noop,onProfileToolsChange:noop,onProfileMcpServersChange:noop};
+  const r=createRenderer(h(Component,props));
+  try{
+    assert.match(text(r),/229.*选中后提供全部工具/s);assert.match(text(r),/Startup unavailable/);
+    const boxes=()=>r.findAll((n:any)=>n.type==='input'&&n.props['aria-label']?.includes('MCP'));
+    assert.equal(boxes().length,4);assert.equal(boxes().filter((n:any)=>n.props.disabled).length,2);
+    const candidate={schema_version:2,catalog_revision:'r',manager_agent_tools:[],basic_agent_tools:[],manager_agent_mcp_servers:['removed'],basic_agent_mcp_servers:[]};
+    r.update(h(Component,{...props,sessionRecord:{kind:'pending',sessionId:'A',requestId:'r',candidate}}));
+    assert.equal(boxes().every((n:any)=>n.props.disabled),true);
+    assert.equal(boxes().find((n:any)=>n.props['aria-label']==='manager_agent MCP removed').props.checked,true);
+    assert.equal(boxes().find((n:any)=>n.props['aria-label']==='basic_agent MCP rea').props.checked,false);
+    r.update(h(Component,{...props,sessionRecord:{kind:'locked',sessionId:'A',snapshot:{...candidate,locked:true,fingerprint:'f',mcp_catalog_revisions:{removed:'old'}}}}));
+    assert.match(text(r),/removed/);assert.equal(boxes().find((n:any)=>n.props['aria-label']==='manager_agent MCP removed').props.checked,true);
+    r.update(h(Component,{...props,agentMode:false}));assert.equal(boxes().length,0,'plain Chat exposes no MCP checklist');
+  }finally{r.unmount();}
+});

@@ -112,6 +112,11 @@ def test_actual_launcher_releases_nonce_gate_without_waiting_for_searxng(tmp_pat
             if process.poll() is None: os.killpg(process.pid, signal.SIGKILL)
             output = process.communicate(timeout=4)[0]
         assert marker.exists(), output
+        gate = Path(json.loads((project/'backend-started.json').read_text())['gate'])
+        assert gate.parent.parent == project/'temp'
+        sibling = project/'temp'/'sibling-sentinel'
+        sibling.mkdir()
+        (sibling/'keep').write_text('retain')
         result = json.loads(marker.read_text())
         assert result['nonce'] == result['expected']
         if scenario == 'leading_dash_nonce':
@@ -130,6 +135,8 @@ def test_actual_launcher_releases_nonce_gate_without_waiting_for_searxng(tmp_pat
         if scenario in {'hang_compose','hang_health'}:
             assert len(downs) == 1, operations
         assert process.returncode == 0, output
+        assert not gate.parent.exists()
+        assert (sibling/'keep').read_text() == 'retain'
     finally:
         if process.poll() is None:
             os.killpg(process.pid, signal.SIGKILL)

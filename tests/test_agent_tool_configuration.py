@@ -312,21 +312,11 @@ def test_catalog_rejects_cross_tool_names_in_source_prompt_modules_and_combinati
         BusinessToolCatalog(prompt_config=combo_config)
 
 
-def test_schema_version_is_runtime_catalog_error_not_pydantic_error():
-    catalog = _catalog()
-    candidate = AgentToolConfigurationRequest(
-        schema_version=999,
-        catalog_revision=catalog.catalog_revision,
-        manager_agent_tools=[],
-        basic_agent_tools=[],
-    )
-    try:
-        catalog.resolve_candidate(candidate)
-    except AgentToolConfigurationError as exc:
-        assert exc.code == "tool_catalog_changed"
-        assert exc.status_code == 409
-    else:
-        raise AssertionError("stale schema version was accepted")
+def test_unsupported_schema_version_is_rejected_by_request_shape():
+    from pydantic import ValidationError
+    with pytest.raises(ValidationError, match="unsupported tool configuration"):
+        AgentToolConfigurationRequest(schema_version=999, catalog_revision=_catalog().catalog_revision,
+                                      manager_agent_tools=[], basic_agent_tools=[])
 
 
 def test_catalog_metadata_is_canonical_and_active_catalog_keeps_wikipedia_composite():
@@ -363,7 +353,7 @@ def test_config_projection_publishes_canonical_tool_configuration_fields():
     catalog = _catalog()
     runner = SimpleNamespace(tool_catalog=catalog, config=get_config())
     metadata = _active_tool_configuration_metadata(runner, get_config())
-    assert metadata["tool_configuration_schema_version"] == 1
+    assert metadata["tool_configuration_schema_version"] == 2
     assert metadata["tool_catalog_revision"] == catalog.catalog_revision
     assert metadata["business_tool_catalog"]
     assert metadata["default_profile_tools"]

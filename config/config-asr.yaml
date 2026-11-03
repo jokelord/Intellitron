@@ -109,9 +109,9 @@ sglang:
   # SGLang 静态显存池可使用的设备内存比例。
   mem_fraction_static: 0.08
   # 单请求最大上下文长度；直接限制可接受的 token 上下文。
-  context_length: 16384
+  context_length: 8192
   # KV Cache 内存池允许分配的 token 总数，必须不小于 context_length。
-  max_total_tokens: 16384
+  max_total_tokens: 10000
   # 同时运行的 ASR 请求上限；单路 ASR 使用 1。
   max_running_requests: 1
   # 是否允许模型仓库执行自定义 Python 代码。

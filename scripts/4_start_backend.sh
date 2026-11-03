@@ -391,7 +391,8 @@ trap 'exit 0' SIGINT SIGTERM SIGHUP
 
 # No gate variables are exported to Docker/probes or unrelated descendants.
 unset LOCAL_MEMORY_STARTUP_GATE LOCAL_MEMORY_STARTUP_NONCE
-STARTUP_RUN_DIR="$(mktemp -d "$PROJECT_ROOT/.backend-startup.XXXXXXXX")"
+mkdir -p "$PROJECT_ROOT/temp"
+STARTUP_RUN_DIR="$(mktemp -d "$PROJECT_ROOT/temp/.backend-startup.XXXXXXXX")"
 chmod 700 "$STARTUP_RUN_DIR"
 eval "$("$SHARED_SGLANG_PYTHON" -m backend.tools.backend_startup_support init --directory "$STARTUP_RUN_DIR")"
 

@@ -47,7 +47,7 @@ agent:
   # Session 过期时间（分钟），过期后自动清理
   session_ttl_minutes: 180
   # 固定工作目录；缺失或不可用时命令执行会 fail closed
-  work_dir: /tmp/agent_workdir
+  work_dir: ./.agent_workdir
   # Agent 通过 exec_command 执行 Python / uv 时优先使用的专用环境解释器
   python_executable: ~/.agent/bin/python
   # 命令运行时：restricted_shell 是显式兼容模式；argv 禁止 shell 语法
@@ -265,27 +265,24 @@ read_file:
 # 支持连接外部 MCP 服务器以扩展工具能力
 # ============================================================
 mcp:
-  # MCP 服务器列表
-  servers: []
-  # 示例配置（取消注释启用）：
-  # - name: "excel"
-  #   command: "uvx"
-  #   args: ["excel-mcp-server", "stdio"]
-  #   env:
-  #     EXCEL_FILES_PATH: "./excel_files"
-  #     FASTMCP_PORT: "8017"
-  #
-  # 常用 Excel MCP Server:
-  # 1. haris-musa/excel-mcp-server (Python, 3.5k stars) - 推荐
-  #    https://github.com/haris-musa/excel-mcp-server
-  #    安装: uvx excel-mcp-server stdio
-  #    特点: 无需 Excel 安装，支持 Linux/Mac/Windows
-  # 2. sbroenne/mcp-server-excel (C#/.NET, 活跃维护)
-  #    https://github.com/sbroenne/mcp-server-excel
-  #    特点: 使用 Excel COM API，需要 Windows + Excel
-  # 3. sbraind/excel-mcp-server (TypeScript/ExcelJS)
-  #    https://github.com/sbraind/excel-mcp-server
-  #    特点: 34 个工具，跨平台
+  # stdio deployments only. New servers are unselected by default in both profiles.
+  # Comment all rows of an entry and restart the backend to remove it.
+  # servers: []
+  # Replace [] with a list after installing the trusted server separately:
+  servers:
+    - name: rea
+      command: ~/.nvm/versions/node/v26.13.0/bin/node
+      args: [/opt/llm-mcp/rea/node_modules/rea-agents/scripts/rea.mjs, mcp]
+      env:
+        REA_MCP_INPUT_SCHEMA_PROFILE: compact
+        REA_MCP_OUTPUT_SCHEMA_PROFILE: full
+      startup_timeout_seconds: 30
+      tool_timeout_seconds: 450
+      cancel_grace_seconds: 5
+      shutdown_timeout_seconds: 10
+      max_message_bytes: 16777216
+      max_catalog_bytes: 33554432
+      max_stderr_bytes: 1048576
 
 # ============================================================
 # Web 搜索工具配置

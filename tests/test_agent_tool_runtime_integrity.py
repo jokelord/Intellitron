@@ -78,8 +78,8 @@ def _session_without_snapshot(runner: AgentRunner) -> AgentSession:
     return session
 
 
-def test_basic_business_selection_preserves_non_business_discovered_tools():
-    """Removing the non-business preservation branch must drop mcp_probe."""
+def test_basic_business_selection_rejects_unregistered_dynamic_tools():
+    """An unregistered dynamic name never grants MCP authority."""
 
     runner = AgentRunner(MagicMock(), get_config())
     snapshot = _snapshot(runner, [], ["read_file"])
@@ -93,7 +93,6 @@ def test_basic_business_selection_preserves_non_business_discovered_tools():
 
     assert [name for name in agent.tools if name != "final_answer"] == [
         "read_file",
-        "mcp_probe",
     ]
 
 
@@ -117,7 +116,6 @@ def test_runtime_business_tools_follow_snapshot_catalog_order():
     assert [name for name in agent.tools if name != "final_answer"] == [
         "read_file",
         "grep",
-        "mcp_probe",
     ]
 
 

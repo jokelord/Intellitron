@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, replace
+from backend.mcp.contracts import MCPServerGrant
 from typing import Mapping, Sequence
 
 from backend.security.environment_builder import (
@@ -96,6 +97,7 @@ class OperationCapability:
     command_blacklist: tuple[CommandBlacklistRule, ...] = ()
     allow_desktop_capture: bool = False
     allow_desktop_input: bool = False
+    mcp_server_grants: tuple[MCPServerGrant, ...] = ()
 
     def __post_init__(self) -> None:
         for field_name in (
@@ -108,6 +110,7 @@ class OperationCapability:
             "command_path_entries",
             "command_cwd_allowlist",
             "command_blacklist",
+            "mcp_server_grants",
         ):
             value = getattr(self, field_name)
             if not isinstance(value, tuple):
@@ -123,6 +126,8 @@ class OperationCapability:
                 "invalid_capability_config",
                 "command_blacklist must contain immutable rule objects",
             )
+        if any(not isinstance(grant, MCPServerGrant) for grant in self.mcp_server_grants) or len({grant.server_name for grant in self.mcp_server_grants}) != len(self.mcp_server_grants):
+            raise CapabilityError("invalid_capability_config", "MCP grants must be unique immutable server grants")
         PathPolicy.validate_session_id(self.session_id)
         if not isinstance(self.allow_overwrite_existing, bool):
             raise CapabilityError(
@@ -197,6 +202,8 @@ class OperationCapability:
 def derive_child_capability(
     parent: OperationCapability,
     child_id: str,
+    *,
+    mcp_server_grants: tuple[MCPServerGrant, ...] | None = None,
 ) -> OperationCapability:
     """Bind a child to an equal immutable snapshot without consulting task text."""
     if not isinstance(parent, OperationCapability):
@@ -204,9 +211,13 @@ def derive_child_capability(
             "missing_capability", "parent operation capability is required"
         )
     validate_child_id(child_id)
+    grants = parent.mcp_server_grants if mcp_server_grants is None else mcp_server_grants
+    if not isinstance(grants, tuple) or any(grant not in parent.mcp_server_grants for grant in grants):
+        raise CapabilityError("capability_grant_escalation", "child MCP grants must be a subset of parent authority")
     return replace(
         parent,
         session_id=child_id,
+        mcp_server_grants=grants,
         allow_desktop_capture=False,
         allow_desktop_input=False,
     )

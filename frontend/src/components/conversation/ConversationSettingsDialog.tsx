@@ -179,11 +179,15 @@ export function ConversationSettingsDialog({
             catalog={agentToolCatalog.tools}
             managerTools={pendingSettings.managerAgentTools}
             basicTools={pendingSettings.basicAgentTools}
+            mcpServers={agentToolCatalog.mcp_servers}
+            managerMcpServers={pendingSettings.managerAgentMcpServers}
+            basicMcpServers={pendingSettings.basicAgentMcpServers}
             sessionRecord={sessionRecord}
             toolNotice={toolNotice}
             visionAutomationArmed={visionAutomationArmed}
             onAgentModeChange={(agentMode) => setPendingSettings((prev) => prev ? ({ ...prev, agentMode }) : null)}
             onSystemPromptChange={(systemPrompt) => setPendingSettings((prev) => prev ? ({ ...prev, systemPrompt }) : null)}
+            onProfileMcpServersChange={(profile, servers) => setPendingSettings((prev) => prev ? ({ ...prev, [profile === 'manager_agent' ? 'managerAgentMcpServers' : 'basicAgentMcpServers']: servers }) : null)}
             onProfileToolsChange={(profile, tools) => setPendingSettings((prev) => prev ? ({ ...prev, [profile === 'manager_agent' ? 'managerAgentTools' : 'basicAgentTools']: tools }) : null)}
           /> : null}
 

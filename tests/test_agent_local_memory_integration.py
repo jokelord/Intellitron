@@ -384,16 +384,29 @@ async def test_routed_memory_budget_certifies_target_prefix_before_freezing(monk
     assert [s.task for s in runner.sessions.get(sid).agent.memory.steps if isinstance(s, TaskStep)]
 
 
-@pytest.mark.parametrize("profile,expected", [("coordinator_1", False), ("coordinator_2", False), ("basic_agent", True)])
-def test_budget_never_discovers_mcp_for_future_routed_profile(monkeypatch, profile, expected):
+@pytest.mark.parametrize("profile", ["coordinator_1", "coordinator_2", "basic_agent"])
+def test_budget_never_discovers_mcp_for_future_routed_profile(monkeypatch, profile):
     from backend.compact.tokenizer import TokenCounter
+    from backend.agent.tool_configuration import build_business_tool_catalog, AgentToolConfigurationRequest
+    from backend.mcp import MCPServerCatalog, MCPServerDescription
+    from test_agent_mcp_harness import definition
     runner, _ = make_runner(profile, "qwen35-native")
-    session = runner.get_or_create_session(str(uuid4()), None)
-    runner.config.mcp.servers = [SimpleNamespace(command="must-not-run", args=[])]
+    runner.mcp_runtime = SimpleNamespace(catalog=MCPServerCatalog((
+        MCPServerDescription("rea", True, "r1", (definition(),), launch_fingerprint="launch"),)))
+    runner.tool_catalog = build_business_tool_catalog(runner.config, mcp_catalog=runner.mcp_runtime.catalog)
+    snapshot = runner.tool_catalog.resolve_candidate(AgentToolConfigurationRequest(
+        schema_version=2, catalog_revision=runner.tool_catalog.catalog_revision,
+        manager_agent_tools=[], basic_agent_tools=[], manager_agent_mcp_servers=[], basic_agent_mcp_servers=["rea"]))
+    session = runner._create_session(str(uuid4()), "tool_calling", snapshot)
+    projected = []
+    def template(*args, **kwargs):
+        projected.extend(kwargs.get("tools") or [])
+        return [1]
     monkeypatch.setattr(TokenCounter, "get", lambda **_: SimpleNamespace(
-        _use_real_tokenizer=True, _tokenizer=SimpleNamespace(apply_chat_template=lambda *a, **k: [1])))
+        _use_real_tokenizer=True, _tokenizer=SimpleNamespace(apply_chat_template=template)))
     with patch("backend.agent.agent_runner.get_tools_from_config", side_effect=AssertionError("must not discover MCP")):
-        assert runner._local_memory_context_validator(session, None, None)(ENRICHED) is expected
+        assert runner._local_memory_context_validator(session, None, None)(ENRICHED) is True
+    assert any(tool["function"]["name"] == definition().alias for tool in projected)
 
 
 @pytest.mark.asyncio

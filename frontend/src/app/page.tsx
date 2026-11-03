@@ -213,7 +213,7 @@ export default function Home() {
     pageMode: 'text', showThumbnails: cycleConfig.show_thumbnails, setMessages,
     getRequestSettings: () => ({
       agent_mode: settingsRef.current.agentMode, enable_thinking: settingsRef.current.enableThinking, enable_local_memory: settingsRef.current.enableLocalMemory,
-      ...(settingsRef.current.agentMode ? { tool_configuration: buildAgentToolConfigurationCandidate({ managerAgentTools: settingsRef.current.managerAgentTools, basicAgentTools: settingsRef.current.basicAgentTools }, agentToolCatalog) } : {}),
+      ...(settingsRef.current.agentMode ? { tool_configuration: buildAgentToolConfigurationCandidate(settingsRef.current, agentToolCatalog) } : {}),
     }),
     isStartBlocked: () => isLoadingRef.current,
 
@@ -428,6 +428,8 @@ export default function Home() {
         const toolCandidate = buildAgentToolConfigurationCandidate({
           managerAgentTools: settings.managerAgentTools,
           basicAgentTools: settings.basicAgentTools,
+          managerAgentMcpServers: settings.managerAgentMcpServers,
+          basicAgentMcpServers: settings.basicAgentMcpServers,
         }, agentToolCatalog);
         if(!agentToolState.sessions[effectiveSessionId]) {
           dispatchAgentToolState({ type: 'begin', sessionId: effectiveSessionId, requestId, candidate: toolCandidate });

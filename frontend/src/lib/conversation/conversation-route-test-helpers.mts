@@ -23,11 +23,11 @@ try {
 } finally {Module._load = oldLoad;}
 
 type Mode = 'text'|'vision';
-export function routeHarness(t: TestContext, pageMode: Mode, agentMode: boolean, modelType: Mode = pageMode, options: {recover?: boolean; recoveryFailure?: '404'|'transient'; cycleEnabled?: boolean; cycleProgram?: {steps:any[];scheduledMessages:any[]}; missingRecoveryRequestId?: boolean; delayAcceptance?: boolean; abortAware?: boolean; stopPayloadError?: boolean; stopRejected?: boolean; agentIdleTimeoutSeconds?: number; anonymous?: boolean; allowlist?: boolean; allowlistReason?: 'local'|'ingress'|'bypass'|null; localAdmin?: boolean; statusDenied?: boolean; loginFailure?: boolean; statusFailure?: boolean; logoutFailure?: boolean; cycleStartUnauthorized?: boolean} = {}) {
+export function routeHarness(t: TestContext, pageMode: Mode, agentMode: boolean, modelType: Mode = pageMode, options: {toolConfigurationVersion?: 2; malformedToolConfig?: boolean; mcpCache?: {managerAgentMcpServers?: unknown; basicAgentMcpServers?: unknown}; recoveredToolConfiguration?: unknown; toolRejection?: string; recover?: boolean; recoveryFailure?: '404'|'transient'; cycleEnabled?: boolean; cycleProgram?: {steps:any[];scheduledMessages:any[]}; missingRecoveryRequestId?: boolean; delayAcceptance?: boolean; abortAware?: boolean; stopPayloadError?: boolean; stopRejected?: boolean; agentIdleTimeoutSeconds?: number; anonymous?: boolean; allowlist?: boolean; allowlistReason?: 'local'|'ingress'|'bypass'|null; localAdmin?: boolean; statusDenied?: boolean; loginFailure?: boolean; statusFailure?: boolean; logoutFailure?: boolean; cycleStartUnauthorized?: boolean} = {}) {
   const storage = new Map<string,string>();
   const localStorage = {getItem: (key: string) => storage.get(key) ?? null, setItem: (key: string,value: string) => storage.set(key,value), removeItem: (key: string) => storage.delete(key)};
   // Literal cache keys exercise the existing presence-precedence contract.
-  storage.set('llm-chat-settings',JSON.stringify({agentMode,enterToSend:true,enableThinking:false,enableLocalMemory:false,systemPrompt:'Route system',managerAgentTools:['read_file'],basicAgentTools:['read_file'],temperature:0,topP:.9,topK:20,repetitionPenalty:1,maxTokens:512}));
+  storage.set('llm-chat-settings',JSON.stringify({agentMode,enterToSend:true,enableThinking:false,enableLocalMemory:false,systemPrompt:'Route system',managerAgentTools:['read_file'],basicAgentTools:['read_file'],...options.mcpCache,temperature:0,topP:.9,topK:20,repetitionPenalty:1,maxTokens:512}));
   if (options.cycleProgram) storage.set('cycle-editor-state', JSON.stringify({...options.cycleProgram,shareContext:true,showAgentSteps:false}));
   const recoveredSessionId = agentMode ? '11111111-1111-4111-8111-111111111111' : 'chat-recovered';
   const recoveredRequestId = 'recovered-current-request';
@@ -51,6 +51,14 @@ export function routeHarness(t: TestContext, pageMode: Mode, agentMode: boolean,
     webUI:{components:{page_header:{display:true,text_title:'Text route',vision_title:'Vision route'},message_templates:{items:['Route template']}},skin:{id:'default'}},
     ...(modelType === 'vision' ? {vision:{enabled:true,max_image_size:10485760,supported_formats:'png,jpg',max_image_tokens:1000,camera_max_dimension:1024,capture_dimension:1280}} : {}),
   };
+  if (options.toolConfigurationVersion === 2) Object.assign(config.agent, {
+    tool_configuration_schema_version:2,tool_catalog_revision:'route-combined',
+    tool_configuration:{schema_version:2,catalog_revision:'route-combined',tools:config.agent.business_tool_catalog,defaults:config.agent.default_profile_tools,
+      mcp_servers:[{name:'rea',transport:'stdio',available:true,tool_count:229,catalog_revision:'rea-r1',exposure_mode:'full'},
+        {name:'offline',transport:'stdio',available:false,tool_count:null,catalog_revision:'',exposure_mode:'full',reason_code:'startup_failed',reason:'Fixture startup unavailable'}],
+      default_profile_mcp_servers:{manager_agent:[],basic_agent:[]}},
+  });
+  if (options.malformedToolConfig) Object.assign(config.agent,{tool_configuration_schema_version:1});
   const originalGlobals = new Map<string,PropertyDescriptor|undefined>();
   const setGlobal = (key:string,value:unknown) => {originalGlobals.set(key,Object.getOwnPropertyDescriptor(globalThis,key));Object.defineProperty(globalThis,key,{configurable:true,writable:true,value});};
   const pageDocument = Object.assign(new EventTarget(), {visibilityState:'visible',activeElement:null,body:new HostElement('body'),documentElement:new HostElement('html'),hasFocus:()=>true,querySelector:()=>null,querySelectorAll:()=>[],createElement:(type:string)=>new HostElement(type)});
@@ -82,7 +90,7 @@ export function routeHarness(t: TestContext, pageMode: Mode, agentMode: boolean,
   const responseFor = (body:any,agent:boolean,signal?:AbortSignal|null) => {
     const index = ++requestCount;
     const sequenceBase=sessionSequences.get(body.session_id)??0;
-    const requestAccepted = {event_sequence:1,type:'request_accepted',request_id:body.request_id,session_id:body.session_id,status:'accepted',...(agent&&body.tool_configuration?{tool_configuration:{...body.tool_configuration,locked:true,fingerprint:'route-fingerprint'}}:{})};
+    const requestAccepted = {event_sequence:1,type:'request_accepted',request_id:body.request_id,session_id:body.session_id,status:'accepted',...(agent&&body.tool_configuration?{tool_configuration:{...body.tool_configuration,locked:true,fingerprint:'route-fingerprint',...(body.tool_configuration.schema_version===2?{mcp_catalog_revisions:Object.fromEntries([...body.tool_configuration.manager_agent_mcp_servers,...body.tool_configuration.basic_agent_mcp_servers].map((name:string)=>[name,'rea-r1']))}:{})}}:{})};
     accepted.push(requestAccepted);
     const answer = `Visible answer ${index}`;
     const payloads = agent ? [requestAccepted,{event_sequence:2,type:'timeline_event',event:{kind:'turn_started',session_id:body.session_id,turn_index:index,user_content:body.message,images:[],mode:'tool_calling'}},{event_sequence:3,type:'content',content:answer},{event_sequence:4,type:'done',session_id:body.session_id}] : [requestAccepted,{event_sequence:2,type:'timeline_event',event:{kind:'message_delta',source:'chat',display:'chat_bubble',text:answer,partial:true}},{event_sequence:3,type:'done',session_id:body.session_id}];
@@ -119,7 +127,7 @@ export function routeHarness(t: TestContext, pageMode: Mode, agentMode: boolean,
       return new Response(new ReadableStream({start(controller){
         recoveryStream=controller;
         for(const [index,requestId] of [[1,'recovered-completed-request'],[2,recoveredRequestId]] as const){
-          if (!options.missingRecoveryRequestId) emitRecovered({type:'request_accepted',request_id:requestId,session_id:recoveredSessionId,status:'accepted'});
+          if (!options.missingRecoveryRequestId) emitRecovered({type:'request_accepted',request_id:requestId,session_id:recoveredSessionId,status:'accepted',...(agentMode&&options.recoveredToolConfiguration?{tool_configuration:options.recoveredToolConfiguration}:{})});
           emitRecovered({type:'timeline_event',event:{kind:'turn_started',source:'chat',session_id:recoveredSessionId,turn_index:index,user_content:`Recovered task ${index}`,images:[],mode:'tool_calling'}});
           emitRecovered(agentMode?{type:'content',content:`Recovered answer ${index}`}:{type:'timeline_event',event:{kind:'message_delta',source:'chat',display:'chat_bubble',text:`Recovered answer ${index}`,partial:true}});
           if(index===1)emitRecovered({type:'done',request_id:requestId,session_id:recoveredSessionId});
@@ -142,6 +150,7 @@ export function routeHarness(t: TestContext, pageMode: Mode, agentMode: boolean,
     if(path.startsWith('/v1/request-status/')){const id=decodeURIComponent(path.split('/').at(-1)!);statuses.push(id);return json({request_id:id,status:'terminal'});}
     if(init?.method==='DELETE'&&path.startsWith('/v1/session/')){deleted.push(path);return json({status:'deleted'});}
     if(init?.method==='POST'){const body=JSON.parse(String(init.body));calls.push({path,body,signal:init.signal});if(path==='/v1/agent/chat'||path==='/v1/chat/completions') {
+      if(options.toolRejection){const code=options.toolRejection;options.toolRejection=undefined;return new Response(JSON.stringify({detail:{code,message:'Tool configuration rejected'}}),{status:409});}
       if(rejectNextSend){rejectNextSend=false;authorized=false;return new Response(JSON.stringify({error:'authentication_required'}),{status:401});}
       if (options.delayAcceptance) return await new Promise<Response>(resolve => {releaseAcceptance=()=>resolve(responseFor(body,path==='/v1/agent/chat',init.signal));});
       return responseFor(body,path==='/v1/agent/chat',init.signal);
@@ -159,6 +168,7 @@ export function routeHarness(t: TestContext, pageMode: Mode, agentMode: boolean,
   const submit = async(value:string)=>{const input=renderer.findOne((node:any)=>node.type==='textarea'&&String(node.props.className).includes('chat-input-textarea'));renderer.act(()=>input.props.onChange({target:{value,selectionStart:value.length}}));renderer.click(renderer.findOne((node:any)=>node.type==='button'&&node.props['aria-label']==='发送'));await settle();};
   return {renderer,settle,submit,text,calls,network,authRequests,rejectNextSend:()=>{rejectNextSend=true;},
     fillAccount:(value='12345678-1234-5678-9abc-1234567890ab')=>{renderer.act(()=>renderer.findOne((node:any)=>node.type==='input'&&node.props.name==='access-id').props.onChange({target:{value}}));},
+    openAdvanced:async()=>{renderer.click(renderer.findOne((node:any)=>node.type==='button'&&node.props['aria-label']==='设置'));renderer.click(renderer.findOne((node:any)=>node.type==='button'&&renderer.text(node)==='高级设置'));await settle();},
     openAccount:async()=>{renderer.click(renderer.findOne((node:any)=>node.type==='button'&&node.props['aria-label']==='设置'));renderer.click(renderer.findOne((node:any)=>node.type==='button'&&renderer.text(node)==='帐号信息'));await settle();},
     expireByPoll:async()=>{authorized=false;for(const interval of intervals.values())if(interval.ms===15000)interval.callback();await settle();},
     revoke:async()=>{authorized=false;await require('../access-security.ts').fetchAccessStatus();await settle();},

@@ -510,22 +510,7 @@ class VLLMConfig:
     max_parallel_loading_workers: Optional[int] = None
 
 
-@dataclass
-class MCPServerConfig:
-    """单个 MCP 服务器配置"""
-
-    name: str = ""
-    command: str = ""
-    args: List[str] = field(default_factory=list)
-    env: dict = field(default_factory=dict)
-    url: Optional[str] = None
-
-
-@dataclass
-class MCPConfig:
-    """MCP (Model Context Protocol) 配置"""
-
-    servers: List[MCPServerConfig] = field(default_factory=list)
+from backend.mcp.config import MCPServerConfig, MCPConfig, parse_mcp_config
 
 
 @dataclass
@@ -1939,6 +1924,10 @@ class ConfigLoader:
 
     def _parse_agent_config(self) -> AgentConfig:
         """解析 Agent 配置"""
+        work_dir = self._get("agent", "work_dir", str(PROJECT_ROOT))
+        if (isinstance(work_dir, str) and work_dir.strip() and "\x00" not in work_dir
+                and not work_dir.startswith("~") and not Path(work_dir).is_absolute()):
+            work_dir = str(PROJECT_ROOT / work_dir)
         default_search_whitelist_paths = [str(PROJECT_ROOT), "/tmp"]
         default_search_exclude_globs = [
             ".git",
@@ -2192,7 +2181,7 @@ class ConfigLoader:
             max_steps=self._get_int("agent", "max_steps", 20),
             session_ttl_minutes=self._get_int("agent", "session_ttl_minutes", 60),
             exec_timeout=raw_exec_timeout,
-            work_dir=self._get("agent", "work_dir", str(PROJECT_ROOT)),
+            work_dir=work_dir,
             python_executable=self._get(
                 "agent", "python_executable", "~/.agent/bin/python"
             ),
@@ -2353,19 +2342,12 @@ class ConfigLoader:
         )
 
     def _parse_mcp_config(self) -> MCPConfig:
-        """解析 MCP 配置"""
-        servers = []
-        for srv in self._get("mcp", "servers", []):
-            servers.append(
-                MCPServerConfig(
-                    name=srv.get("name", ""),
-                    command=srv.get("command", ""),
-                    args=srv.get("args", []),
-                    env=srv.get("env", {}),
-                    url=srv.get("url"),
-                )
-            )
-        return MCPConfig(servers=servers)
+        """Validate fixed stdio deployments before any MCP process starts."""
+        return parse_mcp_config(
+            self._data.get("mcp"), project_root=PROJECT_ROOT,
+            default_cwd=self._get("agent", "work_dir", str(PROJECT_ROOT)),
+            termination_grace_seconds=self._get("agent", "termination_grace_seconds", 2.0),
+        )
 
     def _parse_web_tools_config(self) -> WebToolsConfig:
         """解析 Web 工具配置"""

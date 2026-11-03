@@ -210,6 +210,8 @@ export interface ChatSettings {
   /** Future Agent-context defaults; never the truth for a locked session. */
   managerAgentTools: string[];
   basicAgentTools: string[];
+  managerAgentMcpServers?: string[];
+  basicAgentMcpServers?: string[];
   foldThinkingAfterFinalAnswer?: boolean;
 }
 
@@ -239,6 +241,8 @@ export const DEFAULT_SETTINGS: ChatSettings = {
     "check_process", "list_skills", "read_skill", "web_search",
     "web_fetch", "search_and_fetch",
   ],
+  managerAgentMcpServers: [],
+  basicAgentMcpServers: [],
   foldThinkingAfterFinalAnswer: true,
 };
 

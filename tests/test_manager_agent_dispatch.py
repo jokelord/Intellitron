@@ -1443,6 +1443,7 @@ async def test_abort_child_waits_for_worker_then_disposes_only_target_context():
         agent=MagicMock(),
         mode="tool_calling",
         is_child_context=True,
+        tool_configuration_snapshot=manager.tool_configuration_snapshot,
     )
     target.agent.memory.steps = ["private child history"]
     runner.sessions.put(sibling)
@@ -2460,7 +2461,8 @@ async def test_fresh_child_identity_retries_when_candidate_is_claimed_before_ins
 async def test_top_level_creation_cannot_overwrite_child_that_claims_explicit_id():
     runner = _runner()
     manager = _session(runner, "claim-race-manager")
-    target_session_id = "child-wins-explicit-id"
+    from uuid import uuid4
+    target_session_id = str(uuid4())
     top_level_build_started = threading.Event()
     allow_top_level_insert = threading.Event()
     top_level_results = []
@@ -2471,7 +2473,7 @@ async def test_top_level_creation_cannot_overwrite_child_that_claims_explicit_id
             top_level_build_started.set()
             if not allow_top_level_insert.wait(2):
                 raise TimeoutError("top-level insert gate timed out")
-        return SimpleNamespace(memory=SimpleNamespace(steps=[]), state={})
+        return SimpleNamespace(memory=SimpleNamespace(steps=[]), state={}, tools={})
 
     def create_top_level():
         try:

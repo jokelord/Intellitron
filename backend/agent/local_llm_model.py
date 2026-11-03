@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import base64
 import contextvars
+
+from backend.agent.mcp_tools import MCPToolProxy
 import io
 import json
 import math
@@ -66,7 +68,8 @@ _normal_turn_enable_thinking: contextvars.ContextVar = contextvars.ContextVar(
 
 
 def _tool_json_schema(tool: Any) -> dict[str, Any]:
-    schema = deepcopy(tool) if isinstance(tool, dict) else get_tool_json_schema(tool)
+    schema = (tool.mcp_tool_schema if isinstance(tool, MCPToolProxy) else
+              deepcopy(tool) if isinstance(tool, dict) else get_tool_json_schema(tool))
     if getattr(tool, "name", None) == "dispatching_parallel_agent":
         schema["function"]["parameters"]["additionalProperties"] = False
     return schema

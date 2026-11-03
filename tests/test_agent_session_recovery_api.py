@@ -15,11 +15,14 @@ from backend.api.agent import (
     _publish_turn_started_payload,
     _resolve_agent_session_hub_entry,
     _turn_started_payload,
+    _subscribe_started_agent_producer,
     agent_chat,
     child_agent_stream,
     agent_session_events,
     router as agent_router,
 )
+from backend.agent.tool_configuration import build_business_tool_catalog
+from backend.config import get_config
 from backend.request_lifecycle import RequestLifecycleRegistry
 from backend.session_hub_runtime import SessionHubRuntime
 from backend.vision.contracts import AgentRequestAdmissionStage
@@ -57,6 +60,8 @@ def _request_scope(app, *, method="POST", path="/v1/agent/chat"):
 class _DeterministicTopLevelRunner:
     def __init__(self, profile_name):
         self.sessions = SessionStore()
+        self.tool_catalog = build_business_tool_catalog(get_config())
+        snapshot = self.tool_catalog.resolve_candidate(None)
         agent = SimpleNamespace(
             memory=SimpleNamespace(steps=["canonical-memory"]),
             state={"canonical": "state"},
@@ -66,6 +71,7 @@ class _DeterministicTopLevelRunner:
             agent=agent,
             mode="tool_calling",
             current_agent_name=profile_name,
+            tool_configuration_snapshot=snapshot,
         )
         self.sessions.put(self.session)
         self.release = asyncio.Event()
@@ -83,14 +89,18 @@ class _DeterministicTopLevelRunner:
         mode,
         metadata,
         inbound_image_count=None,
+        tool_configuration=None,
     ):
         assert session_id == self.session.session_id
         assert inbound_image_count is None or inbound_image_count >= 0
         assert self.pending_stage is None
+        self.tool_catalog.assert_compatible(self.session.tool_configuration_snapshot, tool_configuration)
         stage = AgentRequestAdmissionStage(
             session_id=session_id,
             projected_historical_image_count=0,
             vision_automation_metadata=metadata,
+            tool_configuration_snapshot=self.session.tool_configuration_snapshot,
+            tool_configuration_candidate=tool_configuration,
             _session=self.session,
         )
         self.pending_stage = stage
@@ -149,8 +159,13 @@ async def _start_chat_response(
 ):
     app = FastAPI()
     app.include_router(agent_router)
-    registry = registry or RequestLifecycleRegistry()
-    runtime = runtime or SessionHubRuntime()
+    if registry is None:
+        registry = RequestLifecycleRegistry()
+    if runtime is None:
+        runtime = getattr(runner, "session_hub_runtime", None)
+        if runtime is None:
+            runtime = SessionHubRuntime()
+    runner.session_hub_runtime = runtime
     app.state.agent_runner = runner
     app.state.request_lifecycle_registry = registry
     app.state.session_hub_runtime = runtime
@@ -172,7 +187,11 @@ async def _start_chat_response(
 
 
 async def _consume_response_body(response):
-    return [chunk async for chunk in response.body_iterator]
+    # This response deliberately has an unused body_iterator: the accepted
+    # producer state selects the real Hub subscriber at ASGI startup.
+    state = getattr(response, "_producer_state", None)
+    source = _subscribe_started_agent_producer(state) if state is not None else response.body_iterator
+    return [chunk async for chunk in source]
 
 
 def test_strict_agent_publisher_refuses_unregistered_runtime_fallback():
@@ -1241,7 +1260,7 @@ async def test_first_hub_append_failure_resolves_startup_and_allows_next_turn():
     runner = _DeterministicTopLevelRunner("basic_agent")
     original_session = runner.session
     registry = RequestLifecycleRegistry()
-    original_append = runner.session.event_hub.append
+    original_append = runner.session.event_hub.append_batch
     append_calls = 0
 
     def fail_first_append(payload, *, producer_token=None):
@@ -1251,7 +1270,7 @@ async def test_first_hub_append_failure_resolves_startup_and_allows_next_turn():
             raise RuntimeError("first startup Hub append failed")
         return original_append(payload, producer_token=producer_token)
 
-    with patch.object(runner.session.event_hub, "append", fail_first_append):
+    with patch.object(runner.session.event_hub, "append_batch", fail_first_append):
         response, _scope, _registry, request_id = await _start_chat_response(
             runner,
             registry=registry,

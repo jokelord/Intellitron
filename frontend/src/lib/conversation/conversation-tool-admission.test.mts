@@ -47,3 +47,14 @@ test('ordinary request rejection keeps exact server text and does not read catal
   const h=harness();const result=rejectConversationToolAdmission({state:h.state,sessionId:'session-1',requestId:'request-1',rejection:{code:'admission_busy',message:'exact server detail'},isCurrent:()=>true,getConfig:()=>{throw new Error('unexpected catalog read');}});
   await result.refresh;assert.equal(result.isToolConfigurationError,false);assert.equal(result.visibleMessage,'exact server detail');
 });
+
+test('v2 catalog refresh removes stale MCP defaults once and Reset remains empty while user cache survives',async()=>{
+  const h=harness();
+  const configV2={agent:{...config.agent,tool_configuration_schema_version:2,tool_catalog_revision:'combined',tool_configuration:{schema_version:2,catalog_revision:'combined',tools:catalog.tools,defaults:catalog.default_profile_tools,mcp_servers:[{name:'rea',transport:'stdio',available:true,tool_count:1,catalog_revision:'rea-r1',exposure_mode:'full'}],default_profile_mcp_servers:{manager_agent:[],basic_agent:[]}}}};
+  const options={state:h.state,sessionId:'session-1',requestId:'request-1',rejection:{code:'tool_catalog_changed',message:'changed'},isCurrent:()=>true,getConfig:async()=>configV2,getCachedSettings:()=>({managerAgentMcpServers:['rea','removed'],basicAgentMcpServers:[]})};
+  await rejectConversationToolAdmission(options).refresh;
+  assert.deepEqual(h.getSettings().managerAgentMcpServers,['rea']);assert.deepEqual(h.getSettings().basicAgentMcpServers,[]);
+  assert.deepEqual(h.getDefaults()?.managerAgentMcpServers,[]);assert.deepEqual(h.getDefaults()?.basicAgentMcpServers,[]);
+  assert.equal(h.notices.length,1);assert.match(h.notices[0],/removed/);
+  await rejectConversationToolAdmission(options).refresh;assert.equal(h.notices.length,1);
+});

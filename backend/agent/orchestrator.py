@@ -59,6 +59,7 @@ class ToolResult:
     output: Any = None
     error: str = ""
     duration_ms: float = 0
+    mcp_result: Any = None
 
 
 class DependencyAnalyzer:
@@ -157,14 +158,20 @@ class PlanExecutor:
                 raise ValueError("tool arguments must be an object")
             output = tool.forward(**arguments) if callable(getattr(tool, "forward", None)) else tool(**arguments)
             duration_ms = (time.time() - started) * 1000
-            result = ToolResult(call.id, tool_name, "completed", output=output, duration_ms=duration_ms)
+            from backend.mcp.contracts import MCPToolInvocationResult
+            if isinstance(output, MCPToolInvocationResult):
+                result = ToolResult(call.id, tool_name, "failed" if output.is_error and output.status == "completed" else output.status, output=output.observation,
+                                    error=output.error or output.error_code or "", duration_ms=duration_ms, mcp_result=output)
+            else:
+                result = ToolResult(call.id, tool_name, "completed", output=output, duration_ms=duration_ms)
             if event_callback:
                 preview = str(output or "")[:200]
                 event_callback(
                     {
                         "type": "orchestration_update",
                         "call_id": call.id,
-                        "status": "completed",
+                        "status": result.status,
+                        "error": result.error,
                         "result_preview": preview,
                         "duration_ms": duration_ms,
                     }

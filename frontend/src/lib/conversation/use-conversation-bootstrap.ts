@@ -69,12 +69,17 @@ export function useConversationBootstrap(options: BootstrapOptions) {
       });
       s.setAgentEntryAgentName(config.agent?.entry_agent_name ?? 'coordinator_1');
       const tools = readAgentToolServerConfig(config.agent);
+      if (!tools && [config.agent?.tool_configuration_schema_version, config.agent?.tool_configuration?.schema_version, config.agent?.schema_version].includes(2)) {
+        const message = 'Agent 工具目录配置无效，请刷新应用后重试。';
+        s.setAgentToolNotice(message);
+        throw new Error(message);
+      }
       if (tools) {
         s.setAgentToolCatalog(tools);
         const unknown = getUnknownAgentToolIds(tools, parseCachedChatSettings());
         if (unknown.length && !s.unknownAgentToolNoticeShownRef.current) {
           s.unknownAgentToolNoticeShownRef.current = true;
-          s.setAgentToolNotice(`已忽略浏览器缓存中的未知工具：${unknown.join('、')}。它们不会被发送给 Agent。`);
+          s.setAgentToolNotice(`已忽略浏览器缓存中已移除或不可用的工具 / MCP 服务器：${unknown.join('、')}。它们不会被发送给 Agent。`);
         }
       }
       const defaults = {
@@ -91,6 +96,8 @@ export function useConversationBootstrap(options: BootstrapOptions) {
         agentMode: config.agent?.enabled ?? false,
         managerAgentTools: tools?.default_profile_tools.manager_agent ?? DEFAULT_SETTINGS.managerAgentTools,
         basicAgentTools: tools?.default_profile_tools.basic_agent ?? DEFAULT_SETTINGS.basicAgentTools,
+        managerAgentMcpServers: [],
+        basicAgentMcpServers: [],
         foldThinkingAfterFinalAnswer: getWebUIFoldThinkingAfterFinalAnswer(config.webUI),
       };
       s.setServerDefaults(defaults);

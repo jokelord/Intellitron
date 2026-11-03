@@ -337,3 +337,21 @@ test('fresh recovery ownership supersedes status promises from detached generati
   assert.equal(h.effects.includes('resume'), false);
   assert.equal(h.controller.getSnapshot().sessionId, 'id-1');
 });
+
+test('Cycle captures MCP arrays before hardware waits and never fills old candidates from live settings',async()=>{
+  const h=harness('vision');let release!:()=>void;
+  h.setBefore(()=>new Promise<void>(resolve=>{release=resolve;}));
+  const candidate={schema_version:2,catalog_revision:'combined',manager_agent_tools:[],basic_agent_tools:[],manager_agent_mcp_servers:['rea'],basic_agent_mcp_servers:[]};
+  const original=h.env.getOptions;
+  h.env.getOptions=()=>({...original(),getRequestSettings:()=>({agent_mode:true,tool_configuration:candidate})});
+  const start=h.controller.start(photo,[],true,false);candidate.manager_agent_mcp_servers.splice(0,1,'other');release();await start;
+  assert.deepEqual(h.requests[0].tool_configuration?.manager_agent_mcp_servers,['rea']);
+  assert.equal(JSON.stringify(h.storage.values.get('cycle-active-run:v2:vision')).includes('rea'),false);
+  const legacy=harness();legacy.env.getOptions=()=>({getRequestSettings:()=>({agent_mode:true,tool_configuration:{schema_version:1,catalog_revision:'old',manager_agent_tools:[],basic_agent_tools:[]}})});
+  await legacy.controller.start(ordinary,[],true,false);
+  assert.equal('manager_agent_mcp_servers'in legacy.requests[0].tool_configuration!,false);
+});
+test('plain Chat Cycle cannot forward an accidentally retained tool candidate',async()=>{
+  const h=harness();h.env.getOptions=()=>({getRequestSettings:()=>({agent_mode:false,tool_configuration:{schema_version:2,catalog_revision:'combined',manager_agent_tools:[],basic_agent_tools:[],manager_agent_mcp_servers:['rea'],basic_agent_mcp_servers:[]}})});
+  await h.controller.start(ordinary,[],true,false);assert.equal('tool_configuration'in h.requests[0],false);
+});

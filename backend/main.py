@@ -240,6 +240,14 @@ async def lifespan(app: FastAPI):
     )
     await app.state.local_memory_service.start()
 
+    # Discover once before the composite Agent catalog is constructed.
+    app.state.mcp_runtime = None
+    if config.agent.enabled:
+        from backend.mcp.runtime import MCPRuntime
+        from backend.security.environment_builder import CommandRuntimeConfig
+        app.state.mcp_runtime = MCPRuntime(config.mcp, CommandRuntimeConfig.from_agent_config(config.agent))
+        await app.state.mcp_runtime.start()
+
     # 初始化 Agent 服务
     app.state.agent_runner = None
     if config.agent.enabled:
@@ -250,6 +258,7 @@ async def lifespan(app: FastAPI):
                 llm_service=service,
                 config=config,
                 session_hub_runtime=app.state.session_hub_runtime,
+                mcp_runtime=app.state.mcp_runtime,
             )
             agent_runner.local_memory_service = app.state.local_memory_service
             app.state.agent_runner = agent_runner
@@ -258,10 +267,12 @@ async def lifespan(app: FastAPI):
             # A malformed active catalog is a deployment configuration error,
             # not a recoverable missing-model/runtime condition.  Fail fast so
             # /config cannot advertise a silently empty tool catalog.
+            await app.state.mcp_runtime.shutdown()
             raise
         except ValueError:
             # Catalog parsing can surface plain ValueError from configuration
             # adapters.  Preserve startup-fatal semantics for those errors.
+            await app.state.mcp_runtime.shutdown()
             raise
         except Exception as e:
             logger.warning(f"Agent 服务初始化失败: {e}")
@@ -369,7 +380,15 @@ async def lifespan(app: FastAPI):
         await app.state.cycle_executor.shutdown()
     # 清理 Agent sessions
     if hasattr(app.state, "agent_runner") and app.state.agent_runner:
-        app.state.agent_runner.cleanup_expired_sessions(0)  # 清理所有
+        shutdown = getattr(app.state.agent_runner, "shutdown", None)
+        if callable(shutdown):
+            await shutdown()
+        else:  # compatibility for injected embedders without MCP ownership
+            app.state.agent_runner.cleanup_expired_sessions(0)
+            if getattr(app.state, "mcp_runtime", None) is not None:
+                await app.state.mcp_runtime.shutdown()
+    elif getattr(app.state, "mcp_runtime", None) is not None:
+        await app.state.mcp_runtime.shutdown()
     if getattr(app.state, "local_memory_service", None) is not None:
         await app.state.local_memory_service.shutdown()
     if getattr(app.state, "asr_service", None) is not None:
@@ -558,7 +577,16 @@ def _active_tool_configuration_metadata(active_runner, fallback_config) -> dict[
     # A valid deployment without an active runner still deserves the same
     # catalog projection.  Configuration errors intentionally propagate here;
     # fabricating an empty catalog would hide a startup/deployment mistake.
-    fallback_catalog = build_business_tool_catalog(fallback_config)
+    from backend.mcp.contracts import MCPServerCatalog, MCPServerDescription
+    configured = getattr(getattr(fallback_config, "mcp", None), "servers", ())
+    disabled = not getattr(getattr(fallback_config, "agent", None), "enabled", False)
+    mcp_catalog = MCPServerCatalog(tuple(MCPServerDescription(
+        name=server.name, available=False,
+        revision=hashlib.sha256(("disabled:" + server.name).encode()).hexdigest(),
+        reason_code="agent_disabled" if disabled else "mcp_server_unavailable",
+        reason="Agent is disabled" if disabled else "Agent runtime is unavailable",
+    ) for server in configured))
+    fallback_catalog = build_business_tool_catalog(fallback_config, mcp_catalog=mcp_catalog)
     metadata = fallback_catalog.public_metadata()
     defaults = getattr(getattr(fallback_config, "agent", None), "default_profile_tools", {})
     normalized_defaults = {

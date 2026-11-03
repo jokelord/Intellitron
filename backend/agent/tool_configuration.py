@@ -1,8 +1,7 @@
-"""Validated, immutable configuration for selectable Agent business tools.
+"""Validated, immutable Agent business-tool and MCP-server selections.
 
-This module deliberately knows nothing about MCP or special protocol tools.  It
-is the single source of truth used to project a selection into runtime tool
-names, prompt guidance, and public configuration metadata.
+The composite catalog projects frozen selections into runtime tool names,
+prompt guidance, server grants, and public configuration metadata without I/O.
 """
 
 from __future__ import annotations
@@ -13,10 +12,11 @@ import re
 from dataclasses import asdict, dataclass
 from typing import Literal, Mapping, Sequence
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from backend.mcp.contracts import MCPServerCatalog, MCPToolDefinition, MCPServerGrant, thaw
 
 
-TOOL_CONFIGURATION_SCHEMA_VERSION = 1
+TOOL_CONFIGURATION_SCHEMA_VERSION = 2
 
 BUSINESS_TOOL_NAMES: tuple[str, ...] = (
     "read_file", "write_file", "edit_file", "glob", "grep",
@@ -69,6 +69,21 @@ class AgentToolConfigurationRequest(BaseModel):
     catalog_revision: str
     manager_agent_tools: list[str]
     basic_agent_tools: list[str]
+    manager_agent_mcp_servers: list[str] | None = None
+    basic_agent_mcp_servers: list[str] | None = None
+
+    @model_validator(mode="after")
+    def _version_shape(self):
+        mcp_fields = {"manager_agent_mcp_servers", "basic_agent_mcp_servers"}
+        if self.schema_version == 1:
+            if self.model_fields_set & mcp_fields:
+                raise ValueError("v1 candidates cannot contain MCP selections")
+        elif self.schema_version == 2:
+            if not mcp_fields <= self.model_fields_set or any(getattr(self, k) is None for k in mcp_fields):
+                raise ValueError("v2 requires explicit manager/basic MCP server arrays; refresh the application")
+        else:
+            raise ValueError("unsupported tool configuration schema version")
+        return self
 
     @field_validator("catalog_revision")
     @classmethod
@@ -77,9 +92,11 @@ class AgentToolConfigurationRequest(BaseModel):
             raise ValueError("catalog_revision must be a non-empty bounded string")
         return value
 
-    @field_validator("manager_agent_tools", "basic_agent_tools")
+    @field_validator("manager_agent_tools", "basic_agent_tools", "manager_agent_mcp_servers", "basic_agent_mcp_servers")
     @classmethod
     def _tools(cls, value: list[str]) -> list[str]:
+        if value is None:
+            return value
         if any(not isinstance(name, str) or not name for name in value):
             raise ValueError("tool names must be non-empty strings")
         if len(value) != len(set(value)):
@@ -102,6 +119,21 @@ class AgentToolConfigurationSnapshot:
     manager_agent: ProfileToolPromptPlan
     basic_agent: ProfileToolPromptPlan
     fingerprint: str
+    manager_agent_mcp_servers: tuple[str, ...] = ()
+    basic_agent_mcp_servers: tuple[str, ...] = ()
+    mcp_catalog_revisions: tuple[tuple[str, str], ...] = ()
+    mcp_server_grants: tuple[MCPServerGrant, ...] = ()
+    mcp_tool_definitions: tuple[MCPToolDefinition, ...] = ()
+
+    def mcp_tools_for_profile(self, profile_name: str) -> tuple[MCPToolDefinition, ...]:
+        selected = (self.manager_agent_mcp_servers if profile_name == "manager_agent" else
+                    self.basic_agent_mcp_servers if profile_name == "basic_agent" else ())
+        return tuple(tool for tool in self.mcp_tool_definitions if tool.server_name in selected)
+
+    def mcp_grants_for_profile(self, profile_name: str) -> tuple[MCPServerGrant, ...]:
+        selected = (self.manager_agent_mcp_servers if profile_name == "manager_agent" else
+                    self.basic_agent_mcp_servers if profile_name == "basic_agent" else ())
+        return tuple(grant for grant in self.mcp_server_grants if grant.server_name in selected)
 
     def public_metadata(self, *, locked: bool = True) -> dict[str, object]:
         return {
@@ -111,6 +143,9 @@ class AgentToolConfigurationSnapshot:
             "basic_agent_tools": list(self.basic_agent.tool_names),
             "locked": bool(locked),
             "fingerprint": self.fingerprint,
+            **({"manager_agent_mcp_servers": list(self.manager_agent_mcp_servers),
+                "basic_agent_mcp_servers": list(self.basic_agent_mcp_servers),
+                "mcp_catalog_revisions": dict(self.mcp_catalog_revisions)} if self.schema_version >= 2 else {}),
         }
 
 
@@ -145,6 +180,7 @@ class BusinessToolCatalog:
         available_tool_names: Sequence[str] | None = None,
         default_profile_tools: Mapping[str, Sequence[str]] | None = None,
         tool_signatures: Mapping[str, object] | None = None,
+        mcp_catalog: MCPServerCatalog | None = None,
     ) -> None:
         if prompt_config is not None and not isinstance(prompt_config, Mapping):
             raise AgentToolConfigurationError(
@@ -162,6 +198,7 @@ class BusinessToolCatalog:
             )
         self.available_tool_names = frozenset(available)
         self.tool_signatures = dict(tool_signatures or {})
+        self.mcp_catalog = mcp_catalog if mcp_catalog is not None else MCPServerCatalog()
         raw_defaults = (
             DEFAULT_PROFILE_TOOLS
             if default_profile_tools is None
@@ -316,6 +353,7 @@ class BusinessToolCatalog:
             ],
             "business_tool_protocol": self.business_tool_protocol,
             "combinations": list(self.combinations),
+            "mcp_servers": self.mcp_catalog.public_metadata(),
             "available": [name for name in BUSINESS_TOOL_NAMES if name in self.available_tool_names],
             "tool_signatures": {
                 name: self.tool_signatures[name]
@@ -345,6 +383,8 @@ class BusinessToolCatalog:
             # ``business_tool_catalog`` and is deliberately identical.
             "tools": tools,
             "business_tool_catalog": tools,
+            "mcp_servers": self.mcp_catalog.public_metadata(),
+            "default_profile_mcp_servers": {"manager_agent": [], "basic_agent": []},
             "default_profile_tools": {
                 profile: list(names)
                 for profile, names in self.default_profile_tools.items()
@@ -389,7 +429,7 @@ class BusinessToolCatalog:
             selections = self.default_profile_tools
         else:
             if (
-                candidate.schema_version != TOOL_CONFIGURATION_SCHEMA_VERSION
+                candidate.schema_version not in (1, 2)
                 or candidate.catalog_revision != self.catalog_revision
             ):
                 raise AgentToolConfigurationError("tool_catalog_changed", "Tool catalog has changed; reload configuration.")
@@ -397,12 +437,31 @@ class BusinessToolCatalog:
                 "manager_agent": candidate.manager_agent_tools,
                 "basic_agent": candidate.basic_agent_tools,
             }
+        def normalize_servers(names):
+            names = names or []
+            if len(names) != len(set(names)) or any(
+                self.mcp_catalog.get_server(name) is None or not self.mcp_catalog.get_server(name).available
+                for name in names
+            ):
+                raise AgentToolConfigurationError("invalid_tool_configuration", "unknown, duplicate or unavailable MCP server selection")
+            return tuple(server.name for server in self.mcp_catalog.servers if server.name in names)
+        manager_mcp = normalize_servers(candidate.manager_agent_mcp_servers if candidate else [])
+        basic_mcp = normalize_servers(candidate.basic_agent_mcp_servers if candidate else [])
+        union = tuple(server.name for server in self.mcp_catalog.servers if server.name in {*manager_mcp, *basic_mcp})
+        definitions = self.mcp_catalog.tools_for_servers(union)
+        grants = self.mcp_catalog.grants_for_servers(union)
+        revisions = tuple((name, self.mcp_catalog.get_server(name).revision) for name in union)
         manager = self._plan(selections["manager_agent"])
         basic = self._plan(selections["basic_agent"])
         body = {
             "schema_version": TOOL_CONFIGURATION_SCHEMA_VERSION,
             "catalog_revision": self.catalog_revision,
             "manager": manager,
+            "manager_agent_mcp_servers": manager_mcp,
+            "basic_agent_mcp_servers": basic_mcp,
+            "mcp_catalog_revisions": revisions,
+            "mcp_schemas": [thaw(tool.tool_schema) for tool in definitions],
+            "mcp_adapter_version": 1,
             "basic": basic,
         }
         raw = json.dumps(
@@ -417,11 +476,22 @@ class BusinessToolCatalog:
             manager_agent=manager,
             basic_agent=basic,
             fingerprint=hashlib.sha256(raw.encode()).hexdigest(),
+            manager_agent_mcp_servers=manager_mcp,
+            basic_agent_mcp_servers=basic_mcp,
+            mcp_catalog_revisions=revisions,
+            mcp_server_grants=grants,
+            mcp_tool_definitions=definitions,
         )
 
     def assert_compatible(self, snapshot: AgentToolConfigurationSnapshot, candidate: AgentToolConfigurationRequest | None) -> None:
         if candidate is None:
             return
+        if snapshot.schema_version == 1:
+            if (candidate.schema_version == 1 and candidate.catalog_revision == snapshot.catalog_revision
+                and tuple(candidate.manager_agent_tools) == snapshot.manager_agent.tool_names
+                and tuple(candidate.basic_agent_tools) == snapshot.basic_agent.tool_names):
+                return
+            raise AgentToolConfigurationError("tool_configuration_locked", "Tool configuration is already frozen for this Agent session.")
         candidate_snapshot = self.resolve_candidate(candidate)
         if candidate_snapshot.fingerprint != snapshot.fingerprint:
             raise AgentToolConfigurationError("tool_configuration_locked", "Tool configuration is already frozen for this Agent session.")
@@ -433,10 +503,11 @@ def default_candidate(catalog: BusinessToolCatalog) -> AgentToolConfigurationReq
         catalog_revision=catalog.catalog_revision,
         manager_agent_tools=list(catalog.default_profile_tools["manager_agent"]),
         basic_agent_tools=list(catalog.default_profile_tools["basic_agent"]),
+        manager_agent_mcp_servers=[], basic_agent_mcp_servers=[],
     )
 
 
-def build_business_tool_catalog(config) -> BusinessToolCatalog:
+def build_business_tool_catalog(config, *, mcp_catalog=None) -> BusinessToolCatalog:
     """Build the active catalog from the parsed application config."""
 
     prompts = getattr(config, "agent_prompts", None)
@@ -450,6 +521,7 @@ def build_business_tool_catalog(config) -> BusinessToolCatalog:
         # web_tools switch is false.  That switch still controls the legacy
         # unfiltered tool builder; session-scoped catalog choice is the source
         # of truth for Agent runtime construction.
+        mcp_catalog=mcp_catalog,
         available_tool_names=BUSINESS_TOOL_NAMES,
         default_profile_tools=getattr(getattr(config, "agent", None), "default_profile_tools", None),
     )

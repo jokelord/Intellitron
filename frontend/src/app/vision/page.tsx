@@ -567,7 +567,7 @@ export default function VisionChat() {
     pageMode: 'vision', allowPhotos: visionCapabilityConfirmed, showThumbnails: cycleConfig.show_thumbnails, setMessages,
     getRequestSettings: () => ({
       agent_mode: settingsRef.current.agentMode, enable_thinking: settingsRef.current.enableThinking, enable_local_memory: settingsRef.current.enableLocalMemory,
-      ...(settingsRef.current.agentMode ? { tool_configuration: buildAgentToolConfigurationCandidate({ managerAgentTools: settingsRef.current.managerAgentTools, basicAgentTools: settingsRef.current.basicAgentTools }, agentToolCatalog) } : {}),
+      ...(settingsRef.current.agentMode ? { tool_configuration: buildAgentToolConfigurationCandidate(settingsRef.current, agentToolCatalog) } : {}),
     }),
     isStartBlocked: () => visionAutomation.controller.getState().armed || isVisionRequestBusyNow(),
     beforeCameraStart: async signal => {
@@ -1021,7 +1021,7 @@ export default function VisionChat() {
       ?? resolvePairedAgentSessionId(agentToolState, createAgentSessionId)
       : undefined;
     const toolCandidate = settings.agentMode
-      ? buildAgentToolConfigurationCandidate({ managerAgentTools: settings.managerAgentTools, basicAgentTools: settings.basicAgentTools }, agentToolCatalog)
+      ? buildAgentToolConfigurationCandidate(settings, agentToolCatalog)
       : undefined;
     if(effectiveAgentSessionId && toolCandidate && !agentToolState.sessions[effectiveAgentSessionId]) {
       dispatchAgentToolState({ type: 'begin', sessionId: effectiveAgentSessionId, requestId, candidate: toolCandidate });

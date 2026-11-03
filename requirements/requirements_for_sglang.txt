@@ -63,7 +63,7 @@ sglang==0.5.17
 # LLM工具调用
 smolagents==1.22.0
 litellm==1.82.3
-mcp>=1.26.0
+mcp==1.26.0
 curl_cffi>=0.15.0
 trafilatura>=2.0.0
 readability-lxml>=0.8.4.1
