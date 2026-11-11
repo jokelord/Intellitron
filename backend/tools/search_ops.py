@@ -6,6 +6,7 @@ import fnmatch
 import os
 import re
 import shutil
+import stat
 import subprocess
 from bisect import bisect_right
 from dataclasses import dataclass
@@ -163,7 +164,10 @@ def _resolve_search_targets(
     if not candidate.is_absolute():
         return [], "错误: path 必须是绝对路径；请省略 path 以搜索全部白名单，或传入白名单内的绝对路径。"
 
-    resolved = candidate.resolve(strict=False)
+    try:
+        resolved = candidate.resolve(strict=False)
+    except (OSError, RuntimeError):
+        return [], "错误: 无法解析 path。请检查权限或符号链接。"
     if not _is_path_whitelisted(resolved, settings.whitelist_roots):
         return (
             [],
@@ -176,6 +180,8 @@ def _resolve_search_targets(
 
     if require_directory and not resolved.is_dir():
         return [], f"错误: 指定的 path 不是目录: {resolved}"
+    if not require_directory and not (resolved.is_file() or resolved.is_dir()):
+        return [], f"错误: 指定的 path 不是普通文件或目录: {resolved}"
 
     return [resolved], None
 
@@ -312,9 +318,12 @@ def _is_probably_binary(file_path: Path) -> bool:
             file_path,
             os.O_RDONLY
             | getattr(os, "O_NOFOLLOW", 0)
+            | os.O_NONBLOCK
             | getattr(os, "O_CLOEXEC", 0),
         )
         with os.fdopen(descriptor, "rb", closefd=True) as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return True
             sample = handle.read(2048)
         return b"\x00" in sample
     except OSError:
@@ -329,6 +338,7 @@ def _read_text(file_path: Path) -> str | None:
             file_path,
             os.O_RDONLY
             | getattr(os, "O_NOFOLLOW", 0)
+            | os.O_NONBLOCK
             | getattr(os, "O_CLOEXEC", 0),
         )
         with os.fdopen(
@@ -338,6 +348,8 @@ def _read_text(file_path: Path) -> str | None:
             errors="replace",
             closefd=True,
         ) as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return None
             return handle.read()
     except OSError:
         return None
@@ -367,6 +379,11 @@ def _iter_files(target: Path, exclude_patterns: tuple[str, ...]):
             candidate = current_path / filename
             relative = candidate.relative_to(target).as_posix()
             if _matches_glob_patterns(relative, exclude_patterns):
+                continue
+            try:
+                if not stat.S_ISREG(candidate.lstat().st_mode):
+                    continue
+            except OSError:
                 continue
             yield Path(os.path.abspath(os.fspath(candidate))), relative
 
@@ -495,7 +512,6 @@ def _discover_matches_with_ripgrep(
     exclude_patterns: tuple[str, ...],
     case_insensitive: bool,
     multiline: bool,
-    max_columns: int,
     timeout_seconds: int,
     check_abort: Callable[[], bool] | None = None,
 ) -> tuple[list[Path] | None, str | None]:
@@ -508,9 +524,7 @@ def _discover_matches_with_ripgrep(
             "rg",
             "-l",
             "--hidden",
-            "--no-messages",
-            "--max-columns",
-            str(max_columns),
+            "--no-ignore-vcs",
         ]
         if case_insensitive:
             command.append("-i")
@@ -606,7 +620,6 @@ def _discover_matching_files(
     exclude_patterns: tuple[str, ...],
     case_insensitive: bool,
     multiline: bool,
-    max_columns: int,
     timeout_seconds: int,
     check_abort: Callable[[], bool] | None = None,
 ) -> tuple[list[Path] | None, str | None]:
@@ -617,7 +630,6 @@ def _discover_matching_files(
         exclude_patterns=exclude_patterns,
         case_insensitive=case_insensitive,
         multiline=multiline,
-        max_columns=max_columns,
         timeout_seconds=timeout_seconds,
         check_abort=check_abort,
     )
@@ -655,7 +667,7 @@ def _glob_with_ripgrep(
             _normalize_glob_pattern_for_target(include_pattern, target)
             for include_pattern in positive_patterns
         )
-        command = ["rg", "--files", "--hidden", "-L"]
+        command = ["rg", "--files", "--hidden", "--no-ignore-vcs"]
         for include_pattern in normalized_patterns:
             command.extend(["-g", include_pattern])
         for exclude_pattern in exclude_patterns:
@@ -758,6 +770,7 @@ def _render_content_lines(
     line_numbers: bool,
     context_before: int,
     context_after: int,
+    max_columns: int,
 ) -> list[str]:
     text = _read_text(file_path)
     if text is None:
@@ -773,14 +786,14 @@ def _render_content_lines(
         plain_lines = [text]
 
     line_starts = _build_line_starts(lines_with_endings)
-    match_line_indexes: set[int] = set()
+    match_columns: dict[int, int] = {}
     expanded_ranges: list[tuple[int, int]] = []
     for match in regex.finditer(text):
         start_line = _offset_to_line(line_starts, match.start())
         end_offset = match.start() if match.end() <= match.start() else match.end() - 1
         end_line = _offset_to_line(line_starts, end_offset)
         for line_index in range(start_line, end_line + 1):
-            match_line_indexes.add(line_index)
+            match_columns.setdefault(line_index, max(0, match.start() - line_starts[line_index]))
         expanded_ranges.append(
             (
                 max(0, start_line - context_before),
@@ -795,7 +808,12 @@ def _render_content_lines(
     for start, end in _merge_ranges(expanded_ranges):
         for line_index in range(start, end + 1):
             line_text = plain_lines[line_index] if line_index < len(plain_lines) else ""
-            is_match = line_index in match_line_indexes
+            if len(line_text) > max_columns:
+                column = match_columns.get(line_index, 0)
+                clip_start = min(len(line_text) - max_columns, max(0, column - max_columns // 3))
+                prefix = "… " if clip_start else ""
+                line_text = prefix + line_text[clip_start:clip_start + max_columns] + " … [line truncated]"
+            is_match = line_index in match_columns
             if line_numbers:
                 separator = ":" if is_match else "-"
                 rendered.append(
@@ -1024,7 +1042,6 @@ def grep_search(
         exclude_patterns=exclude_patterns,
         case_insensitive=case_insensitive,
         multiline=multiline,
-        max_columns=settings.grep_max_columns,
         timeout_seconds=settings.ripgrep_timeout_seconds,
         check_abort=check_abort,
     )
@@ -1102,6 +1119,7 @@ def grep_search(
                 line_numbers=line_numbers,
                 context_before=context_before,
                 context_after=context_after,
+                max_columns=settings.grep_max_columns,
             )
         )
 

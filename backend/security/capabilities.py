@@ -94,6 +94,7 @@ class OperationCapability:
     environment_allowlist: tuple[str, ...] = DEFAULT_ENVIRONMENT_ALLOWLIST
     command_path_entries: tuple[str, ...] = ()
     command_cwd_allowlist: tuple[str, ...] = ()
+    command_file_executables: tuple[str, ...] = ()
     command_blacklist: tuple[CommandBlacklistRule, ...] = ()
     allow_desktop_capture: bool = False
     allow_desktop_input: bool = False
@@ -109,6 +110,7 @@ class OperationCapability:
             "environment_allowlist",
             "command_path_entries",
             "command_cwd_allowlist",
+            "command_file_executables",
             "command_blacklist",
             "mcp_server_grants",
         ):
@@ -334,6 +336,7 @@ def build_session_capability(
             environment_allowlist=runtime.environment_allowlist,
             command_path_entries=runtime.command_path_entries,
             command_cwd_allowlist=runtime.command_cwd_allowlist,
+            command_file_executables=tuple(getattr(agent, "command_file_executables", ())),
             command_blacklist=immutable_blacklist,
             allow_desktop_capture=runtime.allow_desktop_capture,
             allow_desktop_input=runtime.allow_desktop_input,

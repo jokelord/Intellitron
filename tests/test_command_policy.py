@@ -70,6 +70,31 @@ def test_argv_allows_explicitly_allowed_harmless_commands(argv):
     assert decision.reason_code is None
 
 
+@pytest.mark.parametrize("args", [
+    ("-delete",), ("-exec", "rm", "{}", "+"), ("-execdir", "python", "{}", "+"),
+    ("-ok", "rm", "{}", ";"), ("-fprint", "output.txt"),
+])
+def test_find_cannot_delete_write_files_or_launch_unchecked_commands(args):
+    import shlex
+    from backend.config import get_config
+
+    policy = CommandPolicy(custom_blacklist=get_config().agent.command_blacklist)
+    argv = ("find", ".", *args)
+    assert policy.evaluate_argv(argv).reason_code == "custom_blacklist"
+    assert not policy.evaluate_shell(shlex.join(argv)).allowed
+    assert CommandPolicy().evaluate_argv(argv).allowed
+
+
+@pytest.mark.parametrize("name", ["rm", "rmdir", "unlink", "shred"])
+def test_deletion_blacklist_is_loaded_from_yaml(name):
+    from backend.config import get_config
+
+    policy = CommandPolicy(allowed_executables=(name,), custom_blacklist=get_config().agent.command_blacklist)
+    assert policy.evaluate_argv([name, "target"]).reason_code == "custom_blacklist"
+    assert policy.evaluate_shell(f"{name} target").reason_code == "custom_blacklist"
+    assert CommandPolicy(allowed_executables=(name,)).evaluate_argv([name, "target"]).allowed
+
+
 @pytest.mark.parametrize(
     ("command", "reason_code"),
     [
@@ -81,6 +106,9 @@ def test_argv_allows_explicitly_allowed_harmless_commands(argv):
         ("bash -lc 'id'", "unsupported_shell_nesting"),
         ("sh -c 'id'", "unsupported_shell_nesting"),
         ("echo data > /etc/profile", "dangerous_redirection"),
+        ("echo data &>/etc/profile", "dangerous_redirection"),
+        ("echo data >>|/etc/profile", "dangerous_redirection"),
+        ("echo data |& find . -delete", "invalid_shell"),
         ("dd if=/tmp/image of=/dev/nvme0n1", "device_write"),
         ("sudo -n id", "privilege_escalation"),
         ("systemctl restart sshd", "system_process_control"),

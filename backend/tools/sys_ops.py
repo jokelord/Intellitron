@@ -45,7 +45,9 @@ def _get_command_runtime(
     return bound.command_runtime_config()
 
 
-def _build_command_policy(runtime: CommandRuntimeConfig) -> CommandPolicy:
+def _build_command_policy(
+    runtime: CommandRuntimeConfig, capability: OperationCapability | None = None
+) -> CommandPolicy:
     """Build policy from the same immutable snapshot used by the executor."""
     python_executable = str(EnvironmentBuilder(runtime).resolve_python_executable())
     return CommandPolicy(
@@ -54,6 +56,10 @@ def _build_command_policy(runtime: CommandRuntimeConfig) -> CommandPolicy:
         # or the global interpreter behind a virtual-environment symlink.
         allowed_executables=(*runtime.allowed_executables, python_executable),
         command_cwd_allowlist=runtime.command_cwd_allowlist,
+        file_executables=capability.command_file_executables if capability else (),
+        file_roots=capability.file_operation_roots if capability else (),
+        work_dir=runtime.work_dir,
+        shell_home=str(EnvironmentBuilder._trusted_home()) if capability and capability.command_file_executables else None,
         custom_blacklist=runtime.command_blacklist,
         max_exec_timeout_seconds=runtime.max_exec_timeout_seconds,
         max_output_bytes=runtime.max_output_bytes,
@@ -580,7 +586,7 @@ def exec_command(
     try:
         runtime = _get_command_runtime(runtime_config, bound)
         resolved_timeout = runtime.exec_timeout if timeout is None else timeout
-        policy = _build_command_policy(runtime)
+        policy = _build_command_policy(runtime, bound)
         if (
             isinstance(resolved_timeout, bool)
             or not isinstance(resolved_timeout, (int, float))

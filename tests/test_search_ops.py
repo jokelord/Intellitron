@@ -1,7 +1,10 @@
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+import shutil
 import subprocess
+
+import pytest
 
 
 def _make_agent_config(tmp_path: Path) -> SimpleNamespace:
@@ -137,22 +140,53 @@ class TestGlobFiles:
 
         assert str(target) in result
 
-    def test_glob_files_matches_symlinked_file_within_whitelist(self, tmp_path: Path):
+    @pytest.mark.parametrize("use_ripgrep", [True, False])
+    def test_glob_skips_links_and_still_searches_other_entries(self, tmp_path: Path, use_ripgrep):
+        if use_ripgrep and shutil.which("rg") is None:
+            pytest.skip("ripgrep is unavailable")
         cfg = _make_agent_config(tmp_path)
         allowed_root = Path(cfg.agent.search_whitelist_paths[0])
+        cfg.agent.search_whitelist_paths = [str(allowed_root)]
         source_dir = tmp_path / "source"
         source_dir.mkdir(parents=True)
-        source = source_dir / "NH4NO3.md"
-        source.write_text("ammonium nitrate\n", encoding="utf-8")
-        link = allowed_root / "NH4NO3.md"
-        link.symlink_to(source)
+        source = source_dir / "outside-jadx.jar"
+        source.touch()
+        (allowed_root / "dir-link").symlink_to(source_dir, target_is_directory=True)
+        (allowed_root / "file-link-jadx.jar").symlink_to(source)
+        (allowed_root / "dangling").symlink_to(allowed_root / "missing")
+        target = allowed_root / "local-jadx.jar"
+        target.touch()
+
+        from backend.tools.search_ops import glob_files
+        with patch("backend.tools.search_ops.get_config", return_value=cfg), patch(
+            "backend.tools.search_ops._has_ripgrep", return_value=use_ripgrep
+        ):
+            empty = glob_files(pattern="**/*absent*", path=str(allowed_root))
+            result = glob_files(pattern="**/*jadx*", path=str(allowed_root))
+
+        assert "- matched files: 0" in empty
+        assert "- matched files: 1" in result
+        assert str(target) in result
+        assert "dir-link" not in result and "file-link" not in result
+
+    @pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep is unavailable")
+    def test_search_finds_local_files_ignored_by_version_control(self, tmp_path):
+        from backend.tools.search_ops import glob_files, grep_search
+        cfg = _make_agent_config(tmp_path)
+        root = Path(cfg.agent.search_whitelist_paths[0])
+        (root / ".git").mkdir()
+        (root / ".gitignore").write_text("/local-assets/\n", encoding="utf-8")
+        assets = root / "local-assets"
+        assets.mkdir()
+        target = assets / "connection-and-recovery.md"
+        target.write_text("local-recovery-marker\n", encoding="utf-8")
 
         with patch("backend.tools.search_ops.get_config", return_value=cfg):
-            from backend.tools.search_ops import glob_files
+            listing = glob_files("**/connection-and-recovery.md", path=str(root))
+            content = grep_search("local-recovery-marker", path=str(root), output_mode="content")
 
-            result = glob_files(pattern="**/NH4NO3*", limit=10)
-
-            assert str(link) in result
+        assert str(target) in listing
+        assert f"{target}:1:local-recovery-marker" in content
 
     def test_grep_fallback_does_not_read_symlinked_file_outside_whitelist(
         self, tmp_path: Path
@@ -289,6 +323,24 @@ class TestGlobFiles:
 
 
 class TestGrepSearch:
+    def test_content_output_clips_long_lines_without_dropping_matches(self, tmp_path):
+        from backend.tools.search_ops import grep_search
+        cfg = _make_agent_config(tmp_path)
+        cfg.agent.grep_max_columns = 20
+        root = Path(cfg.agent.search_whitelist_paths[0])
+        target = root / "long.txt"
+        target.write_text("hidden-head" + "x" * 500 + "needle" + "y" * 500 + "hidden-tail\n", encoding="utf-8")
+
+        with patch("backend.tools.search_ops.get_config", return_value=cfg):
+            result = grep_search("needle", path=str(root), output_mode="content")
+
+        assert "- matched files: 1" in result
+        assert f"{target}:1:" in result
+        assert "needle" in result.split("Content:\n", 1)[1]
+        assert "line truncated" in result
+        assert "hidden-head" not in result
+        assert "hidden-tail" not in result
+
     def test_grep_files_with_matches_mode(self, tmp_path: Path):
         cfg = _make_agent_config(tmp_path)
         allowed_root = Path(cfg.agent.search_whitelist_paths[0])

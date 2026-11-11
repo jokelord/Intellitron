@@ -625,6 +625,7 @@ class AgentConfig:
     )
     command_path_entries: List[str] = field(default_factory=list)
     command_cwd_allowlist: List[str] = field(default_factory=list)
+    command_file_executables: List[str] = field(default_factory=list)
     command_blacklist: Optional[List[dict]] = (
         None  # [{"pattern": "...", "reason": "..."}]
     )
@@ -1451,6 +1452,7 @@ class ConfigLoader:
             command_mode=agent_config.command_mode,
             allowed_executables=agent_config.allowed_executables,
             command_cwd_allowlist=agent_config.command_cwd_allowlist,
+            file_executables=agent_config.command_file_executables,
             custom_blacklist=agent_config.command_blacklist,
             max_exec_timeout_seconds=agent_config.max_exec_timeout_seconds,
             max_output_bytes=agent_config.max_output_bytes,
@@ -2059,6 +2061,9 @@ class ConfigLoader:
             os.path.expanduser(root) if isinstance(root, str) else root
             for root in raw_command_cwd_allowlist
         ]
+        raw_file_executables = self._get("agent", "command_file_executables", [])
+        if not isinstance(raw_file_executables, (list, tuple)):
+            raise ValueError("agent.command_file_executables must be a list")
         raw_allowed_executables = self._get(
             "agent", "allowed_executables", list(DEFAULT_ALLOWED_EXECUTABLES)
         )
@@ -2201,6 +2206,7 @@ class ConfigLoader:
             environment_allowlist=environment_allowlist,
             command_path_entries=command_path_entries,
             command_cwd_allowlist=command_cwd_allowlist,
+            command_file_executables=list(raw_file_executables),
             command_blacklist=self._get(
                 "agent", "command_blacklist"
             ),  # [{"pattern": "...", "reason": "..."}]

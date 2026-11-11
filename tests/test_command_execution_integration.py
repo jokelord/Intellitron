@@ -223,6 +223,50 @@ def test_public_exec_cd_uses_session_allowlist_and_does_not_persist_cwd(tmp_path
     assert "cwd_not_allowed" in result
 
 
+@pytest.mark.parametrize("mode", ["argv", "restricted_shell"])
+def test_public_exec_checks_configured_file_commands_against_frozen_roots(tmp_path, mode):
+    from copy import deepcopy
+    from backend.config import get_config
+    from backend.security.capabilities import build_session_capability
+
+    home = tmp_path / "home"
+    home.mkdir()
+    workspace = home / "workspace"
+    workspace.mkdir()
+    (home / "inside.txt").write_text("in scope\n")
+    (tmp_path / "outside.txt").write_text("out of scope\n")
+    (workspace / "escape").symlink_to(tmp_path, target_is_directory=True)
+    config = deepcopy(get_config())
+    config.agent.command_mode = mode
+    config.agent.work_dir = str(workspace)
+    config.agent.python_executable = sys.executable
+    config.agent.command_cwd_allowlist = [str(home)]
+    config.agent.file_operation_roots = [str(home)]
+    cap = build_session_capability(config, session_id="file-command-scope", mode="tool_calling")
+
+    def run(command):
+        return sys_ops.exec_command(command, session_id=cap.session_id, capability=cap)
+
+    assert run("cat ../inside.txt").strip() == "in scope"
+    for command in (
+        "cat ../../outside.txt",
+        "cat escape/outside.txt",
+        f"cat {tmp_path}/outside.txt",
+        f"env cat {tmp_path}/outside.txt",
+        f"cp ../inside.txt --target-directory={tmp_path}",
+        f"cp -t{tmp_path} ../inside.txt",
+        f"curl file://{tmp_path}/outside.txt",
+        f"curl -d @{tmp_path}/outside.txt http://127.0.0.1:1",
+    ):
+        assert "[command_path_not_allowed]" in run(command), command
+
+    assert run("python -c 'print(42)'").strip() == "42"
+    if mode == "restricted_shell":
+        assert run(f'find "{home}" -name "*.txt" | head -20').strip() == str(home / "inside.txt")
+        assert "[dynamic_command_path]" in run('cat "$HOME/inside.txt"')
+        assert "[command_path_not_allowed]" in run(f"cd {home} && cat ../outside.txt")
+
+
 def test_public_exec_argv_mode_rejects_shell_syntax_before_spawn(tmp_path):
     marker = tmp_path / "must-not-exist"
     runtime = _runtime(tmp_path, command_mode="argv")

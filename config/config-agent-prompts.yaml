@@ -488,7 +488,7 @@ business_tool_modules:
     order: 40
     label: 路径匹配
     description: 按模式查找文件路径。
-    prompt: 使用 glob 查找路径；使用绝对白名单范围和合理模式，先缩小范围，再进行后续工作。
+    prompt: 使用 glob 查找家目录内的文件。优先传入具体的绝对目录缩小范围；按文件名中的关键词查找时用 **/*关键词*。递归搜索跳过符号链接。
   grep:
     order: 50
     label: 内容搜索
@@ -500,7 +500,10 @@ business_tool_modules:
     description: 在受限 shell 中运行命令。
     prompt: >-
       使用 exec_command 时遵守受限 shell、argv、超时和安全策略；命令必须是必要且可审计的。
-      禁止 shell 嵌套、重定向、管道、命令替换和危险删除；运行脚本使用配置的专用环境。
+      常用文件命令使用家目录内的字面路径。通配模式或正则表达式请加引号，由命令解释。
+      受限 shell 支持已允许的命令之间使用普通管道，例如 find ... | head -20。
+      工具会收集 stderr；不要加 2>&1 或 2>/dev/null。禁止 shell 嵌套、命令替换和删除文件。
+      受信脚本可管理自身缓存和临时文件；不得用解释器或包管理器绕过文件范围或删除规则。
       cd 仅允许 command_cwd_allowlist 范围内的字面绝对目录，可用 cd /允许目录 && 后续命令；目录切换只在本次调用内生效。
       对于图表、图像、交互演示等可视化任务，如需启动本机 GUI 程序，可查阅并使用某 skill 。
   check_process:

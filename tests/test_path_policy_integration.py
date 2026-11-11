@@ -54,10 +54,9 @@ def test_search_roots_remain_independent_from_read_file_roots(tmp_path, monkeypa
     assert "不在白名单" in result
 
 
-def test_read_and_image_reject_escape_symlink_while_search_preserves_listing_behavior(
+def test_read_image_and_search_do_not_follow_escape_symlinks(
     tmp_path, monkeypatch
 ):
-    """Changing search to mutation no-follow semantics would hide its established listing result."""
     root = tmp_path / "root"
     root.mkdir()
     outside = tmp_path / "outside.txt"
@@ -88,4 +87,4 @@ def test_read_and_image_reject_escape_symlink_while_search_preserves_listing_beh
 
     assert read_error.value.code is ReadFileErrorCode.PATH_NOT_ALLOWED
     assert image_error.value.code == "symlink_not_allowed"
-    assert str(link) in listing
+    assert str(link) not in listing

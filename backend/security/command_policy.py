@@ -16,6 +16,7 @@ import shlex
 from pathlib import Path
 from dataclasses import dataclass
 from typing import Iterable, Mapping, Sequence
+from urllib.parse import unquote, urlsplit
 
 
 @dataclass(frozen=True)
@@ -103,7 +104,12 @@ _PIPE_INTERPRETERS = _SHELL_INTERPRETERS | frozenset(
     {"lua", "node", "perl", "php", "python", "python2", "python3", "ruby"}
 )
 _SHELL_OPERATORS = frozenset({"|", "||", "&&", ";"})
-_REDIRECTION_OPERATORS = frozenset({"<", "<<", "<<<", ">", ">>", "<>"})
+_SHELL_PUNCTUATION = "|&;<>"
+_SHORT_PATH_OPTIONS = {
+    "cp": "t", "mv": "t", "curl": "boTDcKdF", "diff": "X",
+    "git": "C", "grep": "f", "rg": "f", "sed": "f",
+    "sort": "oT", "tar": "CfTX", "wget": "OaioP",
+}
 _PROTECTED_ENVIRONMENT_OVERRIDES = frozenset(
     {
         "HOME",
@@ -174,6 +180,10 @@ class CommandPolicy:
         command_mode: str = "restricted_shell",
         allowed_executables: Iterable[str] | None = None,
         command_cwd_allowlist: Sequence[str] = (),
+        file_executables: Sequence[str] = (),
+        file_roots: Sequence[str] = (),
+        work_dir: str | None = None,
+        shell_home: str | None = None,
         custom_blacklist: Sequence[Mapping[str, object]] | None = None,
         max_exec_timeout_seconds: float = 3600.0,
         max_output_bytes: int = 4_194_304,
@@ -230,6 +240,15 @@ class CommandPolicy:
                 raise ValueError("command_cwd_allowlist requires explicit absolute non-root directories")
             roots.append(os.path.normpath(root))
         self.command_cwd_allowlist = tuple(roots)
+        if isinstance(file_executables, (str, bytes)) or not isinstance(file_executables, Sequence) or any(
+            not isinstance(name, str) or not re.fullmatch(r"[\w.+-]+", name)
+            for name in file_executables
+        ):
+            raise ValueError("command_file_executables must be a list of executable names")
+        self.file_executables = frozenset(name.lower() for name in file_executables)
+        self.file_roots = tuple(Path(root) for root in file_roots)
+        self.work_dir = Path(work_dir).expanduser() if work_dir is not None else None
+        self.shell_home = Path(shell_home) if shell_home is not None else None
 
         self._builtin_rules = tuple(
             _Rule(
@@ -360,7 +379,8 @@ class CommandPolicy:
         return normalized in {"/", "/*"} or normalized.startswith("/{")
 
     def _semantic_argv_check(
-        self, argv: tuple[str, ...], mode: str
+        self, argv: tuple[str, ...], mode: str, *,
+        work_dirs: tuple[Path, ...] = (), dynamic_shell: bool = False,
     ) -> CommandDecision | None:
         executable = os.path.basename(argv[0]).lower()
         args = argv[1:]
@@ -441,7 +461,9 @@ class CommandPolicy:
                         "unsupported_shell_nesting",
                         "nested shell execution is not supported",
                     )
-                nested_semantic = self._semantic_argv_check(nested, mode)
+                nested_semantic = self._semantic_argv_check(
+                    nested, mode, work_dirs=work_dirs, dynamic_shell=dynamic_shell,
+                )
                 if nested_semantic is not None:
                     return nested_semantic
                 nested_regex = self._match_regex_rules(shlex.join(nested), mode)
@@ -477,7 +499,88 @@ class CommandPolicy:
                 return self._deny(
                     mode, "root_permission_change", "root permission expansion is not allowed"
                 )
+        if executable in self.file_executables:
+            return self._check_file_arguments(executable, args, mode, work_dirs, dynamic_shell)
         return None
+
+    @staticmethod
+    def _file_argument_candidates(executable: str, args: tuple[str, ...]):
+        """Find literal operands and common attached option values."""
+        short_path_options = _SHORT_PATH_OPTIONS.get(executable, "")
+        parse_options = True
+        for argument in args:
+            if parse_options and argument == "--":
+                parse_options = False
+            elif parse_options and argument.startswith("--"):
+                _, separator, value = argument.partition("=")
+                if separator and value:
+                    yield value
+            elif parse_options and argument.startswith("-"):
+                for index, option in enumerate(argument[1:], start=1):
+                    if option in short_path_options:
+                        if argument[index + 1:]:
+                            yield argument[index + 1:]
+                        break
+            elif argument:
+                yield argument
+
+    def _check_file_arguments(
+        self, executable: str, args: tuple[str, ...], mode: str,
+        work_dirs: tuple[Path, ...], dynamic_shell: bool,
+    ) -> CommandDecision | None:
+        if dynamic_shell:
+            return self._deny(
+                mode, "dynamic_command_path",
+                "use literal paths for file commands and quote search patterns instead of shell expansions",
+            )
+        work_dirs = work_dirs or ((self.work_dir,) if self.work_dir is not None else ())
+        try:
+            paths = list(work_dirs)
+            for argument in self._file_argument_candidates(executable, args):
+                if executable in {"curl", "wget"} and argument.lower().startswith("file:"):
+                    url = urlsplit(argument)
+                    if url.netloc.lower() not in {"", "localhost"} or not url.path.startswith("/"):
+                        raise ValueError("unsupported file URL")
+                    argument = unquote(url.path)
+                elif executable == "curl":
+                    form_value = argument.split("=", 1)[-1]
+                    if form_value.startswith(("@", "<")):
+                        argument = form_value[1:].split(";", 1)[0]
+                if mode == "restricted_shell" and argument.startswith("~"):
+                    if self.shell_home is None or (argument != "~" and not argument.startswith("~/")):
+                        raise ValueError("unsupported home path")
+                    paths.append(self.shell_home / argument[2:])
+                else:
+                    paths.extend(cwd / argument for cwd in work_dirs)
+            if work_dirs and all(
+                any(resolved.is_relative_to(root) for root in self.file_roots)
+                for resolved in (path.resolve(strict=False) for path in paths)
+            ):
+                return None
+        except (OSError, RuntimeError, ValueError):
+            pass
+        return self._deny(
+            mode, "command_path_not_allowed",
+            "file commands require literal paths inside the configured file operation roots",
+        )
+
+    @staticmethod
+    def _has_shell_expansion(command: str) -> bool:
+        """Recognize expansion syntax while leaving quoted search patterns literal."""
+        quote = None
+        escaped = False
+        for char in command:
+            if escaped:
+                escaped = False
+            elif char == "\\" and quote != "'":
+                escaped = True
+            elif char == quote:
+                quote = None
+            elif quote is None and char in {"'", '"'}:
+                quote = char
+            elif (char == "$" and quote != "'") or (quote is None and char in "*?[{}"):
+                return True
+        return False
 
     def _executable_allowed(self, executable: str) -> bool:
         if "/" in executable:
@@ -544,7 +647,7 @@ class CommandPolicy:
 
     @staticmethod
     def _shell_tokens(command: str) -> list[str]:
-        lexer = shlex.shlex(command, posix=True, punctuation_chars="|&;<>")
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=_SHELL_PUNCTUATION)
         lexer.whitespace_split = True
         lexer.commenters = ""
         return list(lexer)
@@ -614,11 +717,13 @@ class CommandPolicy:
             return self._deny(mode, "invalid_shell", "shell command must be non-empty text")
 
         for token in tokens:
-            if token in _REDIRECTION_OPERATORS or token.startswith(">&"):
+            if not token or any(char not in _SHELL_PUNCTUATION for char in token):
+                continue
+            if "<" in token or ">" in token:
                 return self._deny(
                     mode,
                     "dangerous_redirection",
-                    "redirection is not supported in restricted shell mode",
+                    "redirection is not supported. Remove 2>&1 or 2>/dev/null; exec_command already captures stderr.",
                 )
             if token == "&":
                 return self._deny(
@@ -626,13 +731,16 @@ class CommandPolicy:
                     "unsupported_background",
                     "background execution is not supported",
                 )
+            if token not in _SHELL_OPERATORS:
+                return self._deny(mode, "invalid_shell", "unsupported shell operator")
 
         segments, has_pipeline = self._split_shell_segments(tokens)
         if not segments:
             return self._deny(mode, "invalid_shell", "shell operator placement is invalid")
 
-        normalized_segments: list[tuple[str, ...]] = []
         commands: list[str] = []
+        work_dirs = (self.work_dir,) if self.work_dir is not None else ()
+        dynamic_shell = bool(self.file_executables) and self._has_shell_expansion(command)
         for segment in segments:
             for token in segment:
                 assignment = re.fullmatch(
@@ -651,12 +759,15 @@ class CommandPolicy:
                 return self._deny(mode, "invalid_shell", "shell command is missing an executable")
             executable, normalized = parsed
             executable_name = os.path.basename(executable).lower()
+            matched = self._match_regex_rules(shlex.join(normalized), mode)
+            if matched is not None:
+                return matched
             if executable == "cd":
                 decision = self._evaluate_cd(normalized)
                 if not decision.allowed:
                     return decision
                 commands.append(executable_name)
-                normalized_segments.append(normalized)
+                work_dirs += (Path(normalized[-1]),)
                 continue
             if "/" in executable and executable not in self.allowed_executables:
                 return self._deny(
@@ -670,7 +781,9 @@ class CommandPolicy:
                     "unsupported_shell_nesting",
                     "nested shell execution is not supported",
                 )
-            semantic = self._semantic_argv_check(normalized, mode)
+            semantic = self._semantic_argv_check(
+                normalized, mode, work_dirs=work_dirs, dynamic_shell=dynamic_shell,
+            )
             if semantic is not None:
                 return semantic
             if not self._executable_allowed(executable):
@@ -680,7 +793,6 @@ class CommandPolicy:
                     "the requested executable is not in the configured allowlist",
                 )
             commands.append(executable_name)
-            normalized_segments.append(normalized)
 
         if has_pipeline and any(command_name in _PIPE_INTERPRETERS for command_name in commands):
             return self._deny(
@@ -689,11 +801,6 @@ class CommandPolicy:
                 "pipelines into interpreters are not supported",
             )
 
-        for segment in normalized_segments:
-            rendered = shlex.join(segment)
-            matched = self._match_regex_rules(rendered, mode)
-            if matched is not None:
-                return matched
         return self._allow(mode)
 
 

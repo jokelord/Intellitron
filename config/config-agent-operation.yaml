@@ -58,7 +58,11 @@ agent:
   # 独立于文件工具 roots；这是命令准入规则，不提供 OS 文件系统隔离。
   command_cwd_allowlist:
     - ~/
-    - /tmp
+  # Direct file commands validate literal operands against file_operation_roots.
+  # Runtime/package commands and trusted Skill launchers manage their own files.
+  command_file_executables:
+    [awk, cat, cp, curl, cut, diff, du, find, git, grep, head, ls, mkdir, mv,
+     rg, sed, sort, tail, tar, test, touch, tr, uniq, wc, wget]
   max_exec_timeout_seconds: 3600
   max_output_bytes: 4194304
   termination_grace_seconds: 2.0
@@ -105,10 +109,7 @@ agent:
   # 本地搜索工具 glob / grep 的白名单根路径。支持绝对路径或 ~ 家目录路径。
   # 仅这些根路径及其子目录允许被搜索；省略 path 参数时会搜索全部这些根路径。
   search_whitelist_paths:
-    - ~/Documents
-    - ~/Project
-    - ~/Downloads
-    - /tmp
+    - "~"
   # 本地搜索工具默认排除的噪声目录/文件模式，可按需调整
   search_exclude_globs:
     - .git
@@ -134,6 +135,27 @@ agent:
   grep_max_columns: 400
   # 命令黑名单 - 命中以下任一正则的命令将被阻断
   command_blacklist:
+    - pattern: '^(?:\S+/)?(?:rm|rmdir|unlink|shred)(?:\s|$)'
+      reason: "禁止删除文件或目录"
+    - pattern: '^(?:\S+/)?find\b.*\s-(?:delete|exec|execdir|ok|okdir|fls|fprint|fprint0|fprintf)(?:\s|$)'
+      reason: "find 只允许搜索，禁止删除、写文件和调用其他命令"
+    - pattern: '^(?:\S+/)?git\s+(?:(?:-C|-c)\s+(?:''[^'']*''|\S+)\s+)*(?:rm|clean)(?:\s|$)'
+      reason: "禁止通过 Git 删除文件"
+    - pattern: '^(?:\S+/)?(?:cp|mv)\b.*\s--remove-destination(?:\s|$)'
+      reason: "禁止先删除目标再复制或移动"
+    - pattern: '^(?:\S+/)?tar\b.*\s(?:--remove-files|--checkpoint-action|--to-command|--use-compress-program)(?:=|\s|$)'
+      reason: "禁止 tar 删除源文件或启动其他程序"
+    - pattern: '^(?:\S+/)?(?:du|sort|wc)\b.*\s--files0-from(?:=|\s|$)'
+      reason: "禁止从列表载入未经检查的路径"
+    - pattern: '^printf\s+-v(?:\s|$)'
+      reason: "禁止通过 Bash printf 修改 shell 变量"
+      mode: shell
+    - pattern: '^(?:\S+/)?find\b.*\s(?:-[HL]|-follow|-files0-from)(?:\s|$)'
+      reason: "find 禁止跟随符号链接或从列表载入未经检查的搜索路径"
+    - pattern: '^(?:\S+/)?rg\b.*\s(?:-[a-zA-Z]*(?-i:L)[a-zA-Z]*|--follow|--pre|--hostname-bin)(?:=|\s|$)'
+      reason: "rg 禁止跟随符号链接或调用其他程序"
+    - pattern: '^(?:\S+/)?grep\b.*\s(?:-[a-zA-Z]*(?-i:R)[a-zA-Z]*|--dereference-recursive)(?:\s|$)'
+      reason: "grep 禁止递归跟随符号链接"
     - pattern: "rm\\s+.*-[a-z]*r[a-z]*f[a-z]*\\s+/(?:\\s|$)"
       reason: "递归删除根目录"
     - pattern: "rm\\s+.*-[a-z]*f[a-z]*r[a-z]*\\s+/(?:\\s|$)"
@@ -219,8 +241,6 @@ read_file:
   allowed_roots:
     # Quote the home shortcut: an unquoted YAML ~ is null.
     - "~"
-    - /tmp
-    - /var/tmp
   max_source_bytes: 536870912
   max_archive_members: 10000
   max_archive_uncompressed_bytes: 1073741824
