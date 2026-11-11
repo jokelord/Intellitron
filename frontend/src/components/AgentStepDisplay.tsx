@@ -5,6 +5,7 @@ import { ChevronDown, ChevronRight } from 'lucide-react';
 import type { AgentStep, OrchestrationStage, OrchestrationTool, OrchestrationSummary } from '@/lib/api';
 import { getDispatchCardCopy, getDispatchCardLiveText, getDispatchMarqueeSegments } from '@/lib/dispatch-message';
 import { getOrdinaryOrchestrationStages } from '@/lib/timeline-projection';
+import { getAgentToolDisplayName } from '@/lib/mcp-tool-display';
 import CollapsibleBubbleContent from './CollapsibleBubbleContent';
 
 /**
@@ -106,6 +107,7 @@ function OrchestrationToolCard({
 }) {
   const [expanded, setExpanded] = useState(false);
   const icon = ORCH_STATUS_ICON[tool.status] || '❓';
+  const displayName = getAgentToolDisplayName(tool.name, tool.args, tool.result_preview);
 
   return (
     <div className="border border-gray-200 dark:border-gray-700 rounded-md p-2 min-w-[140px] bg-white/50 dark:bg-gray-800/50">
@@ -116,7 +118,7 @@ function OrchestrationToolCard({
         aria-expanded={expanded}
       >
         <span>{icon}</span>
-        <span className="font-mono text-xs text-gray-700 dark:text-gray-200 truncate">{tool.name}</span>
+        <span className="font-mono text-xs text-gray-700 dark:text-gray-200 truncate" title={displayName === tool.name ? tool.name : `${tool.name} → ${displayName}`}>{displayName}</span>
         {tool.duration_ms != null && (
           <span className="text-xs text-gray-400 dark:text-gray-500 ml-auto">{(tool.duration_ms / 1000).toFixed(1)}s</span>
         )}
@@ -145,6 +147,10 @@ function OrchestrationView({ stages, summary, bubbleCharacterLimit }: {
   const [collapsed, setCollapsed] = useState(false);
   const ordinaryStages = getOrdinaryOrchestrationStages(stages);
   const totalTools = ordinaryStages.reduce((sum, s) => sum + s.tools.length, 0);
+  const elapsedMs = summary?.duration_ms;
+  const elapsed = typeof elapsedMs === 'number' && Number.isFinite(elapsedMs) && elapsedMs >= 0
+    ? `${(elapsedMs / 1000).toFixed(1)}s`
+    : undefined;
 
   if (ordinaryStages.length === 0) {
     return null;
@@ -163,7 +169,7 @@ function OrchestrationView({ stages, summary, bubbleCharacterLimit }: {
         </span>
         {summary && (
           <span className="text-xs text-gray-500 dark:text-gray-400 ml-auto">
-            {summary.completed}/{summary.total} 成功 · {(summary.duration_ms / 1000).toFixed(1)}s
+            {summary.completed}/{summary.total} 成功{elapsed && ` · ${elapsed}`}
           </span>
         )}
       </button>
@@ -190,7 +196,7 @@ function OrchestrationView({ stages, summary, bubbleCharacterLimit }: {
           {/* Summary bar */}
           {summary && (
             <div className="text-xs text-gray-500 dark:text-gray-400 pt-1 border-t border-gray-300 dark:border-gray-700">
-              总耗时: {(summary.duration_ms / 1000).toFixed(1)}s | 
+              {elapsed && `总耗时: ${elapsed} | `}
               完成: {summary.completed} | 
               {summary.failed > 0 && `失败: ${summary.failed} | `}
               {summary.timeout > 0 && `超时: ${summary.timeout} | `}
@@ -295,6 +301,9 @@ function StepCard({
   const fullContent = step.step_type === 'tool_call'
     ? `${step.name || ''}(${formatToolInput(step.input)})`
     : (step.content || '');
+  const displayName = step.step_type === 'tool_call' || step.step_type === 'observation'
+    ? getAgentToolDisplayName(step.name, step.input, step.content)
+    : undefined;
   const shouldShowWaitingHourglass = step.step_type === 'tool_call'
     && Boolean(step.name && WAITING_TOOL_NAMES.has(step.name))
     && isLatestStep;
@@ -306,9 +315,10 @@ function StepCard({
         <span className={`font-medium flex-shrink-0 ${colors.text}`}>
           #{index + 1} {label}
         </span>
-        {step.step_type === 'tool_call' && step.name && (
-          <code className={`text-xs px-1.5 py-0.5 rounded ${colors.text} bg-white/50 dark:bg-black/20`}>
-            {step.name}
+        {displayName && (
+          <code className={`text-xs px-1.5 py-0.5 rounded break-all ${colors.text} bg-white/50 dark:bg-black/20`}
+            title={step.name && displayName !== step.name ? `${step.name} → ${displayName}` : displayName}>
+            {displayName}
           </code>
         )}
         <span className="flex-1 min-w-0" />

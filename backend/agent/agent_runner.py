@@ -8,7 +8,7 @@ Agent 调度与会话管理 (Agent Runner)
 import asyncio
 import contextvars
 
-from backend.agent.mcp_tools import MCPToolProxy
+from backend.agent.mcp_tools import MCPGatewayTool, MCPCallTool, build_mcp_gateway_tools
 import hashlib
 import json
 import os
@@ -77,6 +77,8 @@ from .tool_configuration import (
     BusinessToolCatalog,
     build_business_tool_catalog,
     DEFAULT_PROFILE_TOOLS,
+    DEFAULT_MCP_GATEWAY_INSTRUCTIONS,
+    assert_progressive_tool_snapshot,
 )
 
 
@@ -563,6 +565,14 @@ def _invoke_capability_bound_tool(
         )
     if has_capability:
         call_kwargs["capability"] = capability
+
+    if tool_name == "list_skills":
+        from backend.tools.skill_ops import list_skills_for_context
+        return list_skills_for_context(
+            session=getattr(tool_obj, "_injected_agent_session", None),
+            profile_name=getattr(tool_obj, "_injected_profile_name", None),
+            capability=capability,
+        )
 
     if tool_name in _FILE_OPERATION_TOOLS:
         assert isinstance(capability, OperationCapability)
@@ -1097,6 +1107,7 @@ class SmartToolCallingAgent(ToolCallingAgent):
             "should_emit_cli_stream_chunk", None
         )
         self._tool_prompt_plan = kwargs.pop("tool_prompt_plan", None)
+        self._mcp_gateway_instructions = kwargs.pop("mcp_gateway_instructions", DEFAULT_MCP_GATEWAY_INSTRUCTIONS)
         super().__init__(*args, **kwargs)
         from backend.agent.orchestrator import ToolOrchestrator
 
@@ -1130,7 +1141,7 @@ class SmartToolCallingAgent(ToolCallingAgent):
         prompt_visible_tools = {
             name: t
             for name, t in self.tools.items()
-            if name not in self._PROMPT_HIDDEN_TOOL_NAMES and not isinstance(t, MCPToolProxy)
+            if name not in self._PROMPT_HIDDEN_TOOL_NAMES and not isinstance(t, MCPGatewayTool)
         }
         agent_python_executable = (
             getattr(self, "_agent_python_executable", None) or "~/.agent/bin/python"
@@ -1192,10 +1203,23 @@ class SmartToolCallingAgent(ToolCallingAgent):
                         "tool_prompt_render_failed",
                         f"unselected business tool {business_name!r} leaked into rendered prompt",
                     )
-        if not self.native_tool_protocol:
-            external = [tool.mcp_tool_schema for tool in self.tools.values() if isinstance(tool, MCPToolProxy)]
-            if external:
-                system_prompt += "\n\nMCP tools (complete frozen definitions). Call with one arguments object; calls to the same server must use separate turns:\n" + json.dumps(external, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        gateways = [tool for tool in self.tools.values() if isinstance(tool, MCPGatewayTool)]
+        if gateways:
+            system_prompt += "\n\n" + self._mcp_gateway_instructions
+            if not self.native_tool_protocol:
+                # Only repository-owned fixed schemas enter the legacy prefix.
+                system_prompt += "\nFixed MCP gateway definitions:\n" + json.dumps(
+                    [tool.mcp_gateway_schema for tool in gateways],
+                    ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                )
+                system_prompt += (
+                    "\nInvoke a gateway with the legacy framed protocol: a physical line starting "
+                    "exactly <<TOOL_CALL>>, then a strict JSON object with exactly name and arguments, "
+                    "then a physical line starting exactly <<END_TOOL_CALL>>. arguments must be an "
+                    "object. Independent calls may share a frame as separate JSON objects. "
+                    "Use real newlines, close every frame, and do not wrap real calls in Markdown fences. "
+                    "Read the returned observations before dependent work; answer normally when finished."
+                )
         return system_prompt
 
     def execute_tool_call(self, tool_name: str, arguments: dict[str, str] | str) -> Any:
@@ -1606,26 +1630,26 @@ class SmartToolCallingAgent(ToolCallingAgent):
     def process_tool_calls(self, chat_message, memory_step):
         """Execute all accepted calls from one model turn in one parallel stage."""
         from smolagents.memory import ToolCall as MemoryToolCall
-        from backend.agent.orchestrator import ToolResult
+        from backend.agent.orchestrator import ToolResult, execute_tool_call
 
         tool_calls = chat_message.tool_calls or []
-        mcp_servers = [self.tools[call.function.name].definition.server_name for call in tool_calls
-                       if call.function.name in self.tools and isinstance(self.tools[call.function.name], MCPToolProxy)]
+        from smolagents.utils import AgentParsingError
+        mcp_servers = []
+        for call in tool_calls:
+            gateway = self.tools.get(call.function.name)
+            if not isinstance(gateway, MCPGatewayTool):
+                continue
+            try:
+                server = gateway.preflight(call.function.arguments)
+                if isinstance(gateway, MCPCallTool):
+                    mcp_servers.append(server)
+            except ValueError as exc:
+                raise AgentParsingError(
+                    f"MCP gateway {gateway.name} arguments: {exc}. Entire turn rejected before execution. No tool was executed.", self.logger
+                ) from exc
         if len(mcp_servers) != len(set(mcp_servers)):
-            from smolagents.utils import AgentParsingError
             duplicate_servers=sorted({name for name in mcp_servers if mcp_servers.count(name)>1})
             raise AgentParsingError(f"Calls to the same MCP server ({', '.join(duplicate_servers)}) must be issued in separate Agent turns; entire turn rejected before execution. No tool was executed.", self.logger)
-        has_mcp = bool(mcp_servers)
-        if has_mcp:
-            from backend.mcp.catalog import validate_instance
-            from smolagents.utils import AgentParsingError
-            for call in tool_calls:
-                proxy = self.tools.get(call.function.name)
-                if proxy is not None and isinstance(proxy, MCPToolProxy):
-                    try:
-                        validate_instance(proxy.mcp_tool_schema["function"]["parameters"], call.function.arguments)
-                    except ValueError as exc:
-                        raise AgentParsingError(f"MCP {proxy.name} arguments: {exc}. No tool was executed.", self.logger) from exc
         # A computer-use executable operation is stateful: the next operation
         # must consume the image returned by the previous one.  The
         # orchestrator intentionally runs one model turn as one stage, so two
@@ -1717,8 +1741,31 @@ class SmartToolCallingAgent(ToolCallingAgent):
             getattr(getattr(call, "function", None), "name", None) == dispatch_name
             for call in tool_calls
         )
+        if len(tool_calls) == 1 and isinstance(
+            self.tools.get(tool_calls[0].function.name), MCPGatewayTool
+        ):
+            from smolagents.agents import ToolOutput
+
+            call = tool_calls[0]
+            memory_call = MemoryToolCall(name=call.function.name, arguments=call.function.arguments, id=call.id)
+            memory_step.tool_calls = [memory_call]
+            yield memory_call
+            result = execute_tool_call(call, self.tools)
+            observation = result.output if result.output is not None else result.error
+            memory_step.observations = observation
+            memory_step._tool_feedback_contains_unsuccessful_result = result.status != "completed"
+            if self.native_tool_protocol:
+                memory_step.canonical_tool_results = [
+                    CanonicalToolResult(call.id, memory_call.name, observation, result.status)
+                ]
+            yield ToolOutput(
+                id=call.id, output=observation, is_final_answer=False,
+                observation=observation, tool_call=memory_call,
+            )
+            return
+
         has_vision_desktop = bool(vision_desktop_calls)
-        if len(tool_calls) <= 1 and not has_dispatch and not has_mcp:
+        if len(tool_calls) <= 1 and not has_dispatch:
             if not has_vision_desktop:
                 if not self.native_tool_protocol:
                     yield from super().process_tool_calls(chat_message, memory_step)
@@ -1851,12 +1898,14 @@ class SmartToolCallingAgent(ToolCallingAgent):
                 }
             )
 
+        execution_started = time.perf_counter()
         results = self.orchestrator.execute(
             plan,
             tools_dict,
             event_callback=_event_callback,
             turn_dispatch_id=turn_dispatch_id,
         )
+        duration_ms = (time.perf_counter() - execution_started) * 1000
         for result in results:
             if isinstance(result.output, ManagerChildDispatchOutcome):
                 result.status = result.output.status
@@ -2010,6 +2059,7 @@ class SmartToolCallingAgent(ToolCallingAgent):
             "failed": sum(1 for r in results if r.status == "failed"),
             "timeout": sum(1 for r in results if r.status == "timeout"),
             "skipped": sum(1 for r in results if r.status == "skipped"),
+            "duration_ms": duration_ms,
         }
 
         # 8. Yield ActionOutput 让上层知道步骤已完成（非 final）
@@ -2510,6 +2560,7 @@ class AgentSession:
     """Agent 会话"""
 
     session_id: str
+    mcp_cursor_nonce: str = field(default_factory=lambda: uuid.uuid4().hex, init=False, repr=False)
     agent: MultiStepAgent
     mode: str
     capability: OperationCapability = field(
@@ -3093,7 +3144,10 @@ class AgentRunner:
             self._mcp_host_loop = None
         self._mcp_cleanup_failures = {}
         self._mcp_admissions_sealed = False
-        self.tool_catalog = build_business_tool_catalog(config, mcp_catalog=getattr(mcp_runtime, "catalog", None))
+        self.tool_catalog = build_business_tool_catalog(
+            config, mcp_catalog=getattr(mcp_runtime, "catalog", None),
+            mcp_disclosure=getattr(getattr(mcp_runtime, "config", None), "disclosure", None),
+        )
         self.default_tool_configuration_snapshot = self.tool_catalog.resolve_candidate(None)
         self.sessions = SessionStore(
             session_hub_runtime=session_hub_runtime,
@@ -4414,8 +4468,11 @@ class AgentRunner:
             selected_plan = None
             tools = self._filter_tools_for_profile(profile_name, available_tools)
 
-        tools.extend(MCPToolProxy(definition, runtime=self.mcp_runtime, session=session, profile_name=profile_name)
-                     for definition in tool_snapshot.mcp_tools_for_profile(profile_name))
+        assert_progressive_tool_snapshot(tool_snapshot)
+        if profile_name in {"manager_agent", "basic_agent"}:
+            tools.extend(build_mcp_gateway_tools(
+                runtime=self.mcp_runtime, session=session, profile_name=profile_name,
+            ))
 
         if (
             profile_name in COORDINATOR_ROUTER_PROFILE_NAMES
@@ -4451,6 +4508,7 @@ class AgentRunner:
             "cli_stream_source": profile_name,
             "should_emit_cli_stream_chunk": self._should_emit_cli_stream_chunk,
             "tool_prompt_plan": selected_plan,
+            "mcp_gateway_instructions": tool_snapshot.mcp_gateway_instructions,
             "tool_protocol": tool_protocol,
             "native_tool_protocol_prompt": self.config.agent_prompts.native_tool_protocol_prompt,
             "allowed_switch_targets": ({"basic_agent"} if profile_name == "coordinator_2"
@@ -4492,6 +4550,9 @@ class AgentRunner:
             kwargs["instructions"] = instructions
 
         built_agent = SmartToolCallingAgent(**kwargs)
+        for tool_obj in tools:
+            tool_obj._injected_agent_session = session
+            tool_obj._injected_profile_name = profile_name
         if session is not None:
             built_agent._agent_session = session
             self._bind_tool_runtime_context(
@@ -6529,13 +6590,37 @@ class AgentRunner:
     ) -> None:
         if capability is not None:
             require_capability(capability, "session", session_id)
+        bound_session = getattr(agent, "_agent_session", None)
+        gateways = [tool for tool in agent.tools.values() if isinstance(tool, MCPGatewayTool)]
+        if gateways:
+            if (bound_session is None or bound_session.session_id != session_id
+                    or bound_session.capability is not capability):
+                raise ValueError("MCP runtime binding requires the exact Agent session and capability")
+            snapshot = bound_session.tool_configuration_snapshot
+            # Initial profile construction precedes AgentSession creation.
+            # Permit that one transition from an unbound gateway, but never
+            # replace a gateway's already pinned context or authority.
+            for gateway in gateways:
+                if gateway._session is None:
+                    if gateway._snapshot is not None or gateway._capability is not None:
+                        raise ValueError("MCP gateway has inconsistent unbound authority")
+                elif (gateway._session is not bound_session
+                        or gateway._snapshot is not snapshot
+                        or gateway._capability is not capability):
+                    raise ValueError("MCP gateway cannot be rebound to another context or authority")
+            for gateway in gateways:
+                if gateway._session is None:
+                    gateway._session = bound_session
+                    gateway._snapshot = snapshot
+                    gateway._capability = capability
+                    if snapshot is not None:
+                        gateway._disclosure = snapshot.mcp_disclosure
         agent._operation_capability = capability
         for _tool_obj in agent.tools.values():
             _tool_obj._injected_session_id = session_id
             _tool_obj._injected_abort_scope_id = abort_scope_id
             _tool_obj._injected_capability = capability
-            if isinstance(_tool_obj, MCPToolProxy):
-                _tool_obj._session = getattr(agent, "_agent_session", None)
+            _tool_obj._injected_agent_session = bound_session
 
     @staticmethod
     def _canonical_task_image_count(session: AgentSession) -> int:

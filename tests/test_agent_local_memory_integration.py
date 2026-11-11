@@ -406,7 +406,10 @@ def test_budget_never_discovers_mcp_for_future_routed_profile(monkeypatch, profi
         _use_real_tokenizer=True, _tokenizer=SimpleNamespace(apply_chat_template=template)))
     with patch("backend.agent.agent_runner.get_tools_from_config", side_effect=AssertionError("must not discover MCP")):
         assert runner._local_memory_context_validator(session, None, None)(ENRICHED) is True
-    assert any(tool["function"]["name"] == definition().alias for tool in projected)
+    names = {tool["function"]["name"] for tool in projected}
+    assert {'browse_tools', 'read_tool', 'call_mcp_tool'} <= names
+    assert definition().name not in names
+    assert definition().description not in str(projected)
 
 
 @pytest.mark.asyncio

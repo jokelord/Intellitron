@@ -107,6 +107,7 @@ agent:
   search_whitelist_paths:
     - ~/Documents
     - ~/Project
+    - ~/Downloads
     - /tmp
   # 本地搜索工具默认排除的噪声目录/文件模式，可按需调整
   search_exclude_globs:
@@ -265,12 +266,18 @@ read_file:
 # 支持连接外部 MCP 服务器以扩展工具能力
 # ============================================================
 mcp:
+  # Selecting a server grants access; definitions are disclosed on demand in observations.
+  disclosure:
+    browse_page_size: 32
+    read_tool_max_batch_size: 16
+    max_observation_bytes: 262144
   # stdio deployments only. New servers are unselected by default in both profiles.
   # Comment all rows of an entry and restart the backend to remove it.
   # servers: []
   # Replace [] with a list after installing the trusted server separately:
   servers:
     - name: rea
+      skills: [reverse-engineer-anything]
       command: ~/.nvm/versions/node/v26.13.0/bin/node
       args: [/opt/llm-mcp/rea/node_modules/rea-agents/scripts/rea.mjs, mcp]
       env:

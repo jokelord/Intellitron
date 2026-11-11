@@ -150,6 +150,40 @@ def _public_skill_record(record: dict[str, Any]) -> dict[str, Any]:
     return public
 
 
+def _list_skills(mcp_server_bindings=()) -> str:
+    """Project configured associations only into discovery observations."""
+    skills_dir = _get_skills_dir()
+    if not skills_dir.exists():
+        return json.dumps(
+            {"skills": [], "message": "skills 目录不存在"}, ensure_ascii=False
+        )
+    skills = [_public_skill_record(record) for record in _iter_skill_records(skills_dir)]
+    for skill in skills:
+        if skill.get("error"):
+            continue
+        servers = [server for server, names in mcp_server_bindings if skill["name"] in names]
+        if servers:
+            skill["mcp_servers"] = servers
+    return json.dumps({"skills": skills}, ensure_ascii=False, indent=2)
+
+
+def list_skills_for_context(*, session, profile_name, capability) -> str:
+    """Read bindings from the exact admitted profile, never current config."""
+    bindings = ()
+    snapshot = getattr(session, "tool_configuration_snapshot", None)
+    if (session is not None and capability is not None
+            and session.capability is capability
+            and capability.session_id == session.session_id
+            and getattr(session, "current_agent_name", None) == profile_name
+            and snapshot is not None
+            and getattr(snapshot, "mcp_disclosure_protocol", None) == "progressive_v1"
+            and profile_name in {"manager_agent", "basic_agent"}):
+        grants = snapshot.mcp_grants_for_profile(profile_name)
+        if all(grant in capability.mcp_server_grants for grant in grants):
+            bindings = snapshot.mcp_skill_bindings_for_profile(profile_name)
+    return _list_skills(bindings)
+
+
 def list_skills() -> str:
     """
     列出所有可用的 Skills（标准作业程序）。
@@ -160,14 +194,7 @@ def list_skills() -> str:
     Returns:
         JSON 格式的 skill 列表字符串
     """
-    skills_dir = _get_skills_dir()
-    if not skills_dir.exists():
-        return json.dumps(
-            {"skills": [], "message": "skills 目录不存在"}, ensure_ascii=False
-        )
-
-    skills = [_public_skill_record(record) for record in _iter_skill_records(skills_dir)]
-    return json.dumps({"skills": skills}, ensure_ascii=False, indent=2)
+    return _list_skills()
 
 
 def read_skill(skill_name: str) -> str:

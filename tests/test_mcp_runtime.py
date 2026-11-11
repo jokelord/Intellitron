@@ -355,24 +355,16 @@ def test_concurrent_shutdown_shares_one_cleanup_owner(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
-def test_discovery_marks_colliding_servers_unavailable_and_keeps_others(tmp_path, monkeypatch):
-    from backend.mcp.transport import MCPConnection
-    original = MCPConnection.start
-    async def start(connection):
-        desc = await original(connection)
-        if connection.config.name in ('first', 'second'):
-            return replace(desc, tools=(replace(desc.tools[0], alias='collision'),))
-        return desc
-    monkeypatch.setattr(MCPConnection, 'start', start)
+def test_discovery_keeps_same_raw_tool_names_available_on_distinct_servers(tmp_path):
     async def run():
         configs=tuple(replace(server(tmp_path), name=name) for name in ('first', 'second', 'third'))
         runtime=MCPRuntime(MCPConfig(configs), command_config(tmp_path))
         try:
             catalog=await runtime.start()
-            assert not catalog.get_server('first').available
-            assert not catalog.get_server('second').available
-            assert catalog.get_server('third').available
-            assert len(catalog.get_server('third').tools)==10
+            assert all(catalog.get_server(name).available for name in ('first','second','third'))
+            assert all(len(catalog.get_server(name).tools)==10 for name in ('first','second','third'))
+            first_names={tool.name for tool in catalog.get_server('first').tools}
+            assert first_names == {tool.name for tool in catalog.get_server('second').tools}
         finally:
             assert (await runtime.shutdown()).ok
         assert not runtime.thread.is_alive()

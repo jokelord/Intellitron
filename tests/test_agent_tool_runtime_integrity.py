@@ -93,6 +93,7 @@ def test_basic_business_selection_rejects_unregistered_dynamic_tools():
 
     assert [name for name in agent.tools if name != "final_answer"] == [
         "read_file",
+        "browse_tools", "read_tool", "call_mcp_tool",
     ]
 
 
@@ -116,6 +117,7 @@ def test_runtime_business_tools_follow_snapshot_catalog_order():
     assert [name for name in agent.tools if name != "final_answer"] == [
         "read_file",
         "grep",
+        "browse_tools", "read_tool", "call_mcp_tool",
     ]
 
 
@@ -143,7 +145,7 @@ def test_manager_dispatch_tool_is_constructed_once():
 
     assert build_dispatch.call_count == 1
     assert [name for name in agent.tools if name != "final_answer"] == [
-        "dispatching_parallel_agent"
+        "dispatching_parallel_agent", "browse_tools", "read_tool", "call_mcp_tool",
     ]
 
 

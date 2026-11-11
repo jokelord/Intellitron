@@ -79,6 +79,100 @@ class DependencyAnalyzer:
         )
 
 
+def execute_tool_call(
+    call,
+    tools: dict,
+    event_callback: Callable[[dict], None] | None = None,
+    turn_dispatch_id: str | None = None,
+) -> ToolResult:
+    """Execute one admitted call and normalize its result for either execution path."""
+    tool_name = call.function.name
+    if event_callback:
+        event_callback(
+            {"type": "orchestration_update", "call_id": call.id, "status": "running"}
+        )
+    tool = tools.get(tool_name)
+    if tool is None:
+        result = ToolResult(call.id, tool_name, "failed", error=f"Tool '{tool_name}' not found")
+        if event_callback:
+            event_callback(
+                {
+                    "type": "orchestration_update",
+                    "call_id": call.id,
+                    "status": "failed",
+                    "error": result.error,
+                }
+            )
+        return result
+
+    from backend.agent.agent_runner import current_session_context, current_tool_call_context
+    from backend.mcp.contracts import MCPToolInvocationResult
+
+    previous_session = current_session_context.get()
+    previous_scope = current_session_context.get_abort_scope()
+    previous_call = current_tool_call_context.get_call_id()
+    previous_dispatch = current_tool_call_context.get_turn_dispatch_id()
+    started = time.perf_counter()
+    try:
+        current_session_context.set(
+            getattr(tool, "_injected_session_id", None),
+            getattr(tool, "_injected_abort_scope_id", None),
+        )
+        current_tool_call_context.set(call.id, turn_dispatch_id)
+        arguments = call.function.arguments
+        if isinstance(arguments, str):
+            arguments = json.loads(arguments)
+        if not isinstance(arguments, dict):
+            raise ValueError("tool arguments must be an object")
+        output = tool.forward(**arguments) if callable(getattr(tool, "forward", None)) else tool(**arguments)
+        duration_ms = (time.perf_counter() - started) * 1000
+        if isinstance(output, MCPToolInvocationResult):
+            status = "failed" if output.is_error and output.status == "completed" else output.status
+            result = ToolResult(
+                call.id, tool_name, status, output=output.observation,
+                error=output.error or output.error_code or "", duration_ms=duration_ms,
+                mcp_result=output,
+            )
+        else:
+            result = ToolResult(call.id, tool_name, "completed", output=output, duration_ms=duration_ms)
+        if event_callback:
+            preview = str(result.output or "")[:200]
+            event_callback(
+                {
+                    "type": "orchestration_update",
+                    "call_id": call.id,
+                    "status": result.status,
+                    "error": result.error,
+                    "result_preview": preview,
+                    "duration_ms": duration_ms,
+                }
+            )
+        return result
+    except Exception as exc:
+        duration_ms = (time.perf_counter() - started) * 1000
+        result = ToolResult(call.id, tool_name, "failed", error=str(exc), duration_ms=duration_ms)
+        if event_callback:
+            event_callback(
+                {
+                    "type": "orchestration_update",
+                    "call_id": call.id,
+                    "status": "failed",
+                    "error": str(exc),
+                    "duration_ms": duration_ms,
+                }
+            )
+        return result
+    finally:
+        if previous_call is None:
+            current_tool_call_context.clear()
+        else:
+            current_tool_call_context.set(previous_call, previous_dispatch)
+        if previous_session is None:
+            current_session_context.clear()
+        else:
+            current_session_context.set(previous_session, previous_scope)
+
+
 class PlanExecutor:
     def execute(
         self,
@@ -92,7 +186,7 @@ class PlanExecutor:
         for stage in plan.stages:
             if len(stage.tool_calls) == 1:
                 stage_results = [
-                    self._execute_single_tool(
+                    execute_tool_call(
                         stage.tool_calls[0], tools, event_callback, turn_dispatch_id
                     )
                 ]
@@ -100,7 +194,7 @@ class PlanExecutor:
                 with ThreadPoolExecutor(max_workers=len(stage.tool_calls)) as pool:
                     futures = [
                         pool.submit(
-                            self._execute_single_tool,
+                            execute_tool_call,
                             call,
                             tools,
                             event_callback,
@@ -112,91 +206,6 @@ class PlanExecutor:
             stage.results = stage_results
             results.extend(stage_results)
         return results
-
-    def _execute_single_tool(
-        self,
-        call,
-        tools: dict,
-        event_callback: Callable[[dict], None] | None,
-        turn_dispatch_id: str | None,
-    ) -> ToolResult:
-        tool_name = call.function.name
-        if event_callback:
-            event_callback(
-                {"type": "orchestration_update", "call_id": call.id, "status": "running"}
-            )
-        tool = tools.get(tool_name)
-        if tool is None:
-            result = ToolResult(call.id, tool_name, "failed", error=f"Tool '{tool_name}' not found")
-            if event_callback:
-                event_callback(
-                    {
-                        "type": "orchestration_update",
-                        "call_id": call.id,
-                        "status": "failed",
-                        "error": result.error,
-                    }
-                )
-            return result
-
-        started = time.time()
-        try:
-            from backend.agent.agent_runner import (
-                current_session_context,
-                current_tool_call_context,
-            )
-
-            current_session_context.set(
-                getattr(tool, "_injected_session_id", None),
-                getattr(tool, "_injected_abort_scope_id", None),
-            )
-            current_tool_call_context.set(call.id, turn_dispatch_id)
-            arguments = call.function.arguments
-            if isinstance(arguments, str):
-                arguments = json.loads(arguments)
-            if not isinstance(arguments, dict):
-                raise ValueError("tool arguments must be an object")
-            output = tool.forward(**arguments) if callable(getattr(tool, "forward", None)) else tool(**arguments)
-            duration_ms = (time.time() - started) * 1000
-            from backend.mcp.contracts import MCPToolInvocationResult
-            if isinstance(output, MCPToolInvocationResult):
-                result = ToolResult(call.id, tool_name, "failed" if output.is_error and output.status == "completed" else output.status, output=output.observation,
-                                    error=output.error or output.error_code or "", duration_ms=duration_ms, mcp_result=output)
-            else:
-                result = ToolResult(call.id, tool_name, "completed", output=output, duration_ms=duration_ms)
-            if event_callback:
-                preview = str(output or "")[:200]
-                event_callback(
-                    {
-                        "type": "orchestration_update",
-                        "call_id": call.id,
-                        "status": result.status,
-                        "error": result.error,
-                        "result_preview": preview,
-                        "duration_ms": duration_ms,
-                    }
-                )
-            return result
-        except Exception as exc:
-            duration_ms = (time.time() - started) * 1000
-            result = ToolResult(call.id, tool_name, "failed", error=str(exc), duration_ms=duration_ms)
-            if event_callback:
-                event_callback(
-                    {
-                        "type": "orchestration_update",
-                        "call_id": call.id,
-                        "status": "failed",
-                        "error": str(exc),
-                        "duration_ms": duration_ms,
-                    }
-                )
-            return result
-        finally:
-            try:
-                current_tool_call_context.clear()
-                current_session_context.clear()
-            except Exception:
-                pass
 
 
 class ToolOrchestrator:

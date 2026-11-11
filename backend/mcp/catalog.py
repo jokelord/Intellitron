@@ -2,14 +2,12 @@
 from __future__ import annotations
 from copy import deepcopy
 import hashlib
-import re
-from urllib.parse import urljoin
 from jsonschema import validators
 from referencing import Registry, Resource
 from referencing.jsonschema import DRAFT202012
 from .contracts import MCPToolDefinition, MCPServerDescription, canonical_json, thaw
 
-ADAPTER_VERSION='mcp-envelope-v1'
+ADAPTER_VERSION='mcp-raw-v2'
 DIALECTS={'https://json-schema.org/draft/2020-12/schema','https://json-schema.org/draft/2019-09/schema','http://json-schema.org/draft-07/schema#'}
 
 
@@ -71,30 +69,20 @@ def _object_root(schema):
 
 
 def build_server_description(server_name,raw_tools,launch_fingerprint):
-    tools=[]; seen=set(); aliases=set()
+    tools=[]; seen=set()
     try:
         for raw in sorted(raw_tools,key=lambda t:t['name']):
             name=raw['name']
             if not isinstance(name,str) or not name or name in seen: raise ValueError('duplicate/invalid tool name')
             seen.add(name)
-            digest=hashlib.sha256((server_name+'\0'+name).encode()).hexdigest()[:12]
-            slug=lambda s,n: re.sub('[^A-Za-z0-9_]','_',s)[:n]
-            alias=f'mcp__{slug(server_name,16)}__{slug(name,24)}_{digest}'
-            if alias in aliases: raise ValueError('alias collision')
-            aliases.add(alias)
             original=deepcopy(raw['inputSchema'])
             if not _object_root(original): raise ValueError('inputSchema must have object root')
             _validator(original)
             output=deepcopy(raw.get('outputSchema'))
             if output is not None: _validator(output)
-            projected=_prepared(original)
-            projected.setdefault('type','object')
-            envelope={'type':'object','properties':{'arguments':projected},'required':['arguments'],'additionalProperties':False}
-            _validator(envelope)
             description=raw.get('description') or ''
-            schema={'type':'function','function':{'name':alias,'description':description,'parameters':envelope}}
-            tools.append(MCPToolDefinition(server_name,name,alias,description,original,output,schema,raw.get('annotations'),raw.get('title')))
-        revision=hashlib.sha256(canonical_json({'adapter':ADAPTER_VERSION,'tools':[{'name':t.name,'description':t.description,'inputSchema':t.input_schema,'outputSchema':t.output_schema,'tool_schema':t.tool_schema,'annotations':t.annotations,'title':t.title} for t in tools]}).encode()).hexdigest()
+            tools.append(MCPToolDefinition(server_name,name,description,original,output,raw.get('annotations'),raw.get('title')))
+        revision=hashlib.sha256(canonical_json({'adapter':ADAPTER_VERSION,'tools':[{'name':t.name,'description':t.description,'inputSchema':t.input_schema,'outputSchema':t.output_schema,'annotations':t.annotations,'title':t.title} for t in tools]}).encode()).hexdigest()
         return MCPServerDescription(server_name,True,revision,tuple(tools),launch_fingerprint=launch_fingerprint)
     except Exception as exc:
         raise ValueError('mcp_schema_unsupported: '+str(exc)) from exc

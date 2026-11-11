@@ -34,15 +34,13 @@ class MCPServerGrant:
 class MCPToolDefinition:
     server_name: str
     name: str
-    alias: str
     description: str
     input_schema: Mapping
-    output_schema: Mapping | None
-    tool_schema: Mapping
+    output_schema: Mapping | None = None
     annotations: Mapping | None = None
     title: str | None = None
     def __post_init__(self):
-        for name in ('input_schema','output_schema','tool_schema','annotations'):
+        for name in ('input_schema','output_schema','annotations'):
             object.__setattr__(self, name, freeze(getattr(self,name)))
 
 
@@ -55,7 +53,14 @@ class MCPServerDescription:
     reason_code: str | None = None
     reason: str | None = None
     launch_fingerprint: str = field(default='', repr=False)
-    def __post_init__(self): object.__setattr__(self,'tools',tuple(self.tools))
+    skills: tuple[str, ...] = ()
+    def __post_init__(self):
+        object.__setattr__(self,'tools',tuple(self.tools))
+        object.__setattr__(self,'skills',tuple(self.skills))
+        if len({tool.name for tool in self.tools})!=len(self.tools):
+            raise ValueError('duplicate MCP tool name in server catalog')
+        if any(tool.server_name!=self.name for tool in self.tools):
+            raise ValueError('MCP tool server identity mismatch')
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,9 +68,8 @@ class MCPServerCatalog:
     servers: tuple[MCPServerDescription, ...] = ()
     def __post_init__(self):
         servers=tuple(self.servers)
-        aliases=[tool.alias for server in servers for tool in server.tools]
-        if len(aliases)!=len(set(aliases)):
-            raise ValueError('duplicate MCP tool alias in merged catalog')
+        if len({server.name for server in servers})!=len(servers):
+            raise ValueError('duplicate MCP server name in merged catalog')
         object.__setattr__(self,'servers',servers)
     def get_server(self, name): return next((s for s in self.servers if s.name == name), None)
     def tools_for_servers(self, names):
@@ -79,7 +83,8 @@ class MCPServerCatalog:
     def public_metadata(self):
         return [dict(name=s.name,transport='stdio',available=s.available,
                      tool_count=len(s.tools) if s.available else None,catalog_revision=s.revision,
-                     exposure_mode='full',**({} if s.available else {'reason_code':s.reason_code,'reason':s.reason}))
+                     exposure_mode='progressive',
+                     **({} if s.available else {'reason_code':s.reason_code,'reason':s.reason}))
                 for s in self.servers]
 
 
@@ -104,6 +109,8 @@ class MCPToolInvocationResult:
     is_error: bool = False
     error_code: str | None = None
     error: str | None = None
+    server_name: str | None = None
+    tool_name: str | None = None
     def __post_init__(self):
         object.__setattr__(self,'content',freeze(self.content))
         object.__setattr__(self,'structured_content',freeze(self.structured_content))
@@ -115,7 +122,8 @@ class MCPToolInvocationResult:
                 supported.append(block)
             else: supported.append({'type':block.get('type'),'unsupported':True})
         return canonical_json(dict(status=self.status,content=supported,structuredContent=self.structured_content,
-                                   isError=self.is_error,error_code=self.error_code,error=self.error))
+                                   isError=self.is_error,error_code=self.error_code,error=self.error,
+                                   **({'server':self.server_name,'name':self.tool_name} if self.server_name is not None else {})))
 
 
 @dataclass(frozen=True, slots=True)

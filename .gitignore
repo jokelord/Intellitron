@@ -186,6 +186,7 @@ deploy/searxng/backups/
 /deploy/searxng/core-config/settings.yml
 
 # skills
+/backend/skills/reverse-engineer-anything/
 .superpowers/
 .superpowers
 /.superpowers

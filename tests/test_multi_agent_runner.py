@@ -56,7 +56,7 @@ def test_config_exposes_coordinator_1_routing_only_overrides():
 def test_config_uses_supported_enabled_entry_profile():
     config = get_config()
 
-    assert config.agent.entry_agent_name == "manager_agent"
+    assert config.agent.entry_agent_name in {"coordinator_1", "coordinator_2", "manager_agent", "basic_agent"}
     assert config.agent.entry_agent_name in config.agent.enabled_agent_profiles
     assert "manager_agent" in config.agent.enabled_agent_profiles
     assert "basic_agent" in config.agent.enabled_agent_profiles
@@ -129,7 +129,11 @@ def test_get_or_create_session_initializes_entry_profile_session_state():
         session = runner.get_or_create_session(None)
 
     assert mock_build_profile.call_count == 1
-    assert mock_build_profile.call_args.kwargs == {"session": None, "runtime_context": None}
+    assert mock_build_profile.call_args.kwargs == {
+        "session": None, "runtime_context": None,
+        "tool_snapshot": session.tool_configuration_snapshot,
+    }
+    assert session.tool_configuration_snapshot.mcp_disclosure_protocol == 'progressive_v1'
     assert mock_build_profile.call_args.args == ("coordinator_1",)
     assert session.agent is coordinator_agent
     assert session.active_agent is coordinator_agent

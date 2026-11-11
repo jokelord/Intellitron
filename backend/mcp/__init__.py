@@ -2,3 +2,4 @@
 from .contracts import (MCPServerGrant, MCPToolDefinition, MCPServerDescription,
     MCPServerCatalog, MCPInvocationBinding, MCPToolInvocationResult,
     CancellationReceipt, CleanupReceipt)
+from .config import MCPConfig, MCPServerConfig, MCPDisclosureConfig

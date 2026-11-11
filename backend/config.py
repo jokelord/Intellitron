@@ -511,6 +511,7 @@ class VLLMConfig:
 
 
 from backend.mcp.config import MCPServerConfig, MCPConfig, parse_mcp_config
+from backend.mcp.disclosure import DEFAULT_MCP_GATEWAY_INSTRUCTIONS
 
 
 @dataclass
@@ -687,6 +688,7 @@ class AgentPromptsConfig:
     extra_profiles: dict[str, object] = field(default_factory=dict, repr=False)
     compaction: Optional["CompactionPromptsConfig"] = None
     business_tool_protocol: str = ""
+    mcp_gateway_instructions: str = DEFAULT_MCP_GATEWAY_INSTRUCTIONS
     native_tool_protocol_prompt: str = ""
     legacy_prompt_compatibility: dict[str, object] = field(default_factory=dict, repr=False)
     business_tool_modules: dict[str, dict[str, object]] = field(default_factory=dict)
@@ -2290,6 +2292,7 @@ class ConfigLoader:
             "vlm_instructions",
             "compaction",
             "business_tool_protocol",
+            "mcp_gateway_instructions",
             "native_tool_protocol_prompt",
             "business_tool_modules",
             "tool_prompt_combinations",
@@ -2328,6 +2331,9 @@ class ConfigLoader:
                 data.get("business_tool_protocol")
                 if isinstance(data.get("business_tool_protocol"), str)
                 else ""
+            ),
+            mcp_gateway_instructions=data.get(
+                "mcp_gateway_instructions", AgentPromptsConfig.mcp_gateway_instructions
             ),
             business_tool_modules=(
                 data.get("business_tool_modules")

@@ -14,6 +14,26 @@ const listProps = (messages: unknown[]) => ({ messages, settings: {agentMode: tr
 const button = (r: ReturnType<typeof createRenderer>, text: string) => r.findOne((n: any) => n.type === 'button' && r.text(n) === text);
 const text = (r: ReturnType<typeof createRenderer>) => r.container.children.map(r.text).join('');
 
+test('orchestration shows elapsed time only when the producer recorded it', () => {
+  const AgentStepDisplay = require('../AgentStepDisplay.tsx').default;
+  const summary = {total: 2, completed: 2, failed: 0, timeout: 0, skipped: 0};
+  const step = {
+    id: 'plan', step_type: 'orchestration', orchestration_type: 'plan',
+    stages: [{stage_id: 0, parallel: true, tools: [
+      {name: 'read_file', call_id: 'read', status: 'completed', args: {file_path: 'example.txt'}},
+      {name: 'browse_tools', call_id: 'browse', status: 'completed', args: {}},
+    ]}],
+    orchestration_summary: summary,
+  };
+  const r = createRenderer(h(AgentStepDisplay, {steps: [step]}));
+  try {
+    assert.match(text(r), /2\/2 成功/);
+    assert.doesNotMatch(text(r), /NaN|总耗时/);
+    r.update(h(AgentStepDisplay, {steps: [{...step, orchestration_summary: {...summary, duration_ms: 1250}}]}));
+    assert.match(text(r), /总耗时: 1\.3s/);
+  } finally { r.unmount(); }
+});
+
 test('message list keeps before/body/after dispatch order and orchestration child cards', () => {
   const Component = component('ConversationMessageList');
   const steps = [
@@ -339,7 +359,7 @@ test('shared advanced MCP checklists display exact pending/locked selections inc
     mcpServers:[{name:'rea',transport:'stdio',available:true,tool_count:229,catalog_revision:'r',exposure_mode:'full'},{name:'offline',transport:'stdio',available:false,tool_count:null,catalog_revision:'',exposure_mode:'full',reason:'Startup unavailable'}],sessionRecord:null,onAgentModeChange:noop,onSystemPromptChange:noop,onProfileToolsChange:noop,onProfileMcpServersChange:noop};
   const r=createRenderer(h(Component,props));
   try{
-    assert.match(text(r),/229.*选中后提供全部工具/s);assert.match(text(r),/Startup unavailable/);
+    assert.match(text(r),/229.*选中后授权访问，定义按需读取/s);assert.match(text(r),/Startup unavailable/);
     const boxes=()=>r.findAll((n:any)=>n.type==='input'&&n.props['aria-label']?.includes('MCP'));
     assert.equal(boxes().length,4);assert.equal(boxes().filter((n:any)=>n.props.disabled).length,2);
     const candidate={schema_version:2,catalog_revision:'r',manager_agent_tools:[],basic_agent_tools:[],manager_agent_mcp_servers:['removed'],basic_agent_mcp_servers:[]};

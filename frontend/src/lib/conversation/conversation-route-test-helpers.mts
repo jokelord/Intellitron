@@ -54,8 +54,8 @@ export function routeHarness(t: TestContext, pageMode: Mode, agentMode: boolean,
   if (options.toolConfigurationVersion === 2) Object.assign(config.agent, {
     tool_configuration_schema_version:2,tool_catalog_revision:'route-combined',
     tool_configuration:{schema_version:2,catalog_revision:'route-combined',tools:config.agent.business_tool_catalog,defaults:config.agent.default_profile_tools,
-      mcp_servers:[{name:'rea',transport:'stdio',available:true,tool_count:229,catalog_revision:'rea-r1',exposure_mode:'full'},
-        {name:'offline',transport:'stdio',available:false,tool_count:null,catalog_revision:'',exposure_mode:'full',reason_code:'startup_failed',reason:'Fixture startup unavailable'}],
+      mcp_servers:[{name:'rea',transport:'stdio',available:true,tool_count:229,catalog_revision:'rea-r1',exposure_mode:'progressive'},
+        {name:'offline',transport:'stdio',available:false,tool_count:null,catalog_revision:'',exposure_mode:'progressive',reason_code:'startup_failed',reason:'Fixture startup unavailable'}],
       default_profile_mcp_servers:{manager_agent:[],basic_agent:[]}},
   });
   if (options.malformedToolConfig) Object.assign(config.agent,{tool_configuration_schema_version:1});

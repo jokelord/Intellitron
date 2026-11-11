@@ -169,8 +169,12 @@ def test_run_compact_then_continue_passes_both_reliable_and_cache_first_bodies()
 
 
 def test_coordinator_2_profile_instructions_do_not_include_compact_control_clause():
+    from dataclasses import replace
+    from backend.config import get_config
+    installed_prompts = get_config().agent_prompts
     captured = {}
     cfg = SimpleNamespace(
+        inference=SimpleNamespace(tool_protocol="legacy_text"),
         model=SimpleNamespace(model_name="qwen", model_type="text"),
         compact=CompactConfig(prompt_control_enabled=True),
         runtime_prompts=SimpleNamespace(enable_runtime_time_context=False),
@@ -179,9 +183,10 @@ def test_coordinator_2_profile_instructions_do_not_include_compact_control_claus
             max_steps=3,
             python_executable="python",
         ),
-        agent_prompts=SimpleNamespace(
+        agent_prompts=replace(
+            installed_prompts,
             compaction=_prompts(),
-            toolcalling_agent={},
+            basic_agent={"prompt_templates": {}},
             vlm_instructions=None,
             coordinator_2={"instructions": "COORDINATOR TWO"},
         ),

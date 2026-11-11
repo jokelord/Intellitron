@@ -96,7 +96,7 @@ def test_operator_audit_records_only_operation_status_not_images_or_arguments():
     assert len(audit) == 1
 
 
-def test_operator_test_builds_real_agent_with_only_skill_and_desktop_command_tools():
+def test_operator_test_keeps_only_skill_desktop_grants_with_fixed_gateways():
     from backend.config import get_config
     from backend.agent.agent_runner import AgentRunner
     from backend.llm_service import LLMService
@@ -111,7 +111,10 @@ def test_operator_test_builds_real_agent_with_only_skill_and_desktop_command_too
     assert session.capability.allow_desktop_capture is True
     assert session.capability.allow_desktop_input is True
     assert set(session.agent.tools) >= {'read_skill', 'exec_command'}
-    assert set(session.agent.tools) <= {'read_skill', 'exec_command', 'final_answer'}
+    assert set(session.agent.tools) <= {'read_skill', 'exec_command', 'final_answer',
+                                      'browse_tools', 'read_tool', 'call_mcp_tool'}
+    assert {'browse_tools', 'read_tool', 'call_mcp_tool'} <= set(session.agent.tools)
+    assert session.capability.mcp_server_grants == ()
     assert session.capability.allowed_executables == ('vision_desktop',)
     assert 'computer-use-vision' in list_skills()
 

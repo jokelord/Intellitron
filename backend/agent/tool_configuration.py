@@ -9,11 +9,13 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Literal, Mapping, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from backend.mcp.contracts import MCPServerCatalog, MCPToolDefinition, MCPServerGrant, thaw
+from backend.mcp.contracts import MCPServerCatalog, MCPToolDefinition, MCPServerGrant, thaw, freeze
+from backend.mcp.config import MCPDisclosureConfig
+from backend.mcp.disclosure import GATEWAY_SCHEMAS, MCP_DISCLOSURE_PROTOCOL, DEFAULT_MCP_GATEWAY_INSTRUCTIONS
 
 
 TOOL_CONFIGURATION_SCHEMA_VERSION = 2
@@ -124,6 +126,13 @@ class AgentToolConfigurationSnapshot:
     mcp_catalog_revisions: tuple[tuple[str, str], ...] = ()
     mcp_server_grants: tuple[MCPServerGrant, ...] = ()
     mcp_tool_definitions: tuple[MCPToolDefinition, ...] = ()
+    # None represents a record frozen before progressive disclosure. Such a
+    # record remains readable/cleanable, but cannot begin another inference.
+    mcp_disclosure_protocol: str | None = None
+    mcp_gateway_schemas: tuple = ()
+    mcp_server_skills: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    mcp_disclosure: MCPDisclosureConfig = field(default_factory=MCPDisclosureConfig)
+    mcp_gateway_instructions: str = ""
 
     def mcp_tools_for_profile(self, profile_name: str) -> tuple[MCPToolDefinition, ...]:
         selected = (self.manager_agent_mcp_servers if profile_name == "manager_agent" else
@@ -134,6 +143,10 @@ class AgentToolConfigurationSnapshot:
         selected = (self.manager_agent_mcp_servers if profile_name == "manager_agent" else
                     self.basic_agent_mcp_servers if profile_name == "basic_agent" else ())
         return tuple(grant for grant in self.mcp_server_grants if grant.server_name in selected)
+
+    def mcp_skill_bindings_for_profile(self, profile_name: str) -> tuple[tuple[str, tuple[str, ...]], ...]:
+        granted = {grant.server_name for grant in self.mcp_grants_for_profile(profile_name)}
+        return tuple((server, skills) for server, skills in self.mcp_server_skills if server in granted)
 
     def public_metadata(self, *, locked: bool = True) -> dict[str, object]:
         return {
@@ -147,6 +160,14 @@ class AgentToolConfigurationSnapshot:
                 "basic_agent_mcp_servers": list(self.basic_agent_mcp_servers),
                 "mcp_catalog_revisions": dict(self.mcp_catalog_revisions)} if self.schema_version >= 2 else {}),
         }
+
+
+def assert_progressive_tool_snapshot(snapshot: AgentToolConfigurationSnapshot) -> None:
+    if getattr(snapshot, "mcp_disclosure_protocol", None) != MCP_DISCLOSURE_PROTOCOL:
+        raise AgentToolConfigurationError(
+            "tool_configuration_locked",
+            "This Agent context uses the previous MCP disclosure protocol; create a new context to continue. Existing history and Stop/cleanup remain available.",
+        )
 
 
 def _clean_prompt_value(value: object, field_name: str) -> str:
@@ -181,6 +202,7 @@ class BusinessToolCatalog:
         default_profile_tools: Mapping[str, Sequence[str]] | None = None,
         tool_signatures: Mapping[str, object] | None = None,
         mcp_catalog: MCPServerCatalog | None = None,
+        mcp_disclosure: MCPDisclosureConfig | None = None,
     ) -> None:
         if prompt_config is not None and not isinstance(prompt_config, Mapping):
             raise AgentToolConfigurationError(
@@ -199,6 +221,11 @@ class BusinessToolCatalog:
         self.available_tool_names = frozenset(available)
         self.tool_signatures = dict(tool_signatures or {})
         self.mcp_catalog = mcp_catalog if mcp_catalog is not None else MCPServerCatalog()
+        self.mcp_disclosure = mcp_disclosure if mcp_disclosure is not None else MCPDisclosureConfig()
+        self.mcp_gateway_instructions = _clean_prompt_value(
+            raw.get("mcp_gateway_instructions", DEFAULT_MCP_GATEWAY_INSTRUCTIONS),
+            "mcp_gateway_instructions",
+        )
         raw_defaults = (
             DEFAULT_PROFILE_TOOLS
             if default_profile_tools is None
@@ -354,6 +381,13 @@ class BusinessToolCatalog:
             "business_tool_protocol": self.business_tool_protocol,
             "combinations": list(self.combinations),
             "mcp_servers": self.mcp_catalog.public_metadata(),
+            # Skill associations are discovery metadata, not launch identity or
+            # public catalog entries, but still change context compatibility.
+            "mcp_server_skills": [(server.name, server.skills) for server in self.mcp_catalog.servers],
+            "mcp_disclosure_protocol": MCP_DISCLOSURE_PROTOCOL,
+            "mcp_gateway_schemas": thaw(GATEWAY_SCHEMAS),
+            "mcp_gateway_instructions": self.mcp_gateway_instructions,
+            "mcp_disclosure": asdict(self.mcp_disclosure),
             "available": [name for name in BUSINESS_TOOL_NAMES if name in self.available_tool_names],
             "tool_signatures": {
                 name: self.tool_signatures[name]
@@ -451,6 +485,7 @@ class BusinessToolCatalog:
         definitions = self.mcp_catalog.tools_for_servers(union)
         grants = self.mcp_catalog.grants_for_servers(union)
         revisions = tuple((name, self.mcp_catalog.get_server(name).revision) for name in union)
+        skill_bindings = tuple((name, self.mcp_catalog.get_server(name).skills) for name in union)
         manager = self._plan(selections["manager_agent"])
         basic = self._plan(selections["basic_agent"])
         body = {
@@ -460,8 +495,11 @@ class BusinessToolCatalog:
             "manager_agent_mcp_servers": manager_mcp,
             "basic_agent_mcp_servers": basic_mcp,
             "mcp_catalog_revisions": revisions,
-            "mcp_schemas": [thaw(tool.tool_schema) for tool in definitions],
             "mcp_adapter_version": 1,
+            "mcp_disclosure_protocol": MCP_DISCLOSURE_PROTOCOL,
+            "mcp_gateway_schemas": thaw(GATEWAY_SCHEMAS),
+            "mcp_server_skills": skill_bindings,
+            "mcp_disclosure": asdict(self.mcp_disclosure),
             "basic": basic,
         }
         raw = json.dumps(
@@ -481,9 +519,15 @@ class BusinessToolCatalog:
             mcp_catalog_revisions=revisions,
             mcp_server_grants=grants,
             mcp_tool_definitions=definitions,
+            mcp_disclosure_protocol=MCP_DISCLOSURE_PROTOCOL,
+            mcp_gateway_schemas=tuple(freeze(schema) for schema in GATEWAY_SCHEMAS),
+            mcp_server_skills=skill_bindings,
+            mcp_disclosure=self.mcp_disclosure,
+            mcp_gateway_instructions=self.mcp_gateway_instructions,
         )
 
     def assert_compatible(self, snapshot: AgentToolConfigurationSnapshot, candidate: AgentToolConfigurationRequest | None) -> None:
+        assert_progressive_tool_snapshot(snapshot)
         if candidate is None:
             return
         if snapshot.schema_version == 1:
@@ -507,7 +551,7 @@ def default_candidate(catalog: BusinessToolCatalog) -> AgentToolConfigurationReq
     )
 
 
-def build_business_tool_catalog(config, *, mcp_catalog=None) -> BusinessToolCatalog:
+def build_business_tool_catalog(config, *, mcp_catalog=None, mcp_disclosure=None) -> BusinessToolCatalog:
     """Build the active catalog from the parsed application config."""
 
     prompts = getattr(config, "agent_prompts", None)
@@ -516,12 +560,14 @@ def build_business_tool_catalog(config, *, mcp_catalog=None) -> BusinessToolCata
             "business_tool_protocol": getattr(prompts, "business_tool_protocol", ""),
             "business_tool_modules": getattr(prompts, "business_tool_modules", {}),
             "tool_prompt_combinations": getattr(prompts, "tool_prompt_combinations", []),
+            "mcp_gateway_instructions": getattr(prompts, "mcp_gateway_instructions", DEFAULT_MCP_GATEWAY_INSTRUCTIONS),
         },
         # The composite Wikipedia tool is selectable even when the legacy
         # web_tools switch is false.  That switch still controls the legacy
         # unfiltered tool builder; session-scoped catalog choice is the source
         # of truth for Agent runtime construction.
         mcp_catalog=mcp_catalog,
+        mcp_disclosure=mcp_disclosure,
         available_tool_names=BUSINESS_TOOL_NAMES,
         default_profile_tools=getattr(getattr(config, "agent", None), "default_profile_tools", None),
     )

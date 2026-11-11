@@ -12,8 +12,8 @@ from backend.config import get_config
 
 
 class Catalog:
-    servers = (SimpleNamespace(name='rea', available=True, revision='r1'),
-               SimpleNamespace(name='offline', available=False, revision='r2'))
+    servers = (SimpleNamespace(name='rea', available=True, revision='r1', skills=()),
+               SimpleNamespace(name='offline', available=False, revision='r2', skills=()))
 
     def public_metadata(self):
         return [dict(name=s.name, available=s.available, catalog_revision=s.revision,
@@ -88,22 +88,19 @@ def test_capability_child_narrows_only_to_parent_mcp_grants():
 
 def definition():
     from backend.mcp import MCPToolDefinition
-    return MCPToolDefinition('rea', 'probe', 'mcp__rea__probe_0123456789ab', 'Full description mentioning read_file',
-        {'type': 'object', 'properties': {'optional': {'type': 'integer'}}}, None,
-        {'type': 'function', 'function': {'name': 'mcp__rea__probe_0123456789ab',
-         'description': 'Full description mentioning read_file', 'parameters': {'type': 'object',
-          'properties': {'arguments': {'type': 'object', 'properties': {'optional': {'type': 'integer'}}}},
-          'required': ['arguments'], 'additionalProperties': False}}})
+    return MCPToolDefinition('rea', 'probe', 'Full description mentioning read_file',
+        {'type': 'object', 'properties': {'optional': {'type': 'integer'}}})
 
 
-def test_proxy_requires_bound_genuine_session_and_keeps_exact_schema():
-    from backend.agent.mcp_tools import MCPToolProxy
+def test_gateway_requires_bound_genuine_session_and_keeps_fixed_schema():
+    from backend.agent.mcp_tools import MCPReadTool
     from backend.agent.local_llm_model import _tool_json_schema
+    from backend.mcp.disclosure import GATEWAY_SCHEMAS
     from backend.mcp.contracts import thaw
-    proxy = MCPToolProxy(definition(), runtime=None, session=None, profile_name='basic_agent')
-    assert _tool_json_schema(proxy) == thaw(definition().tool_schema)
-    with pytest.raises(ValueError, match='bound'):
-        proxy.forward(arguments={})
+    gateway = MCPReadTool(runtime=None, session=None, profile_name='basic_agent')
+    assert _tool_json_schema(gateway) == thaw(GATEWAY_SCHEMAS[1])
+    result = gateway.forward(tools=[{'server': 'rea', 'name': 'probe'}])
+    assert result.status == 'failed' and result.error_code == 'mcp_capability_denied'
 
 
 def test_dynamic_attributes_on_ordinary_tool_do_not_select_mcp_projection():
@@ -122,7 +119,7 @@ def test_dynamic_attributes_on_ordinary_tool_do_not_select_mcp_projection():
     }
 
 
-def test_legacy_prompt_discloses_selected_mcp_schema_without_builtin_grants():
+def test_legacy_prompt_exposes_only_fixed_gateways_without_builtin_grants():
     from unittest.mock import MagicMock
     from backend.agent.agent_runner import AgentRunner
     from backend.mcp import MCPServerCatalog, MCPServerDescription
@@ -131,11 +128,12 @@ def test_legacy_prompt_discloses_selected_mcp_schema_without_builtin_grants():
     runner = AgentRunner(MagicMock(), get_config(), mcp_runtime=runtime)
     snapshot = runner.tool_catalog.resolve_candidate(candidate(runner.tool_catalog))
     agent = runner._build_profile_agent('basic_agent', tool_snapshot=snapshot, tool_protocol_override='legacy_text')
-    assert set(agent.tools) - {'final_answer'} == {definition().alias}
+    assert set(agent.tools) - {'final_answer'} == {'browse_tools', 'read_tool', 'call_mcp_tool'}
     prompt = agent.initialize_system_prompt()
-    assert definition().description in prompt
-    assert '"required":["arguments"]' in prompt
-    assert '"optional"' in prompt
+    assert definition().description not in prompt
+    assert 'mcp__rea__probe' not in prompt
+    assert '"optional"' not in prompt
+    assert 'call_mcp_tool' in prompt
 
 
 def test_single_mcp_failed_output_retains_full_native_and_legacy_feedback():
@@ -149,9 +147,10 @@ def test_single_mcp_failed_output_retains_full_native_and_legacy_feedback():
     snapshot = runner.tool_catalog.resolve_candidate(candidate(runner.tool_catalog))
     for protocol in ('legacy_text', 'qwen35-native'):
         agent = runner._build_profile_agent('basic_agent', tool_snapshot=snapshot, tool_protocol_override=protocol)
-        proxy = agent.tools[definition().alias]
+        proxy = agent.tools['call_mcp_tool']
+        proxy.preflight = lambda arguments: 'rea'
         proxy.forward = lambda **kwargs: MCPToolInvocationResult('failed', ({'type': 'text', 'text': 'complete error evidence'},), {'partial': 17}, True, 'mcp_tool_error', 'failed upstream')
-        call = ChatMessageToolCall(id='call-1', type='function', function=ChatMessageToolCallFunction(name=proxy.name, arguments={'arguments': {}}))
+        call = ChatMessageToolCall(id='call-1', type='function', function=ChatMessageToolCallFunction(name=proxy.name, arguments={'server': 'rea', 'name': 'probe', 'arguments': {}}))
         message = ChatMessage(role=MessageRole.ASSISTANT, content='', tool_calls=[call])
         step = ActionStep(step_number=1, timing=None)
         list(agent.process_tool_calls(message, step))
@@ -172,8 +171,9 @@ def test_same_server_turn_rejected_before_any_tool_executes():
     snapshot = runner.tool_catalog.resolve_candidate(candidate(runner.tool_catalog))
     agent = runner._build_profile_agent('basic_agent', tool_snapshot=snapshot)
     invoked = []
-    agent.tools[definition().alias].forward = lambda **kwargs: invoked.append(True)
-    calls = [ChatMessageToolCall(id=f'call-{i}', type='function', function=ChatMessageToolCallFunction(name=definition().alias, arguments={'arguments': {}})) for i in range(2)]
+    agent.tools['call_mcp_tool'].forward = lambda **kwargs: invoked.append(True)
+    agent.tools['call_mcp_tool'].preflight = lambda arguments: 'rea'
+    calls = [ChatMessageToolCall(id=f'call-{i}', type='function', function=ChatMessageToolCallFunction(name='call_mcp_tool', arguments={'server': 'rea', 'name': 'probe', 'arguments': {}})) for i in range(2)]
     ordinary = MagicMock()
     ordinary.name = 'ordinary_probe'
     ordinary.forward.side_effect = lambda **kwargs: invoked.append('ordinary')
@@ -255,8 +255,15 @@ def test_invalid_mcp_envelope_is_agent_parsing_feedback_before_batch_execution()
     from smolagents.memory import ActionStep
     from smolagents.utils import AgentParsingError
     runner = AgentRunner(MagicMock(), get_config(), mcp_runtime=SimpleNamespace(catalog=MCPServerCatalog((MCPServerDescription('rea', True, 'r1', (definition(),)),))))
-    snapshot = runner.tool_catalog.resolve_candidate(candidate(runner.tool_catalog))
-    agent = runner._build_profile_agent('basic_agent', tool_snapshot=snapshot, tool_protocol_override='legacy_text')
-    call = SimpleNamespace(id='invalid', function=SimpleNamespace(name=definition().alias, arguments={'arguments': {'optional': 'wrong type'}}))
-    with pytest.raises(AgentParsingError, match='optional'):
-        list(agent.process_tool_calls(ChatMessage(role='assistant', content='', tool_calls=[call]), ActionStep(step_number=1, timing=None)))
+    stage = runner.stage_agent_request_admission(None, 'tool_calling', None, 0,
+                                                tool_configuration=candidate(runner.tool_catalog))
+    session, scope = runner._begin_staged_agent_request(stage, 'tool_calling', lambda *_: None)
+    agent = session.agent
+    runner._bind_tool_runtime_context(agent, session.session_id, scope, session.capability)
+    call = SimpleNamespace(id='invalid', function=SimpleNamespace(name='call_mcp_tool', arguments={
+        'server': 'rea', 'name': 'probe', 'arguments': {'optional': 'wrong type'}}))
+    try:
+        with pytest.raises(AgentParsingError, match='optional'):
+            list(agent.process_tool_calls(ChatMessage(role='assistant', content='', tool_calls=[call]), ActionStep(step_number=1, timing=None)))
+    finally:
+        session.finish_run(scope)

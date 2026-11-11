@@ -34,7 +34,8 @@ export interface AgentMcpServerCatalogItem {
   available: boolean;
   tool_count: number | null;
   catalog_revision: string;
-  exposure_mode: 'full';
+  // Read legacy metadata only; 'full' cannot enable eager exposure or backend authority.
+  exposure_mode: 'progressive' | 'full';
   reason_code?: string;
   reason?: string;
 }
@@ -138,12 +139,12 @@ function readMcpCatalog(value: unknown): AgentMcpServerCatalogItem[] | null {
   for (const item of value) {
     if (!isRecord(item) || typeof item.name !== 'string' || !item.name || names.has(item.name)
       || item.transport !== 'stdio' || typeof item.available !== 'boolean'
-      || typeof item.catalog_revision !== 'string' || item.exposure_mode !== 'full'
+      || typeof item.catalog_revision !== 'string' || !['progressive', 'full'].includes(item.exposure_mode as string)
       || (item.available ? !Number.isInteger(item.tool_count) || (item.tool_count as number) < 0 : item.tool_count !== null)
       || (!item.available && (typeof item.reason_code !== 'string' || typeof item.reason !== 'string'))) return null;
     names.add(item.name);
     result.push({name:item.name,transport:'stdio',available:item.available,tool_count:item.tool_count as number | null,
-      catalog_revision:item.catalog_revision,exposure_mode:'full',
+      catalog_revision:item.catalog_revision,exposure_mode:item.exposure_mode as AgentMcpServerCatalogItem['exposure_mode'],
       ...(typeof item.reason_code === 'string' ? {reason_code:item.reason_code} : {}),
       ...(typeof item.reason === 'string' ? {reason:item.reason} : {})});
   }

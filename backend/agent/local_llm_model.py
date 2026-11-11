@@ -10,7 +10,7 @@ from __future__ import annotations
 import base64
 import contextvars
 
-from backend.agent.mcp_tools import MCPToolProxy
+from backend.agent.mcp_tools import MCPGatewayTool
 import io
 import json
 import math
@@ -68,7 +68,7 @@ _normal_turn_enable_thinking: contextvars.ContextVar = contextvars.ContextVar(
 
 
 def _tool_json_schema(tool: Any) -> dict[str, Any]:
-    schema = (tool.mcp_tool_schema if isinstance(tool, MCPToolProxy) else
+    schema = (tool.mcp_gateway_schema if isinstance(tool, MCPGatewayTool) else
               deepcopy(tool) if isinstance(tool, dict) else get_tool_json_schema(tool))
     if getattr(tool, "name", None) == "dispatching_parallel_agent":
         schema["function"]["parameters"]["additionalProperties"] = False
@@ -174,6 +174,12 @@ class LocalLLMModel(Model):
         schemas = [_tool_json_schema(t) for t in (tools or ())]
         schemas = [s for s in schemas if s["function"]["name"] not in hidden]
         return schemas or None
+
+    def _assert_disclosure_context(self) -> None:
+        snapshot = getattr(self._session, "tool_configuration_snapshot", None)
+        if snapshot is not None:
+            from .tool_configuration import assert_progressive_tool_snapshot
+            assert_progressive_tool_snapshot(snapshot)
 
     def _prepare_model_messages(self, messages):
         pre_encoded = self._pre_encode_images(
@@ -543,6 +549,7 @@ class LocalLLMModel(Model):
         3. 调用 LLMService.chat() 同步获取结果
         4. 解析响应中的 tool_calls（若有），封装为 ChatMessage 返回
         """
+        self._assert_disclosure_context()
         # 1. 转换消息格式
         request_id = kwargs.get("request_id")
         computer_use_history_session = self._session
@@ -722,6 +729,7 @@ class LocalLLMModel(Model):
           在流式结束后用于工具调用解析和 final_answer 提取（不含 reasoning）
         - 空流时回退到非流式生成
         """
+        self._assert_disclosure_context()
         request_id = kwargs.get("request_id")
         computer_use_history_session = self._session
         from .computer_use_history import bind_computer_use_history_request

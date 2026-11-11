@@ -85,7 +85,7 @@ function McpChecklist({profile, selected, catalog, disabled, onChange}: {
             if (event.target.checked) next.add(item.name); else next.delete(item.name);
             onChange(catalog.filter((server) => server.available && next.has(server.name)).map((server) => server.name));
           }} />
-        <span><span className="font-medium">{item.name}</span> — {item.available ? `${item.tool_count} 个工具；选中后提供全部工具` : `不可用：${item.reason ?? '服务器不可用'}`}</span>
+        <span><span className="font-medium">{item.name}</span> — {item.available ? `${item.tool_count} 个工具；选中后授权访问，定义按需读取` : `不可用：${item.reason ?? '服务器不可用'}`}</span>
       </label>)}
     </div>
   </div>;

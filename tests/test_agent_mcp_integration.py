@@ -77,8 +77,7 @@ def admit(runner):
 def execute(runner, session, scope, name, arguments):
     agent = session.agent
     runner._bind_tool_runtime_context(agent, session.session_id, scope, session.capability)
-    definition = next(t for t in session.tool_configuration_snapshot.mcp_tool_definitions if t.name == name)
-    transcript = '<tool_call>\n<function=' + definition.alias + '>\n<parameter=arguments>\n' + json.dumps(arguments) + '\n</parameter>\n</function>\n</tool_call>'
+    transcript = native_call('call_mcp_tool', {'server': 'fixture', 'name': name, 'arguments': arguments})
     resolution = agent.model._resolve_assistant_control(transcript, None, agent.tools_and_managed_agents)
     message = ChatMessage(role='assistant', content=transcript, tool_calls=list(resolution.tool_calls))
     step = ActionStep(step_number=1, timing=Timing(start_time=0, end_time=.1),
@@ -87,6 +86,13 @@ def execute(runner, session, scope, name, arguments):
     events = list(agent.process_tool_calls(message, step))
     agent.memory.steps.append(step)
     return step, events
+
+
+def native_call(name, arguments):
+    parameters = ''.join('<parameter=' + key + '>\n' +
+                         (value if isinstance(value, str) else json.dumps(value)) +
+                         '\n</parameter>\n' for key, value in arguments.items())
+    return '<tool_call>\n<function=' + name + '>\n' + parameters + '</function>\n</tool_call>'
 
 
 def test_real_runner_state_reuse_profile_switch_and_context_isolation(tmp_path):
@@ -169,8 +175,7 @@ def test_real_public_agent_producer_acceptance_recovery_and_request_conflict(tmp
         config.compact.enabled = False
         service = MagicMock(config=config, active_backend='sglang')
         service.get_stream_usage.return_value = {}
-        alias = next(t.alias for t in runtime.catalog.get_server('fixture').tools if t.name == 'state')
-        outputs = iter(['<tool_call>\n<function=' + alias + '>\n<parameter=arguments>\n{"value":29}\n</parameter>\n</function>\n</tool_call>', 'Saved answer.'])
+        outputs = iter([native_call('call_mcp_tool', {'server': 'fixture', 'name': 'state', 'arguments': {'value': 29}}), 'Saved answer.'])
         requests = []
         def chat(**kwargs):
             requests.append(kwargs)
@@ -193,6 +198,12 @@ def test_real_public_agent_producer_acceptance_recovery_and_request_conflict(tmp
                 assert accepted[0].payload['request_id'] == rid
                 assert accepted[0].payload['tool_configuration']['basic_agent_mcp_servers'] == ['fixture']
                 assert accepted[0].payload['tool_configuration']['schema_version'] == 2
+                assert not session.event_hub.find_payloads_by_fields({'type': 'orchestration_plan'})
+                calls = session.event_hub.find_payloads_by_fields({'type': 'agent_step', 'step_type': 'tool_call'})
+                assert [record.payload['name'] for record in calls] == ['call_mcp_tool']
+                observations = session.event_hub.find_payloads_by_fields({'type': 'agent_step', 'step_type': 'observation'})
+                result = json.loads(observations[0].payload['content'])
+                assert (result['server'], result['name'], result['status']) == ('fixture', 'state', 'completed')
                 done = session.event_hub.find_payloads_by_fields({'type': 'done'})
                 assert len(done) == 1 and done[0].payload['request_id'] == rid
                 replay = client.get(f'/v1/agent/session/{sid}/events?after_sequence=0')
@@ -220,7 +231,6 @@ def test_real_manager_dispatch_parser_child_mcp_state_isolation(tmp_path):
         config.compact.enabled = False
         service = MagicMock(config=config, active_backend='sglang')
         service.get_stream_usage.return_value = {}
-        alias = next(t.alias for t in runtime.catalog.get_server('fixture').tools if t.name == 'state')
         def chat(**kwargs):
             messages = kwargs['messages']
             if any(getattr(message, 'role', None) == 'tool' for message in messages):
@@ -228,7 +238,7 @@ def test_real_manager_dispatch_parser_child_mcp_state_isolation(tmp_path):
             else:
                 setting = any('set state 51' in str(getattr(message, 'content', '')) for message in messages)
                 arguments = {'value': 51} if setting else {}
-                text = '<tool_call>\n<function=' + alias + '>\n<parameter=arguments>\n' + json.dumps(arguments) + '\n</parameter>\n</function>\n</tool_call>'
+                text = native_call('call_mcp_tool', {'server': 'fixture', 'name': 'state', 'arguments': arguments})
             return iter([{'content': text}]) if kwargs.get('stream') else GenerationResult(text=text)
         service.chat.side_effect = chat
         runner = AgentRunner(service, config, mcp_runtime=runtime, session_hub_runtime=SessionHubRuntime())
@@ -245,7 +255,7 @@ def test_real_manager_dispatch_parser_child_mcp_state_isolation(tmp_path):
             for child in children:
                 assert child.capability.mcp_server_grants == parent.tool_configuration_snapshot.mcp_grants_for_profile('basic_agent')
                 results = [result for action in child.agent.memory.steps for result in getattr(action, 'canonical_tool_results', ())]
-                state_result = next(result for result in results if result.name == alias)
+                state_result = next(result for result in results if result.name == 'call_mcp_tool')
                 assert state_result.status == 'completed', state_result.content
                 values.append(json.loads(state_result.content)['content'][0]['text'])
             assert values == ['51', '0']
@@ -270,12 +280,11 @@ def test_same_server_batch_is_rejected_then_agent_corrects_without_side_effects(
         config.agent.max_steps = 4
         service = MagicMock(config=config, active_backend='sglang')
         service.get_stream_usage.return_value = {}
-        alias = next(t.alias for t in runtime.catalog.get_server('fixture').tools if t.name == 'state')
         def call(value):
-            return '<tool_call>\n<function=' + alias + '>\n<parameter=arguments>\n' + json.dumps({'value': value}) + '\n</parameter>\n</function>\n</tool_call>'
+            return native_call('call_mcp_tool', {'server': 'fixture', 'name': 'state', 'arguments': {'value': value}})
         if protocol == 'legacy_text':
             def legacy(values):
-                calls = [{'name': alias, 'arguments': {'arguments': {'value': v}}} for v in values]
+                calls = [{'name': 'call_mcp_tool', 'arguments': {'server': 'fixture', 'name': 'state', 'arguments': {'value': v}}} for v in values]
                 return '<<TOOL_CALL>>\n' + '\n'.join(json.dumps(item, indent=2) for item in calls) + '\n<<END_TOOL_CALL>>'
             outputs = iter([legacy([99, 100]), legacy([29]), 'done'])
         else:
@@ -298,7 +307,7 @@ def test_same_server_batch_is_rejected_then_agent_corrects_without_side_effects(
             assert any('29' in str(step.get('observation', '')) for step in steps)
             invoked_calls = [call for step in steps for call in step.get('tool_calls', [])]
             assert len(invoked_calls) == 1
-            assert invoked_calls[0]['input'] == {'arguments': {'value': 29}}
+            assert invoked_calls[0]['input'] == {'server': 'fixture', 'name': 'state', 'arguments': {'value': 29}}
             memory = session.agent.write_memory_to_messages()
             assert 'same MCP server' in str(memory)
             if protocol == 'qwen35-native':

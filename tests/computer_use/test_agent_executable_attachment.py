@@ -121,6 +121,9 @@ def test_dependent_vision_operations_cannot_share_one_model_turn():
         SmartToolCallingAgent, "__init__", lambda self, **kwargs: None
     ):
         agent = SmartToolCallingAgent.__new__(SmartToolCallingAgent)
+    # This fixture bypasses construction; retain the ordinary tool registry
+    # required by the gateway preflight before checking the vision guard.
+    agent.tools = {}
     with pytest.raises(
         ValueError, match="dependent vision_desktop operations must be issued"
     ):

@@ -77,3 +77,16 @@ test('the latest observation exposes its bottom line during an active turn and c
   assert.equal(renderer.text(renderer.container).includes('LATEST'), false);
   renderer.unmount();
 });
+
+test('MCP gateway call and observation cards display actual targets while preserving gateway identity', () => {
+  const renderer = createRenderer(React.createElement(AgentStepDisplay, {
+    steps: [
+      {id:'gateway-call',step_type:'tool_call',name:'call_mcp_tool',input:{server:'rea',name:'open_binary',arguments:{path:'/tmp/example'}}},
+      {id:'gateway-result',step_type:'observation',content:JSON.stringify({status:'completed',server:'rea',name:'open_binary',structuredContent:{}})},
+    ],
+  }));
+  const labels = renderer.findAll((node:any) => node.type === 'code' && renderer.text(node) === 'rea/open_binary');
+  assert.equal(labels.length,2);
+  assert.equal(labels[0].props.title,'call_mcp_tool → rea/open_binary');
+  renderer.unmount();
+});

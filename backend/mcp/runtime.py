@@ -6,7 +6,7 @@ persistent runtime loop; SDK owner tasks never migrate across asyncio loops.
 from __future__ import annotations
 import asyncio
 from concurrent.futures import Future
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import threading
 import time
 from .catalog import validate_instance
@@ -101,15 +101,8 @@ class MCPRuntime:
                     code=getattr(exc,'code','mcp_server_unavailable')
                     desc=MCPServerDescription(cfg.name,False,'',(),code,'MCP discovery failed',cfg.launch_fingerprint)
                 servers.append(desc)
-            aliases={}
-            for server in servers:
-                for tool in server.tools:
-                    aliases.setdefault(tool.alias,set()).add(server.name)
-            colliding={name for names in aliases.values() if len(names)>1 for name in names}
-            servers=[MCPServerDescription(s.name,False,'',(),'mcp_schema_unsupported',
-                        'MCP tool alias collides with another server',s.launch_fingerprint)
-                     if s.name in colliding else s for s in servers]
-            self.catalog=MCPServerCatalog(tuple(servers))
+            associations={cfg.name:cfg.skills for cfg in self.config.servers}
+            self.catalog=MCPServerCatalog(tuple(replace(server,skills=associations[server.name]) for server in servers))
             self._started=True
             return self.catalog
 

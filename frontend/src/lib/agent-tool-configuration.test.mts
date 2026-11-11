@@ -169,6 +169,18 @@ test('v2 config reads nested MCP metadata with consistent aliases and preserves 
   assert.equal(readAgentToolServerConfig({...v2Config(),tool_catalog_revision:'stale'}),null);
   assert.equal(readAgentToolServerConfig({...v2Config(),tool_configuration:{...v2Config().tool_configuration,mcp_servers:[{...mcpServers[0],tool_count:null}]}}),null);
 });
+
+test('progressive server metadata preserves server-level selection without adding gateway checkboxes',()=>{
+  const input = v2Config();
+  const servers = input.tool_configuration.mcp_servers.map(item => ({...item, exposure_mode:'progressive'}));
+  const parsed = readAgentToolServerConfig({...input,tool_configuration:{...input.tool_configuration,mcp_servers:servers}});
+  assert.ok(parsed);
+  assert.equal(parsed.mcp_servers?.[0].exposure_mode,'progressive');
+  const candidate = buildAgentToolConfigurationCandidate({managerAgentTools:[],basicAgentTools:[],basicAgentMcpServers:['rea']}, parsed);
+  assert.deepEqual(candidate.basic_agent_mcp_servers,['rea']);
+  assert.equal('mcp_disclosure_protocol' in candidate,false);
+  assert.ok(!parsed.tools.some(tool => ['read_tool','browse_tools','call_mcp_tool'].includes(tool.name)));
+});
 test('v2 cache uses independent keys, empty defaults, YAML order and removes unavailable/removed selections',()=>{
   const parsed=readAgentToolServerConfig(v2Config())!;
   assert.deepEqual(resolveAgentToolDefaults(parsed,{}).managerAgentMcpServers,[]);

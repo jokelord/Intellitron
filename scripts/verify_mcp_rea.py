@@ -192,8 +192,15 @@ async def acceptance(args, report, work: Path):
             require(server is not None and server.available, f'full MCP discovery failed: {report["catalog"]}')
             names = {tool.name for tool in server.tools}
             require({'binary_session','analyze_javascript_application','get_evidence_bundle'} <= names, 'required REA tools missing from complete catalog')
-            report['catalog_schema_sha256'] = hashlib.sha256(canonical_json([thaw(t.tool_schema) for t in server.tools]).encode()).hexdigest()
-            report['catalog_schema_bytes'] = len(canonical_json([thaw(t.tool_schema) for t in server.tools]).encode())
+            # Diagnose the raw MCP catalog, independently of native gateway schemas.
+            catalog_schema_bytes = canonical_json([
+                dict(name=tool.name, description=tool.description, inputSchema=tool.input_schema,
+                     outputSchema=tool.output_schema, annotations=tool.annotations, title=tool.title)
+                for tool in server.tools
+            ]).encode()
+            report['catalog_schema_format'] = 'raw_mcp_definitions_v1'
+            report['catalog_schema_sha256'] = hashlib.sha256(catalog_schema_bytes).hexdigest()
+            report['catalog_schema_bytes'] = len(catalog_schema_bytes)
             config = get_config()
             combined = build_business_tool_catalog(config, mcp_catalog=catalog)
             snapshot = combined.resolve_candidate(AgentToolConfigurationRequest(schema_version=2,
