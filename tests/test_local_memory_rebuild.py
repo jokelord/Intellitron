@@ -60,6 +60,67 @@ def isolate_startup(monkeypatch):
     monkeypatch.setenv('UVICORN_WORKERS', '1')
 
 
+def test_oversized_generation_manifest_reports_state_limit_and_keeps_previous_manifest(tmp_path, monkeypatch):
+    from backend.retrieval import corpus
+
+    isolate_startup(monkeypatch)
+
+    async def scenario():
+        original = synthetic_corpus(tmp_path)
+        encoder = RecordingEncoder()
+        service = await start_service(tmp_path, original, encoder)
+        try:
+            previous = manifest_bytes(tmp_path)
+            assert service.status_snapshot()['available'] is True
+        finally:
+            await service.shutdown()
+
+        monkeypatch.setattr(corpus, '_MANIFEST_JSON_MAX_BYTES', len(previous))
+        changed = replace(original, chunking=replace(original.chunking, max_chars=64))
+        service = await start_service(tmp_path, changed, encoder)
+        try:
+            assert service.status_snapshot()['available'] is False
+            assert service.status_snapshot()['error_code'] == 'state_size_limit'
+            assert manifest_bytes(tmp_path) == previous
+        finally:
+            await service.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_retrieval_excludes_changed_sources_after_lowering_startup_scan_limit(tmp_path, monkeypatch):
+    isolate_startup(monkeypatch)
+
+    class RankedEncoder(RecordingEncoder):
+        def encode_documents(self, texts):
+            scores = {'A': .99, 'B': .98, 'C': .97}
+            return [[scores[text[0]], (1 - scores[text[0]] ** 2) ** .5] + [0.0] * 382 for text in texts]
+
+    async def scenario():
+        original = replace(synthetic_corpus(tmp_path), retrieval=replace(
+            LocalMemoryConfig().retrieval, candidate_k=1, top_k=1, adjacent_distance=0))
+        source = tmp_path / 'synthetic-notes'
+        (source / 'c.md').write_text('C' * 80, encoding='utf-8')
+        encoder = RankedEncoder()
+        service = await start_service(tmp_path, original, encoder)
+        try:
+            assert service.status_snapshot()['indexed_files'] == 3
+        finally:
+            await service.shutdown()
+
+        (source / 'a.md').unlink()
+        (source / 'b.md').unlink()
+        changed = replace(original, sync_on_startup=False, indexing=replace(original.indexing, max_files=1))
+        service = await start_service(tmp_path, changed, encoder)
+        try:
+            result = await service.prepare_user_turn('Question', enabled=True, context_validator=lambda _: True)
+            assert result.memory_texts == ('C' * 80,)
+        finally:
+            await service.shutdown()
+
+    asyncio.run(scenario())
+
+
 def test_max_chars_change_reencodes_every_file_and_publishes_new_generation(tmp_path, monkeypatch):
     """Ignoring max_chars in the generation fingerprint would reuse stale chunks."""
     isolate_startup(monkeypatch)

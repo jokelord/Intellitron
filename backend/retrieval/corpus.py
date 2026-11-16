@@ -15,6 +15,9 @@ from .zvec_store import ZvecStore
 from .state import has_memory_source_suffix, require_hash, require_source_path, validate_manifest, validate_journal, validate_snapshot
 
 
+_MANIFEST_JSON_MAX_BYTES = 64 * 1024 * 1024
+
+
 def digest(value):
     if isinstance(value, str):
         value = value.encode('utf-8')
@@ -38,7 +41,7 @@ class MemoryCorpus:
     def _publish(self, manifest):
         validate_manifest(manifest, source_root=self.source)
         if not self._building_generation:
-            atomic_json(self.state / 'manifest.json', manifest)
+            atomic_json(self.state / 'manifest.json', manifest, max_bytes=_MANIFEST_JSON_MAX_BYTES)
         self.manifest = manifest
 
     def _journal(self, file_id, operation):
@@ -94,7 +97,7 @@ class MemoryCorpus:
         fd = open_directory(self.state, create=True)
         os.close(fd)
         path = self.state / 'manifest.json'
-        manifest = read_json(path) if path.exists() or path.is_symlink() else None
+        manifest = read_json(path, max_bytes=_MANIFEST_JSON_MAX_BYTES) if path.exists() or path.is_symlink() else None
         if manifest is not None:
             validate_manifest(manifest, source_root=self.source)
         # Validate every journal before native open, deletion, publication or replay.
@@ -203,7 +206,7 @@ class MemoryCorpus:
 
     def commit_generation(self):
         validate_manifest(self.manifest, source_root=self.source)
-        atomic_json(self.state / 'manifest.json', self.manifest)
+        atomic_json(self.state / 'manifest.json', self.manifest, max_bytes=_MANIFEST_JSON_MAX_BYTES)
         self._building_generation = False
 
     def index_file(self, relative, snapshot):
@@ -264,7 +267,9 @@ class MemoryCorpus:
                  if item['revision_id'] not in self.quarantined and item['chunk_ids']}
         checked = {}
         results = []
-        for _ in range(self.config.indexing.max_files + 1):
+        # A retained generation may contain more files than the current scan limit.
+        # Every retry below removes at least one revision from this query.
+        while valid:
             if time.monotonic() >= deadline or aborted():
                 return [], 'aborted' if aborted() else 'timeout'
             with self.lock:

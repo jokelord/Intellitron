@@ -1,24 +1,44 @@
 """The sole application vector-store adapter; one native owner per collection."""
 import math
-from pathlib import Path
-from .safe_fs import open_directory
 import os
+from pathlib import Path
+import stat
+from .safe_fs import open_directory
 
 # Native zvec insert accepts at most 1024 documents per call. Bound all bulk
 # operations at the adapter; a source file remains one corpus transaction.
 _NATIVE_BATCH_SIZE = 1024
+# zvec 0.7.0 rejects native queries above this topk.
+MAX_QUERY_TOPK = 100_000
+
+
+def _validate_collection_entries(fd):
+    with os.scandir(fd) as entries:
+        for entry in entries:
+            mode = entry.stat(follow_symlinks=False).st_mode
+            if stat.S_ISDIR(mode):
+                child = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                try:
+                    _validate_collection_entries(child)
+                finally:
+                    os.close(child)
+            elif not stat.S_ISREG(mode):
+                raise ValueError('native collection contains an unsafe file type')
 
 
 class ZvecStore:
     def __init__(self, path: Path, dimension: int = 384):
         import zvec
         self.zvec = zvec
-        # Validate directory components before native code opens collection files.
+        # Reject unsafe components and existing descendants before native open.
         fd = open_directory(path.parent, create=True)
         os.close(fd)
         if path.exists() or path.is_symlink():
             fd = open_directory(path)
-            os.close(fd)
+            try:
+                _validate_collection_entries(fd)
+            finally:
+                os.close(fd)
             self.collection = zvec.open(str(path))
         else:
             schema = zvec.CollectionSchema(name='agent_local_memory', fields=[

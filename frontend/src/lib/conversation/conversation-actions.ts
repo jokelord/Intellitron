@@ -5,7 +5,7 @@ import { resolveSessionHubClearTarget, clearSessionHubRecoveryState, type Sessio
 import { finalizeStreamingAssistantMessage } from '../answer-now-ui.ts';
 import { collectTrackedAssistantMessageIds, finalizeTrackedAssistantMessages } from '../dispatch-message.ts';
 import { writeStoredWebUISkinId, getWebUISkin, applyWebUISkinOverride } from '../web-ui-config.ts';
-import type { ConversationState } from './use-conversation-state.ts';
+import { cancelManualCompact, type ConversationState } from './use-conversation-state.ts';
 import type { VoiceInputController } from '../voice-input.ts';
 import { abortStoppedConversation } from './conversation-stop.ts';
 export function retireConversationMode(input: {
@@ -81,6 +81,7 @@ export function clearConversation(options: {
   afterClear?(): void;
 }) {
   const { state: state, pageMode } = options;
+  cancelManualCompact(state);
   options.cancelPendingCycleStart();
   state.localMemoryRequestsRef.current.clear();
   state.chatHistoryRequestsRef.current.clear();
@@ -154,6 +155,7 @@ export function confirmConversationSettings(state: ConversationState, options: {
   if (pending.agentMode !== state.settings.agentMode) {
     if (options.canChangeMode?.() === false)
       return;
+    cancelManualCompact(state);
     // Recovery owns its own subscriber registry; detach it without touching its producer.
     if (state.recoveryCoordinatorRef.current.currentAttachmentToken()) {
       state.recoveryCoordinatorRef.current.detach();

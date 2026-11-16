@@ -5,6 +5,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { createRenderer, installTask6TypeScriptHook } from "./react-component-renderer.cjs";
+import { HostElement, createRouteRenderer } from "../conversation/route-renderer.cjs";
 
 const require = createRequire(import.meta.url);
 const testDir = path.dirname(fileURLToPath(import.meta.url));
@@ -17,7 +18,7 @@ const MessageTemplateMenu = require("../../components/MessageTemplateMenu.tsx").
 const CameraCapture = require("../../components/CameraCapture.tsx").default;
 const VisionAutomationPanel = require("../../components/VisionAutomationPanel.tsx").default;
 const VisionAutomationStatusRing = require("../../components/VisionAutomationStatusRing.tsx").default;
-const VisionAutomationThumbnailMatrix = require("../../components/VisionAutomationThumbnailMatrix.tsx").default;
+const { OwnedImageResource } = require("./image-resources.ts");
 const ManagerParallelDispatchCard = require("../../components/ManagerParallelDispatchCard.tsx").default;
 const pageIntegration = require("./page-integration.ts");
 
@@ -86,6 +87,7 @@ function panelProps(overrides = {}) {
     config,
     availableSources: [desktop, camera],
     selectedSourceIds: new Set([desktop.sourceId, camera.sourceId]),
+    sourceRotations: new Map(),
     activeSources: [desktop, camera],
     bundles: [],
     sourceHealth: [{ sourceId: desktop.sourceId, status: "healthy" }],
@@ -98,6 +100,7 @@ function panelProps(overrides = {}) {
     },
     onCollapsedChange: () => undefined,
     onSourceSelectionChange: () => undefined,
+    onSourceRotationChange: () => undefined,
     onConfigChange: () => undefined,
     onStart: () => undefined,
     onAbort: () => undefined,
@@ -146,34 +149,91 @@ test("rendered panel exposes and updates the first-bundle lock before arming", (
   renderer.unmount();
 });
 
-test("rendered thumbnail preview acquires and releases its upload URL on open and close", () => {
-  const image = imageResource("preview");
+test("opened thumbnail zooms the upload image and keeps it available until close after frame eviction", async (t) => {
+  const image = new OwnedImageResource(new Blob(["original frame"]), new Blob(["thumbnail"]));
+  const renderer = createRouteRenderer(null);
+  Object.assign(HostElement.prototype, {
+    showModal() { this.open = true; },
+    close() { this.open = false; },
+  });
+  t.after(() => {
+    renderer.unmount();
+    delete HostElement.prototype.showModal;
+    delete HostElement.prototype.close;
+  });
   const bundle = {
     tickIndex: 0,
     timestampMs: 1_000,
     relativeTimeSeconds: 0,
-    frames: [{ source: desktop, resource: image.resource }],
+    frames: [{ source: desktop, resource: image }],
   };
-  const renderer = createRenderer(React.createElement(VisionAutomationThumbnailMatrix, {
-    sources: [desktop],
-    bundles: [bundle],
+  const panel = (bundles, overrides) => React.createElement(VisionAutomationPanel, panelProps({
+    armed: true,
+    activeSources: [desktop],
+    bundles,
+    ...overrides,
   }));
-  renderer.flush();
-  assert.deepEqual(image.acquired.map((item) => item.kind), ["thumbnail"]);
+  const isPreview = (node) => node.props.role === "dialog" && node.props["aria-label"] === "视觉自动化图片预览";
+  const findThumbnail = () => renderer.findOne((node) => node.type === "img" && node.props.alt === "desktop 0.00s");
+  const getPreviewUrl = () => renderer.findOne((node) => node.type === "img" && node.props.alt === "desktop 上传图片预览").props.src;
+  renderer.update(panel([bundle]));
 
-  const thumbnail = renderer.findOne((node) => node.type === "img" && node.props.alt === "desktop 0.00s");
+  const thumbnail = findThumbnail();
+  const thumbnailUrl = thumbnail.props.src;
   renderer.click(thumbnail.parent);
-  renderer.flush();
-  assert.deepEqual(image.acquired.map((item) => item.kind), ["thumbnail", "upload"]);
-  assert.ok(renderer.findOne((node) => node.props.role === "dialog"));
+  const dialog = renderer.findOne(isPreview);
+  assert.match(renderer.text(dialog), /desktop · tick 0 · 0\.00s/);
+  const uploadUrl = getPreviewUrl();
+  assert.notEqual(uploadUrl, thumbnailUrl);
+  const viewport = renderer.findOne((node) => node.props["aria-label"] === "图片区域");
+  const event = Object.assign(new Event("wheel", { cancelable: true }), { deltaX: 0, deltaY: -100 });
+  renderer.act(() => viewport.dispatchEvent(event));
+  assert.equal(event.defaultPrevented, true);
+  assert.match(renderer.text(dialog), /125%/);
 
-  const close = renderer.findOne((node) => node.type === "button" && renderer.text(node) === "关闭");
+  image.dispose();
+  renderer.update(panel([]));
+  assert.equal(renderer.findAll((node) => node.props.style?.gridTemplateColumns !== undefined).length, 0);
+  assert.equal(await (await fetch(uploadUrl)).text(), "original frame");
+  await assert.rejects(fetch(thumbnailUrl));
+  const close = renderer.findOne((node) => node.type === "button" && node.props["aria-label"] === "关闭图片预览");
   renderer.click(close);
+  assert.equal(renderer.findAll(isPreview).length, 0);
+  await assert.rejects(fetch(uploadUrl));
+
+  for (const overrides of [{ collapsed: true }, { armed: false, phase: "idle" }]) {
+    const next = new OwnedImageResource(new Blob(["next frame"]), new Blob(["next thumbnail"]));
+    renderer.update(panel([{ ...bundle, frames: [{ source: desktop, resource: next }] }]));
+    renderer.click(findThumbnail().parent);
+    const url = getPreviewUrl();
+    renderer.update(panel([], overrides));
+    assert.equal(renderer.findAll(isPreview).length, 0);
+    await assert.rejects(fetch(url));
+    next.dispose();
+  }
+});
+
+test("rendered source controls select one independent rotation per source before starting", () => {
+  function Panel({ armed }) {
+    const [rotations, setRotations] = React.useState(() => new Map());
+    return React.createElement(VisionAutomationPanel, panelProps({
+      armed,
+      sourceRotations: rotations,
+      onSourceRotationChange: (sourceId, value) => setRotations((current) => new Map(current).set(sourceId, value)),
+    }));
+  }
+  const renderer = createRenderer(React.createElement(Panel, { armed: false }));
   renderer.flush();
-  assert.equal(renderer.findAll((node) => node.props.role === "dialog").length, 0);
-  assert.deepEqual(image.released, [image.acquired[1].url]);
+  const rotations = () => renderer.findAll((node) => node.type === "select");
+  assert.deepEqual(rotations().map((node) => node.props.value), [0, 0]);
+  assert.equal(new Set(rotations().map((node) => node.props["aria-label"])).size, 2);
+  assert.deepEqual(renderer.findAll((node) => node.type === "option").map((node) => node.props.value),
+    [0, 90, 180, 270, 0, 90, 180, 270]);
+  renderer.act(() => rotations()[1].props.onChange({ currentTarget: { value: "270" } }));
+  assert.deepEqual(rotations().map((node) => node.props.value), [0, 270]);
+  renderer.update(React.createElement(Panel, { armed: true }));
+  assert.equal(rotations().every((node) => node.props.disabled), true);
   renderer.unmount();
-  assert.deepEqual(image.released, [image.acquired[1].url, image.acquired[0].url]);
 });
 
 test("collapsing the rendered panel unmounts the matrix and releases thumbnail URLs", () => {

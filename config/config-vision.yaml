@@ -17,31 +17,32 @@ vision_upload:
   #   设为 0 / null = 不缩放（保持原始分辨率，供需要最高精度的场景使用）
   #   作用链路: config-vision.yaml → backend ModelConfig → /config 端点 vision.max_image_dimension
   #             → 后端 process_image_binary 实际缩放（ImageUploader 上传路径）
-  max_image_dimension: 1280
-  # 摄像头拍照图片的前端 canvas 预缩最大边长（像素）
-  #   摄像头路径在前端 canvas 阶段即完成缩放，后端不会二次触发缩放（因低于 max_image_dimension）
+  max_image_dimension: 1600
+  # 手动拍照、Cycle 拍照和视觉自动化采样的输出最大边长（像素）
+  #   视觉自动化在浏览器 canvas 中缩放和旋转，并遵守 max_image_dimension 的请求上限
   #   适当降低此值可进一步减少拍照场景的 TTFT，但会损失细节
-  #   设为 0 / null = 不缩放（保持摄像头原始分辨率）
+  #   设为 0 时不单独限制采集图片的输出尺寸，视觉自动化仍遵守全局图片上限
   #   作用链路: config-vision.yaml → backend ModelConfig → /config 端点 vision.camera_max_dimension
-  #             → 前端 CameraCapture.tsx canvas 预缩（CameraCapture 拍照路径）
-  camera_max_dimension: 1024
+  #             → 手动拍照和视觉自动化的前端 canvas；Cycle 从后端配置读取同一值
+  camera_max_dimension: 1600
 
 # ============================================================
-# 摄像头手动拍照
+# 浏览器摄像头分辨率与后端 Cycle 拍照
 # （原 config/config-misc.yaml 中的 camera 段已整体迁移至此；
 #  backend _parse_camera_config 直接读 camera 段，与来源文件无关）
 # ============================================================
 camera:
+  # usb/builtin 的打开等待和预热由后端 Cycle 的 OpenCV 采集使用。
   # USB 摄像头参数
   usb:
     # 设备打开后等待初始化时间（秒）
-    device_open_delay: 0.05
+    device_open_delay: 0.1
     # 预热帧数（丢弃这些帧让自动曝光稳定）
     warmup_frames: 2
   # 内置摄像头参数（通常需要更长的初始化时间）
   builtin:
     # 设备打开后等待初始化时间（秒）
-    device_open_delay: 0.05
+    device_open_delay: 0.1
     # 预热帧数（丢弃这些帧让自动曝光稳定）
     warmup_frames: 2
   # 通用参数
@@ -50,10 +51,10 @@ camera:
     max_capture_attempts: 3
     # 亮度验证阈值（帧平均像素值低于此值视为黑帧）
     min_brightness: 10.0
-    # 摄像头期望采集分辨率（最大边长，像素）
-    # 摄像头硬件会协商到最接近的支持档位（如配置值大于实际最大分辨率则自动回退）
-    # 采集后的图片由 vision_upload.camera_max_dimension 缩放后再发给 VLM
-    capture_dimension: 1280
+    # 摄像头期望采集分辨率（最大边长，像素）。浏览器和 Cycle 分别协商硬件支持的模式。
+    # 设为 0 / null 时使用设备默认采集模式。
+    # 手动拍照、Cycle 和视觉自动化使用 vision_upload.camera_max_dimension 作为输出上限。
+    capture_dimension: 3840
 
 # ============================================================
 # 视觉自动化：浏览器本地视觉自动化采样配置

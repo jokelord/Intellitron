@@ -4,16 +4,23 @@ import { DEFAULT_SETTINGS, type Message, type ChatSettings, type AgentRunState, 
 import { classifyAgentSessionRecoveryError } from '../agent-session-recovery.ts';
 import { SessionHubRecoveryCoordinator, SessionHubBookmarkTransactionRegistry, SessionHubLiveAttachmentRegistry, type SessionHubRecoveryCandidate } from '../session-hub-recovery.ts';
 import { DEFAULT_WEBUI_SKIN_ID, type WebUIConfig } from '../web-ui-config.ts';
-import { type VoiceInputConfig } from '../voice-input.ts';
-import { type DictationMagicSendSettings } from '../dictation-magic-send.ts';
-import { type VoiceInputMode } from '../../components/VoiceModeToggle';
+import type { VoiceInputConfig } from '../voice-input.ts';
+import type { DictationMagicSendSettings } from '../dictation-magic-send.ts';
+import type { VoiceInputMode } from '../../components/VoiceModeToggle';
 import { reduceAgentToolSessionState, EMPTY_AGENT_TOOL_SESSION_STATE, AGENT_BUSINESS_TOOL_NAMES, type AgentBusinessToolCatalog } from '../agent-tool-configuration.ts';
 export type ConversationSettingsTab = 'general' | 'advanced' | 'account';
+export interface ManualCompactRun {
+  controller: AbortController;
+  summaryMessageId?: string;
+}
+
 /** Ordinary state has one owner; deprecated feature declarations remain in the routes. */
 export function useConversationState() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
+  const [isManualCompacting, setIsManualCompacting] = useState(false);
+  const manualCompactRef = useRef<ManualCompactRun | null>(null);
   const [stoppedMessageId, setStoppedMessageId] = useState<string | null>(null);
   const [stoppedTrackedMessageIds, setStoppedTrackedMessageIds] = useState<string[]>([]);
   const [showSettings, setShowSettings] = useState(false);
@@ -107,6 +114,9 @@ export function useConversationState() {
     setInput,
     isLoading,
     setIsLoading,
+    isManualCompacting,
+    setIsManualCompacting,
+    manualCompactRef,
     stoppedMessageId,
     setStoppedMessageId,
     stoppedTrackedMessageIds,
@@ -208,3 +218,22 @@ export function useConversationState() {
   };
 }
 export type ConversationState = ReturnType<typeof useConversationState>;
+
+type ManualCompactState = Pick<ConversationState, 'manualCompactRef' | 'setIsManualCompacting' | 'setMessages'>;
+
+export function finishManualCompact(state: ManualCompactState, run: ManualCompactRun, cancel = false) {
+  if (state.manualCompactRef.current !== run) return;
+  state.manualCompactRef.current = null;
+  if (cancel) run.controller.abort();
+  const summaryId = run.summaryMessageId;
+  if (summaryId) {
+    state.setMessages(messages => messages.filter(message =>
+      message.compactionBoundaryId !== summaryId || message.compactStatus !== 'streaming'));
+  }
+  state.setIsManualCompacting(false);
+}
+
+export function cancelManualCompact(state: ManualCompactState) {
+  const run = state.manualCompactRef.current;
+  if (run) finishManualCompact(state, run, true);
+}

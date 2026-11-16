@@ -127,24 +127,26 @@ class ChatMemoryTurn:
                 self.prepared.model_user_content[len(raw):])
         return final
 
-    def event(self):
-        if self.prepared is None or self.prepared.status != "matched" or not self.prepared.memory_texts:
+    def commit(self) -> dict | None:
+        """Commit after provider acceptance and return the display event once."""
+        if self.committed or self.prepared is None or is_request_aborted(self.request_id):
+            return None
+        if self.record is not None:
+            raw = chat_content_text(self.raw_content)
+            accepted = self.record.commit_local_memory_turn(request_id=self.request_id, turn_index=self.turn_index,
+                raw_content=self.raw_content, suffix=self.prepared.model_user_content[len(raw):],
+                updates=self.updates, retiring=self.retiring,
+                bootstrap_updates={**(self.initial_bootstrap_updates if self.prepared.memory_texts else {}), **self.bootstrap_updates},
+                retiring_bootstrap=self.retiring_bootstrap,
+                memory_bootstrap_anchor=self.history_start_ref if self.prepared.memory_texts else None)
+            if not accepted:
+                return None
+        self.committed = True
+        if self.prepared.status != "matched" or not self.prepared.memory_texts:
             return None
         return {"kind": "local_memory_retrieved", "session_id": self.record.session_id if self.record else None,
             "turn_index": self.turn_index, "chunks": [{"text": text} for text in self.prepared.memory_texts],
             **({"history_start_ref": self.history_start_ref} if self.history_start_ref else {})}
-
-    def commit(self):
-        if self.committed or self.record is None or self.prepared is None or is_request_aborted(self.request_id):
-            return
-        raw = chat_content_text(self.raw_content)
-        self.record.commit_local_memory_turn(request_id=self.request_id, turn_index=self.turn_index,
-            raw_content=self.raw_content, suffix=self.prepared.model_user_content[len(raw):],
-            updates=self.updates, retiring=self.retiring,
-            bootstrap_updates={**(self.initial_bootstrap_updates if self.prepared.memory_texts else {}), **self.bootstrap_updates},
-            retiring_bootstrap=self.retiring_bootstrap,
-            memory_bootstrap_anchor=self.history_start_ref if self.prepared.memory_texts else None)
-        self.committed = True
 
     def compacted(self, summary_id, summary, source_snapshot, bootstrap_snapshot=None):
         if self.record is not None:

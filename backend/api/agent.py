@@ -720,6 +720,7 @@ async def _run_agent_session_producer(
     source_done_payload: dict[str, Any] | None = None
     startup_error: BaseException | None = None
     terminal_failure: BaseException | None = None
+    accepted_turn_index: int | None = None
 
     def _publish(payload: dict[str, Any]) -> None:
         if publisher is None:
@@ -744,7 +745,7 @@ async def _run_agent_session_producer(
         _publish(payload)
 
     def _accept_registered_session(registered_session, scope_ids) -> None:
-        nonlocal session, hub, producer_token, entry, publisher
+        nonlocal session, hub, producer_token, entry, publisher, accepted_turn_index
         if startup.hub_claimed:
             raise RuntimeError("Agent producer registered its run more than once")
         if session is not None and registered_session is not session:
@@ -796,6 +797,7 @@ async def _run_agent_session_producer(
             startup.lifecycle_accepted = publisher.lifecycle_accepted
             startup.outbound_acceptance_published = publisher.acceptance_published
             if publisher.acceptance_published:
+                accepted_turn_index = turn_started["event"]["turn_index"]
                 startup.resolve_ready(
                     state,
                     session=session,
@@ -897,6 +899,19 @@ async def _run_agent_session_producer(
                     )
 
         if publisher is not None and publisher.acceptance_published:
+            if (completion is not None and failure is not None and accepted_turn_index is not None
+                    and result_holder is not None and "result" not in result_holder):
+                # Sync execution may accept part of a provider stream and then
+                # fail before the source can project that turn's display event.
+                for event in reversed(getattr(session, "timeline_events", ())):
+                    if (event.get("kind") == "local_memory_retrieved"
+                            and event.get("session_id") == session.session_id
+                            and event.get("turn_index") == accepted_turn_index):
+                        try:
+                            _publish({"type": "timeline_event", "event": event})
+                        except Exception:
+                            logger.exception("Agent memory event publication failed request_id=%s", request_id)
+                        break
             try:
                 terminal_error = failure or source_error
                 if outcome == "error" and terminal_error is None:

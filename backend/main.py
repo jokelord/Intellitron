@@ -294,6 +294,8 @@ async def lifespan(app: FastAPI):
             cycle_executor = CycleExecutor(
                 agent_runner=app.state.agent_runner,
                 camera_service=camera_service,
+                llm_service=service,
+                bind_camera_indices=camera_service.bind_indices,
                 max_depth=config.cycle.max_depth,
                 max_duration=config.cycle.max_duration,
                 timeout_policy=config.cycle.timeout_policy,

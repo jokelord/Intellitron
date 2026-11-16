@@ -9,7 +9,7 @@ def split_markdown(text: str, *, source_path: str, tokenizer, config: ChunkingCo
     if not text.strip():
         return []
     line_starts = [0] + [m.end() for m in re.finditer('\n', text)]
-    structural = {m.end() for m in re.finditer(r'\n\s*\n|\n(?=#{1,6}\s)|\n(?=```|~~~)', text)}
+    structural = [m.end() for m in re.finditer(r'\n\s*\n|\n(?=#{1,6}\s)|\n(?=```|~~~)', text)]
     heading_positions, heading_values = [], []
     parents = {}
     fence = None
@@ -43,9 +43,11 @@ def split_markdown(text: str, *, source_path: str, tokenizer, config: ChunkingCo
             end -= max(1, (end - start) // 10)
         if end <= start:
             raise ValueError('chunk token budget cannot fit an input character')
-        boundaries = [x for x in structural if start + (end - start) // 2 <= x <= end and x > last_end]
-        if boundaries and end < len(text):
-            end = max(boundaries)
+        if end < len(text):
+            boundary_index = bisect.bisect_right(structural, end) - 1
+            earliest = max(start + (end - start) // 2, last_end + 1)
+            if boundary_index >= 0 and structural[boundary_index] >= earliest:
+                end = structural[boundary_index]
         while end > start and len(tokenizer.encode('passage: ' + text[start:end], add_special_tokens=True)) > config.max_tokens:
             end -= 1
         if end <= start:

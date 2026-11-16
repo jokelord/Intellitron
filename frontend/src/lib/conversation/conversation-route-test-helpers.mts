@@ -77,6 +77,7 @@ export function routeHarness(t: TestContext, pageMode: Mode, agentMode: boolean,
   let releaseAcceptance: (() => void) | undefined;
   let holdResponses = false;
   const held: {controller:ReadableStreamDefaultController,body:any,agent:boolean,index:number,nextSequence:number}[] = [];
+  const compactStreams: ReadableStreamDefaultController[] = [];
   const deleted: string[] = [];
   let cycleStream: ReadableStreamDefaultController | undefined;
   let cycleRunId: string | undefined;
@@ -86,6 +87,7 @@ export function routeHarness(t: TestContext, pageMode: Mode, agentMode: boolean,
   let recoverySignal:AbortSignal|null|undefined;
   let recoveryStream:ReadableStreamDefaultController|undefined;
   let recoverySequence=0;
+  let latestAutomationImage: string | undefined;
   const emitRecovered=(payload:any)=>{if(options.missingRecoveryRequestId) delete payload.request_id;recoveryStream!.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({...payload,event_sequence:++recoverySequence})}\n\n`));};
   const responseFor = (body:any,agent:boolean,signal?:AbortSignal|null) => {
     const index = ++requestCount;
@@ -128,7 +130,17 @@ export function routeHarness(t: TestContext, pageMode: Mode, agentMode: boolean,
         recoveryStream=controller;
         for(const [index,requestId] of [[1,'recovered-completed-request'],[2,recoveredRequestId]] as const){
           if (!options.missingRecoveryRequestId) emitRecovered({type:'request_accepted',request_id:requestId,session_id:recoveredSessionId,status:'accepted',...(agentMode&&options.recoveredToolConfiguration?{tool_configuration:options.recoveredToolConfiguration}:{})});
-          emitRecovered({type:'timeline_event',event:{kind:'turn_started',source:'chat',session_id:recoveredSessionId,turn_index:index,user_content:`Recovered task ${index}`,images:[],mode:'tool_calling'}});
+          const automationImage = index === 2 ? latestAutomationImage : undefined;
+          emitRecovered({type: 'timeline_event', event: {
+            kind: 'turn_started',
+            source: 'chat',
+            session_id: recoveredSessionId,
+            turn_index: index,
+            user_content: `Recovered task ${index}`,
+            images: automationImage ? [automationImage] : [],
+            mode: agentMode ? 'tool_calling' : 'chat',
+            ...(automationImage ? {historical_image_omission: true, vision_automation_manual_image_count: 0} : {}),
+          }});
           emitRecovered(agentMode?{type:'content',content:`Recovered answer ${index}`}:{type:'timeline_event',event:{kind:'message_delta',source:'chat',display:'chat_bubble',text:`Recovered answer ${index}`,partial:true}});
           if(index===1)emitRecovered({type:'done',request_id:requestId,session_id:recoveredSessionId});
         }
@@ -154,6 +166,8 @@ export function routeHarness(t: TestContext, pageMode: Mode, agentMode: boolean,
       if(rejectNextSend){rejectNextSend=false;authorized=false;return new Response(JSON.stringify({error:'authentication_required'}),{status:401});}
       if (options.delayAcceptance) return await new Promise<Response>(resolve => {releaseAcceptance=()=>resolve(responseFor(body,path==='/v1/agent/chat',init.signal));});
       return responseFor(body,path==='/v1/agent/chat',init.signal);
+    }if(path==='/v1/compact/run'){
+      return new Response(new ReadableStream({start(controller){compactStreams.push(controller);}}), {status:200,headers:{'Content-Type':'text/event-stream'}});
     }if(path==='/v1/agent/stop'||path==='/v1/chat/stop'){
       if(options.stopPayloadError){const entry=held[0];entry.controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({event_sequence:entry.nextSequence++,type:'error',error:'Agent execution interrupted'})}\n\n`));await turn();}
       return options.stopRejected ? new Response('{}',{status:502}) : json({status:'stopped'});
@@ -166,14 +180,26 @@ export function routeHarness(t: TestContext, pageMode: Mode, agentMode: boolean,
   const settle = async()=>{for(let i=0;i<8;i++){await turn();renderer.flush();}};
   const text = ()=>renderer.container.children.map(renderer.text).join('');
   const submit = async(value:string)=>{const input=renderer.findOne((node:any)=>node.type==='textarea'&&String(node.props.className).includes('chat-input-textarea'));renderer.act(()=>input.props.onChange({target:{value,selectionStart:value.length}}));renderer.click(renderer.findOne((node:any)=>node.type==='button'&&node.props['aria-label']==='发送'));await settle();};
-  return {renderer,settle,submit,text,calls,network,authRequests,rejectNextSend:()=>{rejectNextSend=true;},
+  const submitKeyboard = async (value:string) => {
+    const input = () => renderer.findOne((node:any) => node.type === 'textarea' && String(node.props.className).includes('chat-input-textarea'));
+    renderer.act(() => input().props.onChange({target:{value,selectionStart:value.length}}));
+    renderer.act(() => input().props.onKeyDown({key:'Enter',shiftKey:false,ctrlKey:false,metaKey:false,nativeEvent:{isComposing:false},preventDefault(){}}));
+    await settle();
+  };
+  return {renderer,settle,submit,submitKeyboard,text,calls,network,authRequests,rejectNextSend:()=>{rejectNextSend=true;},
+    emitCompact:(index:number,event:object)=>compactStreams[index].enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`)),
+    closeCompact:(index:number)=>compactStreams[index].close(),
     fillAccount:(value='12345678-1234-5678-9abc-1234567890ab')=>{renderer.act(()=>renderer.findOne((node:any)=>node.type==='input'&&node.props.name==='access-id').props.onChange({target:{value}}));},
     openAdvanced:async()=>{renderer.click(renderer.findOne((node:any)=>node.type==='button'&&node.props['aria-label']==='设置'));renderer.click(renderer.findOne((node:any)=>node.type==='button'&&renderer.text(node)==='高级设置'));await settle();},
     openAccount:async()=>{renderer.click(renderer.findOne((node:any)=>node.type==='button'&&node.props['aria-label']==='设置'));renderer.click(renderer.findOne((node:any)=>node.type==='button'&&renderer.text(node)==='帐号信息'));await settle();},
     expireByPoll:async()=>{authorized=false;for(const interval of intervals.values())if(interval.ms===15000)interval.callback();await settle();},
     revoke:async()=>{authorized=false;await require('../access-security.ts').fetchAccessStatus();await settle();},
     requestUnauthorized:async()=>{authorized=false;await require('../../lib/api.ts').llmClient.healthCheck().catch(()=>{});await settle();},recoveredSessionId,recoveredRequestId,
-    restore:async()=>{renderer.click(renderer.findOne((node:any)=>node.type==='button'&&renderer.text(node)==='恢复运行中的任务'));await settle();},
+    restore: async ({latestAutomationImage: image}: {latestAutomationImage?: string} = {}) => {
+      latestAutomationImage = image;
+      renderer.click(renderer.findOne((node: any) => node.type === 'button' && renderer.text(node) === '恢复运行中的任务'));
+      await settle();
+    },
     changeMode:async()=>{renderer.click(renderer.findOne((node:any)=>node.type==='button'&&node.props['aria-label']==='设置'));renderer.click(renderer.findOne((node:any)=>node.type==='button'&&renderer.text(node)==='高级设置'));const toggle=renderer.findOne((node:any)=>node.type==='input'&&node.props.type==='checkbox');renderer.act(()=>toggle.props.onChange({target:{checked:!agentMode}}));renderer.click(renderer.findOne((node:any)=>node.type==='button'&&renderer.text(node)==='确认'));await settle();},
     releaseAcceptance:()=>{assert.ok(releaseAcceptance);const release=releaseAcceptance;releaseAcceptance=undefined;release();},
     recoveryFetches:()=>recoveryFetches,recoverySignal:()=>recoverySignal,

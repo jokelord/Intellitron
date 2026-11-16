@@ -5,12 +5,14 @@ Cycle API 请求/响应模型
 from __future__ import annotations
 
 import re
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, Field, StrictBool, field_validator, model_validator
 
 from backend.agent.tool_configuration import AgentToolConfigurationRequest
+
+CameraIndex = Annotated[int, Field(strict=True, ge=0, le=2**53 - 1)]
 
 
 class CycleStepRequest(BaseModel):
@@ -19,7 +21,7 @@ class CycleStepRequest(BaseModel):
     type: Literal["wait", "message", "cycle"]
     wait: Optional[float] = None
     message: Optional[str] = None
-    photo: Optional[list[int]] = None
+    photo: Optional[list[CameraIndex]] = None
     cycle_count: Optional[int] = None
     cycle_steps: Optional[list[CycleStepRequest]] = None
 
@@ -37,7 +39,7 @@ class ScheduledMessageRequest(BaseModel):
     recurrence: Literal["once", "daily"]
     day_count: int = 1
     message: str = ""
-    photo: Optional[list[int]] = None
+    photo: Optional[list[CameraIndex]] = None
 
     @field_validator("time")
     @classmethod

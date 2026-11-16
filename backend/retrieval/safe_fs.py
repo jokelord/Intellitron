@@ -6,6 +6,17 @@ import uuid
 from pathlib import Path
 
 
+_DEFAULT_JSON_MAX_BYTES = 16 * 1024 * 1024
+
+
+class _FileSizeLimitError(ValueError):
+    pass
+
+
+class JsonSizeLimitError(ValueError):
+    """A persisted JSON document exceeds its recoverable byte budget."""
+
+
 def open_directory(path: Path, *, create=False):
     path = Path(path).absolute()
     fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
@@ -35,8 +46,10 @@ def read_regular(path: Path, limit: int) -> tuple[bytes, os.stat_result]:
         os.close(parent)
     try:
         before = os.fstat(fd)
-        if not stat.S_ISREG(before.st_mode) or before.st_size > limit:
+        if not stat.S_ISREG(before.st_mode):
             raise ValueError('source is not a bounded regular file')
+        if before.st_size > limit:
+            raise _FileSizeLimitError('regular file exceeds its byte limit')
         data = bytearray()
         while len(data) <= limit:
             chunk = os.read(fd, min(65536, limit + 1 - len(data)))
@@ -45,14 +58,16 @@ def read_regular(path: Path, limit: int) -> tuple[bytes, os.stat_result]:
             data.extend(chunk)
         after = os.fstat(fd)
         identity = lambda s: (s.st_dev, s.st_ino, s.st_mtime_ns, s.st_ctime_ns, s.st_size)
-        if len(data) > limit or identity(before) != identity(after):
+        if identity(before) != identity(after):
             raise ValueError('source changed while reading')
+        if len(data) > limit:
+            raise _FileSizeLimitError('regular file exceeds its byte limit')
         return bytes(data), after
     finally:
         os.close(fd)
 
 
-def atomic_json(path: Path, value):
+def atomic_json(path: Path, value, *, max_bytes: int = _DEFAULT_JSON_MAX_BYTES):
     parent = open_directory(path.parent, create=True)
     temporary = '.tmp-' + uuid.uuid4().hex
     try:
@@ -64,8 +79,15 @@ def atomic_json(path: Path, value):
             pass
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
         try:
-            with os.fdopen(fd, 'w', encoding='utf-8') as handle:
-                json.dump(value, handle, ensure_ascii=False, sort_keys=True)
+            with os.fdopen(fd, 'wb') as handle:
+                size = 0
+                encoder = json.JSONEncoder(ensure_ascii=False, sort_keys=True)
+                for part in encoder.iterencode(value):
+                    encoded = part.encode('utf-8')
+                    size += len(encoded)
+                    if size > max_bytes:
+                        raise JsonSizeLimitError('JSON exceeds its byte limit')
+                    handle.write(encoded)
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temporary, path.name, src_dir_fd=parent, dst_dir_fd=parent)
@@ -79,6 +101,9 @@ def atomic_json(path: Path, value):
         os.close(parent)
 
 
-def read_json(path: Path):
-    data, _ = read_regular(path, 16 * 1024 * 1024)
+def read_json(path: Path, *, max_bytes: int = _DEFAULT_JSON_MAX_BYTES):
+    try:
+        data, _ = read_regular(path, max_bytes)
+    except _FileSizeLimitError as exc:
+        raise JsonSizeLimitError('JSON exceeds its byte limit') from exc
     return json.loads(data)

@@ -31,6 +31,15 @@ def test_configuration_defaults_and_strict_validation(tmp_path):
         load_local_memory_config(path, tmp_path)
 
 
+def test_candidate_limit_matches_native_zvec_topk_bound(tmp_path):
+    path = tmp_path / 'memory.yaml'
+    path.write_text('local_memory:\n  retrieval: {candidate_k: 100000}\n')
+    assert load_local_memory_config(path, tmp_path).retrieval.candidate_k == 100000
+    path.write_text('local_memory:\n  retrieval: {candidate_k: 100001}\n')
+    with pytest.raises(ValueError, match='candidate_k'):
+        load_local_memory_config(path, tmp_path)
+
+
 def test_local_memory_config_and_corpus_expand_home_paths(tmp_path, monkeypatch):
     import yaml
     from backend.retrieval.corpus import MemoryCorpus
@@ -105,6 +114,36 @@ def test_local_embedding_encoder_expands_home_model_path(tmp_path, monkeypatch):
     assert calls == {"tokenizer": str(model_path), "model": str(model_path)}
 
 
+def test_batch_size_preserves_legacy_default_and_does_not_change_encoder_identity(tmp_path, monkeypatch):
+    from dataclasses import replace
+    import sys
+    from types import SimpleNamespace
+    from backend.retrieval.config import EmbeddingConfig
+    from backend.retrieval.embedding import LocalE5Encoder, write_artifact_manifest
+
+    model_path = tmp_path / 'encoder'
+    model_path.mkdir()
+    (model_path / 'config.json').write_text('{}')
+    (model_path / 'tokenizer.json').write_text('{}')
+    (model_path / 'model.safetensors').write_bytes(b'weights')
+    config = EmbeddingConfig(model_id='test', revision='rev', local_model_path='encoder')
+    write_artifact_manifest(model_path, model_id=config.model_id, revision=config.revision)
+
+    model = SimpleNamespace(to=lambda _device: model, float=lambda: model, eval=lambda: model)
+    transformers = SimpleNamespace(
+        AutoTokenizer=SimpleNamespace(from_pretrained=lambda *_args, **_kwargs: CharacterTokenizer()),
+        AutoModel=SimpleNamespace(from_pretrained=lambda *_args, **_kwargs: model),
+    )
+    monkeypatch.setitem(sys.modules, 'torch', SimpleNamespace())
+    monkeypatch.setitem(sys.modules, 'transformers', transformers)
+    original = LocalE5Encoder(config, tmp_path)
+    # Identity emitted for this exact artifact/config before batch tuning was separated.
+    assert original.fingerprint == '47fdd185879e2f569547ef189a8ea166979fda3fbaaae753eb4537067bd58bed'
+    tuned = LocalE5Encoder(replace(config, batch_size=16), tmp_path)
+    assert tuned.config.batch_size == 16
+    assert tuned.fingerprint == original.fingerprint
+
+
 def test_splitter_enforces_unicode_and_token_caps_without_loss():
     text = '# 习惯\n\n' + ('中文 text ' * 100) + '\n```python\n' + 'x = 1\n' * 100 + '```\n'
     config = LocalMemoryConfig().chunking
@@ -120,6 +159,19 @@ def test_splitter_enforces_unicode_and_token_caps_without_loss():
         assert start >= 0
         cursor = max(cursor, start + len(chunk.text))
     assert cursor == len(text)
+
+
+def test_splitter_chooses_latest_structural_boundary_after_previous_chunk_end():
+    from backend.retrieval.config import ChunkingConfig
+
+    text = '# Title\n\nabcdefghijklmno\n\n0123456789abcd\n\n## Child\nlast line\n'
+    chunks = split_markdown(text, source_path='notes.md', tokenizer=CharacterTokenizer(),
+                            config=ChunkingConfig(max_chars=23, overlap_chars=4, max_tokens=80))
+    assert [chunk.text for chunk in chunks] == [
+        '# Title\n\nabcdefghijklmn',
+        'klmno\n\n0123456789abcd\n\n',
+        'cd\n\n## Child\nlast line\n',
+    ]
 
 
 def test_disabled_preparation_is_raw_without_loading_any_dependencies(tmp_path):
@@ -448,6 +500,43 @@ def test_source_and_generated_parent_symlinks_are_rejected(tmp_path):
     with pytest.raises(OSError):
         atomic_json(tmp_path / 'link/state.json', {'x': 1})
     assert not (outside / 'state.json').exists()
+
+
+def test_native_collection_rejects_internal_symlink_before_writable_open(tmp_path, monkeypatch):
+    import zvec
+    from backend.retrieval.zvec_store import ZvecStore
+
+    path = tmp_path / 'state' / 'collection'
+    ZvecStore(path).close()
+    native_directory = path / 'idmap.0'
+    outside = tmp_path / 'external-db'
+    native_directory.rename(outside)
+    native_directory.symlink_to(outside, target_is_directory=True)
+    before = {item.name: item.read_bytes() for item in outside.iterdir() if item.is_file()}
+
+    def unexpected_open(*_args, **_kwargs):
+        pytest.fail('unsafe collection reached native writable open')
+
+    monkeypatch.setattr(zvec, 'open', unexpected_open)
+    with pytest.raises(ValueError, match='collection'):
+        ZvecStore(path)
+    assert {item.name: item.read_bytes() for item in outside.iterdir() if item.is_file()} == before
+
+
+def test_oversized_atomic_json_write_preserves_previous_committed_bytes(tmp_path):
+    from backend.retrieval.safe_fs import JsonSizeLimitError, atomic_json, read_json
+
+    path = tmp_path / 'manifest.json'
+    atomic_json(path, {'text': '旧'}, max_bytes=20)
+    previous = path.read_bytes()
+    # Ensure the limit counts UTF-8 bytes, including serialization overhead.
+    with pytest.raises(JsonSizeLimitError):
+        atomic_json(path, {'text': '新' * 4}, max_bytes=20)
+    assert path.read_bytes() == previous
+    assert read_json(path, max_bytes=20) == {'text': '旧'}
+    with pytest.raises(JsonSizeLimitError):
+        read_json(path, max_bytes=len(previous) - 1)
+    assert list(tmp_path.iterdir()) == [path]
 
 
 def test_first_generation_crash_recovers_from_durable_empty_baseline(tmp_path, monkeypatch):

@@ -6,7 +6,7 @@ import json
 import pytest
 
 from backend.retrieval.config import LocalMemoryConfig
-from backend.retrieval.corpus import MemoryCorpus
+from backend.retrieval.corpus import MemoryCorpus, digest
 from backend.retrieval.local_memory import LocalMemoryService
 
 
@@ -63,6 +63,37 @@ def synthetic_novel():
     text += 'x' * (291 * 1024 - len(text.encode('utf-8')))
     assert excerpt in text
     return text, excerpt
+
+
+def test_recover_manifest_written_for_more_than_16_mib_of_chunk_ids(tmp_path, monkeypatch):
+    config = memory_config()
+    corpus = MemoryCorpus(config, tmp_path)
+    fingerprint = 'f' * 64
+    content_hash = digest(b'a' * config.indexing.max_file_bytes)
+    records = {}
+    for index in range(24):
+        relative = f'note_{index}.txt'
+        file_id = digest(relative)
+        revision = digest(file_id + content_hash + fingerprint)
+        records[file_id] = {
+            'source_path': relative,
+            'sha256': content_hash,
+            'size': config.indexing.max_file_bytes,
+            'mtime_ns': 1,
+            'revision_id': revision,
+            'chunk_ids': [digest(revision + str(ordinal)) for ordinal in range(10923)],
+            'indexed_at': '2026-10-15T01:00:00+00:00',
+            'status': 'ready',
+        }
+    corpus.manifest = {'schema_version': 1, 'fingerprint': fingerprint, 'files': records}
+    corpus.commit_generation()
+    assert (corpus.state / 'manifest.json').stat().st_size > 16 * 1024 * 1024
+
+    # Exercise persisted state validation and reopening without encoding 262k vectors.
+    reopened = MemoryCorpus(config, tmp_path)
+    monkeypatch.setattr(reopened, '_open_store', lambda _fingerprint: None)
+    reopened.recover()
+    assert reopened.manifest == corpus.manifest
 
 
 @pytest.mark.parametrize('suffix', ['md', 'txt'])

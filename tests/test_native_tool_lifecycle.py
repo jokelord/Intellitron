@@ -19,7 +19,7 @@ def test_native_cache_first_plan_keeps_tool_schema():
     req = CompactRequest(mode="agent", body_messages=source, cache_first_body_messages=source)
     req.tools = [build_switch_agent_schema({"basic_agent"})]
     orchestrator = CompactOrchestrator(llm_service=MagicMock(), config=config.compact, prompts=config.agent_prompts.compaction)
-    plan = orchestrator._build_prompt_plans(req)[0]
+    plan = orchestrator._build_initial_plan(req)
     assert getattr(plan, "tools", None) == req.tools
     assert plan.messages[:2] == source
 

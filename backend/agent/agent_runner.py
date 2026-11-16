@@ -59,7 +59,17 @@ from ..vision.history_omission import (
     register_agent_vision_automation_cleanup,
     stage_agent_history_image_omission,
 )
-from ..vision.validation import VisionRequestValidationError, redact_data_urls
+from ..vision.image_processing import (
+    flatten_transparency,
+    orient_image,
+    resize_to_max_dimension,
+)
+from ..vision.validation import (
+    VisionRequestValidationError,
+    decode_image_bytes,
+    redact_data_urls,
+    supported_image_formats,
+)
 from ..security.capabilities import (
     CapabilityError,
     OperationCapability,
@@ -481,6 +491,45 @@ from backend.utils.logger import get_logger
 
 
 logger = get_logger(__name__)
+
+
+@dataclass
+class _LocalMemoryTurn:
+    session: "AgentSession"
+    run_scope_id: str
+    raw_content: str
+    model_content: str
+    event: dict[str, Any]
+    accepted: bool = False
+    emitted: bool = False
+
+    def _can_accept_under_lock(self) -> bool:
+        return (not self.session.aborted and self.run_scope_id in self.session.active_run_scope_ids
+                and not run_abort_manager.is_aborted(self.run_scope_id))
+
+    def accept(self, commit: Callable[[], None], *, provider_accepted=False) -> bool:
+        session = self.session
+        with session._run_lock:
+            can_commit = (self.run_scope_id in session.active_run_scope_ids
+                          if provider_accepted else self._can_accept_under_lock())
+            if not can_commit:
+                return False
+            commit()
+            if not self.accepted:
+                self.accepted = True
+                session.timeline_events.append(self.event)
+            return True
+
+    def take_event(self) -> dict[str, Any] | None:
+        if self.accepted and not self.emitted:
+            self.emitted = True
+            return {"type": "timeline_event", "event": self.event}
+        return None
+
+
+_local_memory_turn: contextvars.ContextVar[_LocalMemoryTurn | None] = contextvars.ContextVar(
+    "_local_memory_turn", default=None,
+)
 
 
 # ============================================================
@@ -1255,7 +1304,7 @@ class SmartToolCallingAgent(ToolCallingAgent):
         tool_call.function.arguments = normalized_args
         return tool_call
 
-    def write_memory_to_messages(self, summary_mode: bool = False, *, computer_use_history_stage=AUTO_PROJECTION, consume_tool_images: bool = True, committed_results_only: bool = False) -> list[ChatMessage]:
+    def write_memory_to_messages(self, summary_mode: bool = False, *, computer_use_history_stage=AUTO_PROJECTION, consume_tool_images: bool = True, committed_results_only: bool = False, task_projection: tuple[TaskStep, str] | None = None) -> list[ChatMessage]:
         """Serialize canonical memory while preserving trusted tool observations.
 
         smolagents 图片有两个来源：
@@ -1459,6 +1508,9 @@ class SmartToolCallingAgent(ToolCallingAgent):
 
         for memory_step in steps:
             if isinstance(memory_step, TaskStep):
+                if task_projection is not None and memory_step is task_projection[0]:
+                    memory_step = copy(memory_step)
+                    memory_step.task = task_projection[1]
                 if self.native_tool_protocol and getattr(memory_step, "canonical_routing_tail", False):
                     from backend.llm_service import Message
                     content = [{"type": "image", "image": image} for image in (memory_step.task_images or ())]
@@ -2090,10 +2142,30 @@ class SmartToolCallingAgent(ToolCallingAgent):
         computer_use_history_stage = (
             computer_use_history_stage_for_request(session) if enable_computer_use_projection else None
         )
+        memory_turn = _local_memory_turn.get()
+        task_projection = None
+        on_provider_accept = None
+        if memory_turn is not None and memory_turn.session is session:
+            task = next((step for step in reversed(self.memory.steps) if isinstance(step, TaskStep)), None)
+            if task is not None and task.task == memory_turn.raw_content:
+                task_projection = (task, memory_turn.model_content)
+
+                def commit_task():
+                    task.task = memory_turn.model_content
+                    self.task = task.task
+                    memory_step.model_input_messages = input_messages
+
+                def on_provider_accept():
+                    memory_turn.accept(commit_task)
+
         memory_messages = self.write_memory_to_messages(
-            computer_use_history_stage=computer_use_history_stage)
+            computer_use_history_stage=computer_use_history_stage,
+            **({"task_projection": task_projection} if task_projection is not None else {}),
+        )
         input_messages = memory_messages.copy()
-        memory_step.model_input_messages = input_messages
+        if task_projection is None:
+            memory_step.model_input_messages = input_messages
+        accept_kwargs = {"on_provider_accept": on_provider_accept} if on_provider_accept is not None else {}
 
         _used_streaming = False
         _stream_delta_count = 0
@@ -2150,6 +2222,7 @@ class SmartToolCallingAgent(ToolCallingAgent):
                     tools_to_call_from=self.tools_and_managed_agents,
                     request_id=request_id,
                     computer_use_history_stage=computer_use_history_stage,
+                    **accept_kwargs,
                 )
                 from smolagents.models import agglomerate_stream_deltas
                 from rich.live import Live
@@ -2220,6 +2293,7 @@ class SmartToolCallingAgent(ToolCallingAgent):
                     tools_to_call_from=self.tools_and_managed_agents,
                     request_id=request_id,
                     computer_use_history_stage=computer_use_history_stage,
+                    **accept_kwargs,
                 )
                 self.logger.log_markdown(
                     content=str(chat_message.content or chat_message.raw or ""),
@@ -2653,7 +2727,8 @@ class AgentSession:
 
     def abort(self):
         """标记会话为中止状态"""
-        self.aborted = True
+        with self._run_lock:
+            self.aborted = True
 
     def stage_event_hub_images(
         self,
@@ -4609,12 +4684,13 @@ class AgentRunner:
         message: str,
         pil_images: list | None,
         enable_thinking: bool | None = None,
+        *, memory_turn: _LocalMemoryTurn | None = None,
     ) -> AsyncGenerator[str, None]:
         if session.current_agent_name == "coordinator_2":
             return self._coordinator_stream_secondary_handoff(
-                session, message, pil_images, enable_thinking
+                session, message, pil_images, enable_thinking, memory_turn=memory_turn,
             )
-        return self._run_basic_stream(session, message, pil_images, enable_thinking)
+        return self._run_basic_stream(session, message, pil_images, enable_thinking, memory_turn=memory_turn)
 
     async def _sync_active_agent(
         self,
@@ -4622,12 +4698,13 @@ class AgentRunner:
         message: str,
         pil_images: list | None,
         enable_thinking: bool | None = None,
+        *, memory_turn: _LocalMemoryTurn | None = None,
     ) -> dict:
         if session.current_agent_name == "coordinator_2":
             return await self._coordinator_sync_secondary_handoff(
-                session, message, pil_images, enable_thinking
+                session, message, pil_images, enable_thinking, memory_turn=memory_turn,
             )
-        return await self._run_basic_sync(session, message, pil_images, enable_thinking)
+        return await self._run_basic_sync(session, message, pil_images, enable_thinking, memory_turn=memory_turn)
 
     def _build_coordinator_turn_message(
         self, message: str, profile_name: str | None = None, *, session=None
@@ -4855,6 +4932,7 @@ class AgentRunner:
         message: str,
         pil_images: list | None,
         enable_thinking: bool | None = None,
+        *, memory_turn: _LocalMemoryTurn | None = None,
     ) -> AsyncGenerator[str, None]:
         async def _stream() -> AsyncGenerator[str, None]:
             active_message = message
@@ -4866,7 +4944,8 @@ class AgentRunner:
                 buffered_content_events: list[str] = []
                 buffered_agent_switched_events: list[str] = []
                 async for event in self._run_basic_stream(
-                    session, active_message, pil_images, enable_thinking
+                    session, active_message, pil_images, enable_thinking,
+                    memory_turn=memory_turn if active_message == message else None,
                 ):
                     if event.startswith("data: "):
                         try:
@@ -4951,7 +5030,8 @@ class AgentRunner:
                     "secondary_handoff_activated",
                     session_id=session.session_id,
                     target_agent=handoff_request.target_agent,
-                    handoff_message=active_message,
+                    handoff_message=(memory_turn.raw_content
+                        if memory_turn is not None and active_message == memory_turn.model_content else active_message),
                 )
                 yield f"data: {json.dumps(self._make_dispatch_step('completed', 'handoff', dispatch_target_agent=handoff_request.target_agent, dispatch_kind='secondary_handoff', display_slot='after_body', dispatch_id=f'dispatch-{session.session_id}-secondary-handoff'), ensure_ascii=False)}\n\n"
                 for buffered_message_completed_event in buffered_message_completed_events:
@@ -4968,10 +5048,11 @@ class AgentRunner:
         message: str,
         pil_images: list | None,
         enable_thinking: bool | None = None,
+        *, memory_turn: _LocalMemoryTurn | None = None,
     ) -> dict:
         try:
             result = await self._run_basic_sync(
-                session, message, pil_images, enable_thinking
+                session, message, pil_images, enable_thinking, memory_turn=memory_turn,
             )
         except ValueError as exc:
             return {
@@ -4990,7 +5071,8 @@ class AgentRunner:
         )
         try:
             return await self._run_basic_sync(
-                session, handoff_message, pil_images, enable_thinking
+                session, handoff_message, pil_images, enable_thinking,
+                memory_turn=memory_turn if handoff_message == message else None,
             )
         except ValueError as exc:
             return {
@@ -5050,7 +5132,8 @@ class AgentRunner:
         return deepcopy(state)
 
     async def _run_coordinator_routing_stream(
-        self, session: AgentSession, message: str, pil_images: list | None
+        self, session: AgentSession, message: str, pil_images: list | None,
+        *, memory_turn: _LocalMemoryTurn | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         coordinator_agent = session.agent
         routing_message_id = f"routing-card-{session.session_id}"
@@ -5075,6 +5158,33 @@ class AgentRunner:
         routing_messages.append(
             ChatMessage(role=MessageRole.USER, content=coordinator_content)
         )
+        accepted_partial = False
+
+        def record_partial_provider_acceptance():
+            nonlocal accepted_partial
+            with session._run_lock:
+                accepted_partial = memory_turn._can_accept_under_lock()
+
+        def commit_interrupted_task():
+            if memory_turn is None or not accepted_partial:
+                return None
+            if coordinator_agent.native_tool_protocol:
+                task = self._native_routing_task(routing_messages[-1])
+            else:
+                task = TaskStep(task=message, task_images=pil_images)
+
+            def commit():
+                coordinator_agent.memory.steps.append(task)
+                session.has_run = True
+                session.has_shared_history = True
+
+            # The provider callback observed this exact run before Stop. The
+            # async routing owner finalizes the task while that run is live.
+            if memory_turn.accept(commit, provider_accepted=True):
+                event = memory_turn.take_event()
+                if event is not None:
+                    return {"kind": "timeline", "event": event["event"]}
+            return None
 
         yield {
             "kind": "dispatch",
@@ -5113,6 +5223,8 @@ class AgentRunner:
                 ),
                 "retry_without_extra_body": True,
             }
+        if memory_turn is not None:
+            routing_request_kwargs["on_provider_accept"] = record_partial_provider_acceptance
         routing_timeout_seconds = None
         routing_started_at = None
         if routing_source == "coordinator_1":
@@ -5260,6 +5372,9 @@ class AgentRunner:
                 if session.check_aborted() or (run_scope_id and run_abort_manager.is_aborted(run_scope_id)):
                     _abort_request_if_needed()
                     _join_stream_thread_if_needed()
+                    event = commit_interrupted_task()
+                    if event is not None:
+                        yield event
                     yield {
                         "kind": "dispatch",
                         "dispatch_status": "aborted",
@@ -5278,6 +5393,9 @@ class AgentRunner:
                 if item is stream_done:
                     break
                 if isinstance(item, Exception):
+                    event = commit_interrupted_task()
+                    if event is not None:
+                        yield event
                     raise item
                 delta = item
                 deltas.append(delta)
@@ -5325,6 +5443,9 @@ class AgentRunner:
                         }
 
             if session.check_aborted() or (run_scope_id and run_abort_manager.is_aborted(run_scope_id)):
+                event = commit_interrupted_task()
+                if event is not None:
+                    yield event
                 yield {
                     "kind": "dispatch",
                     "dispatch_status": "aborted",
@@ -5360,7 +5481,9 @@ class AgentRunner:
             if coordinator_agent.native_tool_protocol and route.get("kind") == "final":
                 route["native_turn"] = (routing_messages[-1], chat_message)
             if coordinator_agent.native_tool_protocol and route.get("control_call") is not None:
-                self._record_native_routing_call(session, routing_messages[-1], chat_message, route)
+                if not self._record_native_routing_call(session, routing_messages[-1], chat_message, route, memory_turn=memory_turn):
+                    yield {"kind": "result", "route": {"kind": "aborted"}}
+                    return
             if route.get("kind") == "switch" and route.get("target_agent"):
                 timeline_event = self._make_timeline_event(
                     "routing_decision",
@@ -5391,18 +5514,21 @@ class AgentRunner:
                 else:
                     _cleanup_routing_request()
 
-    def _record_native_routing_call(self, session, user_message, chat_message, route):
-        from smolagents.memory import TaskStep, ActionStep, ToolCall as MemoryToolCall
-        from smolagents.monitoring import Timing
-        call = route["control_call"]
-        # Store the exact accepted routing tail; no UI dispatch text enters memory.
+    @staticmethod
+    def _native_routing_task(user_message) -> TaskStep:
         content = user_message.content
         task_text = "".join(part.get("text", "") for part in content if part.get("type") == "text")
         task_images = [part["image"] for part in content if part.get("type") == "image"]
         task = TaskStep(task=task_text, task_images=task_images or None)
         task.canonical_routing_tail = True
-        session.agent.memory.steps.append(task)
-        step = ActionStep(step_number=len(session.agent.memory.steps), timing=Timing(start_time=time.time(), end_time=time.time()),
+        return task
+
+    def _record_native_routing_call(self, session, user_message, chat_message, route, *, memory_turn=None):
+        from smolagents.memory import ToolCall as MemoryToolCall
+        call = route["control_call"]
+        # Store the exact accepted routing tail; no UI dispatch text enters memory.
+        task = self._native_routing_task(user_message)
+        step = ActionStep(step_number=len(session.agent.memory.steps) + 1, timing=Timing(start_time=time.time(), end_time=time.time()),
             model_output=native_control_prose(chat_message.content or ""),
             tool_calls=[MemoryToolCall(name="switch_agent", arguments=call.function.arguments, id=call.id)])
         step.canonical_reasoning_content = getattr(chat_message, "reasoning_content", None)
@@ -5410,7 +5536,13 @@ class AgentRunner:
         receipt = (f"Routing request accepted: target_agent={route['target_agent']}" if status == "completed"
                    else f"Routing request rejected: {route['error']}")
         step.canonical_tool_results = [CanonicalToolResult(call.id, "switch_agent", receipt, status)]
-        session.agent.memory.steps.append(step)
+        def commit():
+            session.agent.memory.steps.extend((task, step))
+
+        if memory_turn is not None:
+            return memory_turn.accept(commit)
+        commit()
+        return True
 
     def _classify_coordinator_output(
         self,
@@ -5472,7 +5604,8 @@ class AgentRunner:
         }
 
     def _run_coordinator_routing_pass(
-        self, session: AgentSession, message: str, pil_images: list | None
+        self, session: AgentSession, message: str, pil_images: list | None,
+        *, memory_turn: _LocalMemoryTurn | None = None,
     ) -> dict:
         coordinator_agent = session.agent
         routing_message_id = f"routing-card-{session.session_id}"
@@ -5526,7 +5659,8 @@ class AgentRunner:
             if coordinator_agent.native_tool_protocol and route.get("kind") == "final":
                 route["native_turn"] = (routing_messages[-1], chat_message)
             if coordinator_agent.native_tool_protocol and route.get("control_call") is not None:
-                self._record_native_routing_call(session, routing_messages[-1], chat_message, route)
+                if not self._record_native_routing_call(session, routing_messages[-1], chat_message, route, memory_turn=memory_turn):
+                    return {"kind": "aborted"}
             if route.get("kind") == "switch" and route.get("target_agent"):
                 self._append_timeline_event(
                     session,
@@ -5572,33 +5706,36 @@ class AgentRunner:
         pil_images: list | None,
         *,
         native_turn=None,
-    ) -> None:
+        memory_turn: _LocalMemoryTurn | None = None,
+    ) -> bool:
         runtime_agent = self._get_runtime_agent(session)
         if getattr(session, "tool_protocol", "legacy_text") == "qwen35-native" and native_turn is not None:
             user_message, assistant_message = native_turn
-            task_content = user_message.content
-            task = TaskStep(task="".join(part.get("text", "") for part in task_content if part.get("type") == "text"),
-                task_images=[part["image"] for part in task_content if part.get("type") == "image"] or None)
-            task.canonical_routing_tail = True
-            runtime_agent.memory.steps.append(task)
+            task = self._native_routing_task(user_message)
         else:
             assistant_message = None
-            runtime_agent.memory.steps.append(TaskStep(task=message, task_images=pil_images))
-        runtime_agent.memory.steps.append(
-            ActionStep(
-                step_number=self._next_action_step_number(runtime_agent),
-                timing=Timing(start_time=0.0, end_time=0.0),
-                model_output=answer,
-                tool_calls=None,
-                observations=None,
-                action_output=answer,
-                is_final_answer=True,
-            )
+            task = TaskStep(task=message, task_images=pil_images)
+        step = ActionStep(
+            step_number=self._next_action_step_number(runtime_agent),
+            timing=Timing(start_time=0.0, end_time=0.0),
+            model_output=answer,
+            tool_calls=None,
+            observations=None,
+            action_output=answer,
+            is_final_answer=True,
         )
         if assistant_message is not None:
-            runtime_agent.memory.steps[-1].canonical_reasoning_content = getattr(assistant_message, "reasoning_content", None)
-        session.has_run = True
-        session.has_shared_history = True
+            step.canonical_reasoning_content = getattr(assistant_message, "reasoning_content", None)
+
+        def commit():
+            runtime_agent.memory.steps.extend((task, step))
+            session.has_run = True
+            session.has_shared_history = True
+
+        if memory_turn is not None:
+            return memory_turn.accept(commit)
+        commit()
+        return True
 
     def _activate_profile_agent(
         self, session: AgentSession, profile_name: str, user_goal: str | None = None
@@ -5659,8 +5796,10 @@ class AgentRunner:
         message: str,
         pil_images: list | None,
         enable_thinking: bool | None = None,
+        *, memory_turn: _LocalMemoryTurn | None = None,
     ) -> dict:
         agent = session.agent
+        raw_message = memory_turn.raw_content if memory_turn else message
         session_id = session.session_id
         run_scope_id = session.begin_run()
         try:
@@ -5668,6 +5807,7 @@ class AgentRunner:
                 from .local_llm_model import _normal_turn_enable_thinking
 
                 reasoning_token = _normal_turn_enable_thinking.set(enable_thinking)
+                memory_token = _local_memory_turn.set(memory_turn)
                 current_session_context.set(session_id, run_scope_id)
                 self._bind_tool_runtime_context(
                     agent, session_id, run_scope_id, session.capability
@@ -5675,8 +5815,9 @@ class AgentRunner:
                 try:
                     _should_reset = not session.has_run
                     session.has_run = True
-                    return agent.run(message, reset=_should_reset, images=pil_images)
+                    return agent.run(raw_message, reset=_should_reset, images=pil_images)
                 finally:
+                    _local_memory_turn.reset(memory_token)
                     _normal_turn_enable_thinking.reset(reasoning_token)
                     current_session_context.clear()
 
@@ -5697,8 +5838,10 @@ class AgentRunner:
         message: str,
         pil_images: list | None,
         enable_thinking: bool | None = None,
+        *, memory_turn: _LocalMemoryTurn | None = None,
     ) -> AsyncGenerator[str, None]:
         agent = session.agent
+        raw_message = memory_turn.raw_content if memory_turn else message
         session_id = session.session_id
         run_scope_id = session.begin_run()
         use_chat_bubble_timeline = session.current_agent_name == "coordinator_2"
@@ -5717,6 +5860,7 @@ class AgentRunner:
             )
 
             reasoning_token = _normal_turn_enable_thinking.set(enable_thinking)
+            memory_token = _local_memory_turn.set(memory_turn)
 
             _buf_tool_calls: list[dict] = []
             _buf_observations: list[dict] = []
@@ -5915,7 +6059,7 @@ class AgentRunner:
                 # not own one.
                 agent._cli_live = None
                 agent_stream = agent.run(
-                    message, stream=True, images=pil_images, reset=_should_reset
+                    raw_message, stream=True, images=pil_images, reset=_should_reset
                 )
                 aborting = False
                 for step_output in agent_stream:
@@ -6142,6 +6286,7 @@ class AgentRunner:
                         )
                     abort_manager.cleanup(session_id)
                     session.finish_run(run_scope_id)
+                    _local_memory_turn.reset(memory_token)
                     _normal_turn_enable_thinking.reset(reasoning_token)
                 finally:
                     try:
@@ -6163,6 +6308,9 @@ class AgentRunner:
         try:
             while True:
                 if session.check_aborted():
+                    accepted_event = memory_turn.take_event() if memory_turn else None
+                    if accepted_event is not None:
+                        yield f"data: {json.dumps(accepted_event, ensure_ascii=False)}\n\n"
                     logger.info(f"Session {session_id} 检测到中止信号")
                     yield f"data: {json.dumps({'type': 'aborted', 'session_id': session.session_id})}\n\n"
                     yield f"data: {json.dumps({'type': 'done', 'session_id': session.session_id})}\n\n"
@@ -6192,6 +6340,9 @@ class AgentRunner:
                         # dropping already-produced content or handoff events.
                         await asyncio.sleep(0)
                     continue
+                accepted_event = memory_turn.take_event() if memory_turn else None
+                if accepted_event is not None:
+                    yield f"data: {json.dumps(accepted_event, ensure_ascii=False)}\n\n"
                 if event is None:
                     yield f"data: {json.dumps({'type': 'done', 'session_id': session.session_id})}\n\n"
                     break
@@ -7742,135 +7893,51 @@ class AgentRunner:
         )
         return True
 
-    def _decode_request_images(self, images: list[str] | None) -> list | None:
-        """将请求中的 base64/data URL 图片解码为 PIL.Image 列表。"""
-        pil_images: list | None = None
-        if images:
+    def _decode_request_images(self, images: list[str] | None) -> list[PILImage] | None:
+        """Decode each incoming image independently, preserving unchanged JPEGs."""
+        if not images:
+            return None
+
+        import base64
+        import io
+
+        model = self.config.model
+        max_size = model.max_image_size
+        max_dimension = model.max_image_dimension or 0
+        formats = supported_image_formats(model.supported_formats)
+        decoded: list[PILImage] = []
+        for index, image_data in enumerate(images, start=1):
             try:
-                import base64
-                import io
-                from PIL import Image as PILImage
-
-                max_size = self.config.model.max_image_size or 0
-                max_dim = self.config.model.max_image_dimension or 0
-                supported_fmts = set(
-                    f.strip().lower()
-                    for f in (
-                        self.config.model.supported_formats or "png,jpg,jpeg,gif,webp"
-                    ).split(",")
-                    if f.strip()
-                )
-
-                pil_images = []
-                for idx, img_data in enumerate(images):
-                    mime_hint = ""
-                    if img_data.startswith("data:"):
-                        header, b64_part = img_data.split(",", 1)
-                        try:
-                            mime_hint = header.split(":")[1].split(";")[0]
-                        except Exception:
-                            pass
-                    else:
-                        b64_part = img_data
-
-                    img_bytes = base64.b64decode(b64_part)
-
-                    if max_size > 0 and len(img_bytes) > max_size:
-                        logger.warning(
-                            f"Agent 图片[{idx}] 大小 {len(img_bytes)} 字节超过限制 {max_size}，跳过"
-                        )
-                        continue
-
-                    pil_img = PILImage.open(io.BytesIO(img_bytes))
-                    detected_fmt = (pil_img.format or "").lower()
-                    if detected_fmt == "jpeg":
-                        detected_fmt = "jpeg"
-                    check_fmt = detected_fmt or mime_hint.replace("image/", "")
-                    if supported_fmts and check_fmt and check_fmt not in supported_fmts:
-                        logger.warning(
-                            f"Agent 图片[{idx}] 格式 {check_fmt!r} 不在支持列表 {supported_fmts}，跳过"
-                        )
-                        continue
-
-                    original_pil_fmt = pil_img.format
-
-                    w, h = pil_img.size
-                    if max_dim > 0 and (w > max_dim or h > max_dim):
-                        pil_img.load()
-                        if w > h:
-                            nw, nh = max_dim, int(h * max_dim / w)
-                        else:
-                            nh, nw = max_dim, int(w * max_dim / h)
-                        pil_img = pil_img.resize((nw, nh), PILImage.Resampling.LANCZOS)
-                        logger.info(
-                            f"Agent 图片[{idx}]: 缩放 {w}x{h} → {nw}x{nh} (max_dim={max_dim})"
-                        )
-                    else:
-                        pil_img = pil_img.copy()
-
-                    _orig_mode = pil_img.mode
-                    if pil_img.mode == "RGBA":
-                        pil_img.load()
-                        _bg = PILImage.new("RGB", pil_img.size, (255, 255, 255))
-                        _bg.paste(pil_img, mask=pil_img.split()[3])
-                        pil_img = _bg
-                        logger.info(
-                            f"Agent 图片[{idx}]: RGBA→RGB (白色背景合成, 修复透明通道)"
-                        )
-                    elif pil_img.mode in ("P", "PA", "LA"):
-                        pil_img.load()
-                        _rgba_tmp = pil_img.convert("RGBA")
-                        _bg = PILImage.new("RGB", _rgba_tmp.size, (255, 255, 255))
-                        _bg.paste(_rgba_tmp, mask=_rgba_tmp.split()[3])
-                        pil_img = _bg
-                        logger.info(
-                            f"Agent 图片[{idx}]: {_orig_mode}→RGB (白色背景合成, 修复透明通道)"
-                        )
-                    elif pil_img.mode not in ("RGB", "L"):
-                        pil_img = pil_img.convert("RGB")
-                        logger.info(f"Agent 图片[{idx}]: {_orig_mode}→RGB")
-
-                    pil_img.format = original_pil_fmt  # type: ignore[attr-defined]
-
-                    _resized = max_dim > 0 and (w > max_dim or h > max_dim)
-                    _color_changed = _orig_mode != pil_img.mode
-                    if not _resized and not _color_changed and detected_fmt == "jpeg":
-                        pil_img._pre_encoded_b64 = b64_part  # type: ignore[attr-defined]
-                        pil_img._pre_encoded_mime = "image/jpeg"  # type: ignore[attr-defined]
-                        logger.info(
-                            f"Agent 图片[{idx}]: ⚡ 使用原始 JPEG 字节（无变换）, "
-                            f"base64 {len(b64_part)} chars"
-                        )
-                    else:
-                        _enc_buf = io.BytesIO()
-                        _save_img = pil_img
-                        if _save_img.mode not in ("RGB", "L"):
-                            _save_img = _save_img.convert("RGB")
-                        _save_img.save(_enc_buf, format="JPEG", quality=90)
-                        pil_img._pre_encoded_b64 = base64.b64encode(
-                            _enc_buf.getvalue()
-                        ).decode()  # type: ignore[attr-defined]
-                        pil_img._pre_encoded_mime = "image/jpeg"  # type: ignore[attr-defined]
-                        logger.info(
-                            f"Agent 图片[{idx}]: 预编码 JPEG {len(_enc_buf.getvalue())} bytes, "
-                            f"base64 {len(pil_img._pre_encoded_b64)} chars (原因: {'缩放' if _resized else '色彩转换'})"  # type: ignore[attr-defined]
-                        )
-
-                    pil_images.append(pil_img)
-
-                if not pil_images:
-                    pil_images = None
-                else:
-                    logger.info(
-                        f"Agent 收到 {len(pil_images)} 张图片（已应用图片配置参数）"
+                encoded = image_data.partition(",")[2] if image_data.startswith("data:") else image_data
+                with decode_image_bytes(
+                    base64.b64decode(encoded, validate=True),
+                    supported_formats=formats,
+                    max_image_size=max_size,
+                ) as source:
+                    source_format = source.format
+                    image = resize_to_max_dimension(
+                        flatten_transparency(orient_image(source)), max_dimension
                     )
-            except Exception as e:
-                logger.warning(
-                    f"图片解码失败，将忽略图片: {redact_data_urls(e)}"
-                )
-                pil_images = None
+                    if image.mode not in {"RGB", "L"}:
+                        image = image.convert("RGB")
+                    if image is source and source_format == "JPEG":
+                        jpeg_base64 = encoded
+                    else:
+                        buffer = io.BytesIO()
+                        image.save(buffer, format="JPEG", quality=90)
+                        jpeg_base64 = base64.b64encode(buffer.getvalue()).decode("ascii")
+                    if image is source:
+                        image = image.copy()
+                    image.format = source_format
+                    image._pre_encoded_b64 = jpeg_base64  # type: ignore[attr-defined]
+                    image._pre_encoded_mime = "image/jpeg"  # type: ignore[attr-defined]
+                    decoded.append(image)
+            except Exception as error:
+                logger.warning("Agent 图片[%d] 解码失败，跳过: %s", index, redact_data_urls(error))
 
-        return pil_images
+        if decoded:
+            logger.info("Agent 收到 %d 张图片（已应用图片配置参数）", len(decoded))
+        return decoded or None
 
     def _session_memory_to_messages(self, session) -> list:
         """Flatten session.agent.memory.steps into a list of LLM Message
@@ -8604,14 +8671,14 @@ class AgentRunner:
                                if enabled else None))
 
     @staticmethod
-    def _local_memory_retrieved_event(session, prepared):
-        """UI-only frozen chunk text; never reconstruct it from a prompt/history."""
+    def _stage_local_memory_turn(session, run_scope_id, prepared):
+        """Freeze the model text and its display snapshot until provider acceptance."""
         texts = getattr(prepared, "memory_texts", ())
         if getattr(prepared, "status", None) != "matched" or not texts:
             return None
-        return {"kind": "local_memory_retrieved", "session_id": session.session_id,
-            "turn_index": session.event_hub_turn_index,
-            "chunks": [{"text": text} for text in texts]}
+        return _LocalMemoryTurn(session, run_scope_id, prepared.raw_user_text, prepared.model_user_content,
+            {"kind": "local_memory_retrieved", "session_id": session.session_id,
+             "turn_index": session.event_hub_turn_index, "chunks": [{"text": text} for text in texts]})
 
     async def run_stream(
         self,
@@ -8686,15 +8753,13 @@ class AgentRunner:
                 yield f"data: {json.dumps({'type': 'done', 'session_id': session.session_id})}\n\n"
                 return
 
-            memory_event = (self._local_memory_retrieved_event(session, prepared_turn)
-                if enable_local_memory else None)
-            if memory_event is not None:
-                self._append_timeline_event(session, memory_event)
-                yield f"data: {json.dumps({'type': 'timeline_event', 'event': memory_event}, ensure_ascii=False)}\n\n"
+            memory_turn = (self._stage_local_memory_turn(session, run_scope_id, prepared_turn)
+                           if enable_local_memory else None)
+            memory_kwargs = {"memory_turn": memory_turn} if memory_turn is not None else {}
 
             if not self._entry_uses_coordinator_routing(session):
                 async for event in self._stream_active_agent(
-                    session, model_message, pil_images, enable_thinking
+                    session, model_message, pil_images, enable_thinking, **memory_kwargs,
                 ):
                     if event.startswith("data: "):
                         try:
@@ -8712,7 +8777,7 @@ class AgentRunner:
             coordinator_emitted_routing_delta = False
             coordinator_emitted_routing_dispatch = False
             async for coordinator_event in self._run_coordinator_routing_stream(
-                session, model_message, pil_images
+                session, model_message, pil_images, **memory_kwargs,
             ):
                 if coordinator_event.get("kind") == "timeline":
                     if coordinator_event.get("event", {}).get("kind") == "routing_delta":
@@ -8746,6 +8811,10 @@ class AgentRunner:
             if route is None:
                 route = {"kind": "invalid", "error": "Coordinator produced no route result"}
 
+            accepted_event = memory_turn.take_event() if memory_turn else None
+            if accepted_event is not None:
+                yield f"data: {json.dumps(accepted_event, ensure_ascii=False)}\n\n"
+
             if (
                 route.get("kind") in {"switch", "final", "invalid"}
                 and self._entry_uses_coordinator_routing(session)
@@ -8777,10 +8846,18 @@ class AgentRunner:
                 yield f"data: {json.dumps(self._make_dispatch_step('running', 'routing', dispatch_message=routing_text, dispatch_kind='routing', display_slot='before_body', dispatch_id=f'dispatch-{session.session_id}-routing'), ensure_ascii=False)}\n\n"
 
             if route["kind"] == "final":
-                self._commit_direct_answer_to_shared_memory(
+                committed = self._commit_direct_answer_to_shared_memory(
                     session, model_message, route["answer"], pil_images,
                     **({"native_turn": route["native_turn"]} if "native_turn" in route else {}),
+                    **memory_kwargs,
                 )
+                if memory_turn is not None and not committed:
+                    yield f"data: {json.dumps({'type': 'aborted', 'session_id': session.session_id})}\n\n"
+                    yield f"data: {json.dumps({'type': 'done', 'session_id': session.session_id})}\n\n"
+                    return
+                accepted_event = memory_turn.take_event() if memory_turn else None
+                if accepted_event is not None:
+                    yield f"data: {json.dumps(accepted_event, ensure_ascii=False)}\n\n"
                 yield f"data: {json.dumps(self._make_dispatch_step('completed', 'direct_answer', dispatch_kind='routing', display_slot='before_body', dispatch_id=f'dispatch-{session.session_id}-routing'), ensure_ascii=False)}\n\n"
                 yield f"data: {json.dumps({'type': 'content', 'content': route['answer']}, ensure_ascii=False)}\n\n"
                 yield f"data: {json.dumps({'type': 'done', 'session_id': session.session_id}, ensure_ascii=False)}\n\n"
@@ -8795,7 +8872,7 @@ class AgentRunner:
 
             if route["kind"] == "passthrough":
                 stream = self._stream_active_agent(
-                    session, model_message, pil_images, enable_thinking
+                    session, model_message, pil_images, enable_thinking, **memory_kwargs,
                 )
                 async for event in stream:
                     if event.startswith("data: "):
@@ -8832,7 +8909,7 @@ class AgentRunner:
             yield f"data: {json.dumps(self._make_dispatch_step('completed', 'handoff', dispatch_target_agent=route['target_agent'], dispatch_kind='routing', display_slot='before_body', dispatch_id=f'dispatch-{session.session_id}-routing'), ensure_ascii=False)}\n\n"
 
             stream = self._stream_active_agent(
-                session, model_message, pil_images, enable_thinking
+                session, model_message, pil_images, enable_thinking, **memory_kwargs,
             )
             async for event in stream:
                 if event.startswith("data: "):
@@ -8985,29 +9062,31 @@ class AgentRunner:
             model_message = prepared_turn.model_user_content
             if session.check_aborted() or run_abort_manager.is_aborted(run_scope_id):
                 return {"session_id": session.session_id, "answer": "", "steps": [], "aborted": True}
-            memory_event = (self._local_memory_retrieved_event(session, prepared_turn)
-                if enable_local_memory else None)
-            if memory_event is not None:
-                self._append_timeline_event(session, memory_event)
+            memory_turn = (self._stage_local_memory_turn(session, run_scope_id, prepared_turn)
+                           if enable_local_memory else None)
+            memory_kwargs = {"memory_turn": memory_turn} if memory_turn is not None else {}
 
             def complete(result):
-                if memory_event is None:
+                if memory_turn is None or not memory_turn.accepted:
                     return result
                 return {**result, "local_memory": {
-                    key: value for key, value in memory_event.items() if key != "kind"}}
+                    key: value for key, value in memory_turn.event.items() if key != "kind"}}
 
             if not self._entry_uses_coordinator_routing(session):
                 return complete(await self._sync_active_agent(
-                    session, model_message, pil_images, enable_thinking
+                    session, model_message, pil_images, enable_thinking, **memory_kwargs,
                 ))
 
-            route = self._run_coordinator_routing_pass(session, model_message, pil_images)
+            route = self._run_coordinator_routing_pass(session, model_message, pil_images, **memory_kwargs)
 
             if route["kind"] == "final":
-                self._commit_direct_answer_to_shared_memory(
+                committed = self._commit_direct_answer_to_shared_memory(
                     session, model_message, route["answer"], pil_images,
                     **({"native_turn": route["native_turn"]} if "native_turn" in route else {}),
+                    **memory_kwargs,
                 )
+                if memory_turn is not None and not committed:
+                    return {"session_id": session.session_id, "answer": "", "steps": [], "aborted": True}
                 return complete({
                     "session_id": session.session_id,
                     "answer": route["answer"],
@@ -9016,8 +9095,11 @@ class AgentRunner:
 
             if route["kind"] == "passthrough":
                 return complete(await self._sync_active_agent(
-                    session, model_message, pil_images, enable_thinking
+                    session, model_message, pil_images, enable_thinking, **memory_kwargs,
                 ))
+
+            if route["kind"] == "aborted":
+                return {"session_id": session.session_id, "answer": "", "steps": [], "aborted": True}
 
             if route["kind"] != "switch":
                 return complete({
@@ -9043,7 +9125,7 @@ class AgentRunner:
             )
 
             return complete(await self._sync_active_agent(
-                session, model_message, pil_images, enable_thinking
+                session, model_message, pil_images, enable_thinking, **memory_kwargs,
             ))
         finally:
             session.finish_run(run_scope_id)

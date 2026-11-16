@@ -204,7 +204,11 @@ def test_valid_empty_chat_stream_keeps_accepted_tail(frames):
     service.chat_stream_async = empty
     app, sid = app_for(memory), "chat-empty-" + uuid4().hex
     with patch("backend.api.chat.get_llm_service", return_value=service), TestClient(app) as client:
-        assert client.post("/v1/chat/completions", json=wire(sid)).status_code == 200
+        response = client.post("/v1/chat/completions", json=wire(sid))
+        assert response.status_code == 200
+        assert response.text.count('"kind": "local_memory_retrieved"') == 1
+        replay = client.get(f"/v1/session/{sid}/events")
+        assert replay.text.count('"kind": "local_memory_retrieved"') == 1
         following = wire(sid, True, False, [
             {"role": "user", "content": RAW, "metadata": {"chat_turn_ref": f"chat:{sid}:1:user"}},
             {"role": "assistant", "content": ""}, {"role": "user", "content": "Next."}])
@@ -389,16 +393,20 @@ def test_preaccept_transport_failure_does_not_commit_memory_tail(stream):
 
 @pytest.mark.parametrize("backend", ["sglang", "vllm"])
 @pytest.mark.parametrize("stream", [False, True])
-def test_real_provider_http_rejection_never_commits_chat_memory(monkeypatch, backend, stream):
+@pytest.mark.parametrize("status", [400, 200])
+def test_real_provider_rejection_never_commits_or_displays_chat_memory(monkeypatch, backend, stream, status):
     from backend.llm_service import LLMService, SGLangProvider, VLLMProvider
     class Rejected:
-        status_code = 400
+        status_code = status
         text = "fixture rejection before inference"
         def __enter__(self): return self
         def __exit__(self, *args): pass
         def read(self): return self.text.encode()
         def json(self): return {"error": {"message": self.text}}
         def close(self): pass
+        def iter_text(self):
+            yield 'data: {"error": {"message": "fixture rejection before inference", "type": "BadRequestError"}}\n\n'
+            yield 'data: [DONE]\n\n'
     class Transport:
         def __init__(self, **kwargs): pass
         def __enter__(self): return self
@@ -418,6 +426,45 @@ def test_real_provider_http_rejection_never_commits_chat_memory(monkeypatch, bac
         record = app.state.chat_session_store.get(sid)
         assert record.local_memory_source_turns() == frozenset()
         assert record.finish_reason == "error"
+        assert '"kind": "local_memory_retrieved"' not in response.text
+        replay = client.get(f"/v1/session/{sid}/events")
+        assert '"kind": "local_memory_retrieved"' not in replay.text
+
+
+@pytest.mark.parametrize("outcome", ["completed", "rejected", "aborted"])
+def test_sessionless_stream_displays_memory_only_after_provider_acceptance(outcome):
+    memory, service = Memory(), Service()
+    payload = wire(None)
+
+    async def provider(**kwargs):
+        assert kwargs["messages"][-1].content == RAW + SUFFIX
+        if outcome == "rejected":
+            yield {"transport_error": "HTTP 400", "content": "Provider error."}
+        elif outcome == "aborted":
+            abort_request(payload["request_id"])
+            yield {"aborted": True}
+        else:
+            yield {"content": "Answer."}
+            yield {"content": "More."}
+
+    service.chat_stream_async = provider
+    with patch("backend.api.chat.get_llm_service", return_value=service), TestClient(app_for(memory)) as client:
+        response = client.post("/v1/chat/completions", json=payload)
+        assert response.status_code == 200
+        assert response.text.count('"kind": "local_memory_retrieved"') == (1 if outcome == "completed" else 0)
+
+
+def test_stream_prompt_diagnostics_do_not_log_user_or_memory_text(caplog):
+    from backend.api.chat import logger
+
+    # The project logger owns its handler; enable propagation for caplog.
+    with patch.object(logger, "propagate", True), caplog.at_level("INFO", logger=logger.name):
+        with patch("backend.api.chat.get_llm_service", return_value=Service()), TestClient(app_for(Memory())) as client:
+            assert client.post("/v1/chat/completions", json=wire(None)).status_code == 200
+
+    assert "role=user" in caplog.text
+    assert RAW not in caplog.text
+    assert QUOTED not in caplog.text
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -520,8 +567,53 @@ def test_auto_compact_retires_bootstrap_projection_before_new_tail_commit():
         record = app.state.chat_session_store.get(sid)
         assert not record.local_memory_bootstrap_snapshot()
         assert record.local_memory_source_turns() == frozenset({2})
-        assert service.calls[-1]["messages"][-1].content == "New question." + SUFFIX
+        after_compact = service.calls[-1]["messages"]
+        assert [message.role for message in after_compact] == ["system", "user", "user"]
+        assert after_compact[0].content == "Pinned system."
+        assert after_compact[-1].content == "New question." + SUFFIX
         assert f'chat:{sid}:2:user' in response.text
+        summary = {"role": "system", "content": "Summary.",
+            "metadata": {"compact_summary": True, "summary_id": "bootstrap-auto-summary"}}
+        following = wire(sid, True, False, [prefix[0], summary,
+            {"role": "user", "content": "New question.", "metadata": {"chat_turn_ref": f"chat:{sid}:2:user"}},
+            {"role": "assistant", "content": "Answer."}, {"role": "user", "content": "Next."}])
+        assert client.post("/v1/chat/completions", json=following).status_code == 200
+        assert service.calls[-1]["messages"][:len(after_compact)] == after_compact
+
+
+def test_auto_compact_registration_failure_rolls_back_summary_before_streaming_new_turn():
+    memory, service = Memory(), Service()
+    app, sid = app_for(memory), "chat-auto-registration-failure-" + uuid4().hex
+    summary_id = "abandoned-auto-summary"
+
+    class Compact:
+        async def run_compact(self, req):
+            yield CompactEvent.started(summary_id, "auto", "chat")
+            yield CompactEvent.completed(summary_id, "Summary.")
+
+    app.state.compact_orchestrator = Compact()
+    with patch("backend.api.chat.get_llm_service", return_value=service), TestClient(app) as client:
+        first = wire(sid)
+        assert client.post("/v1/chat/completions", json=first).status_code == 200
+        record = app.state.chat_session_store.get(sid)
+        anchor = f"chat:{sid}:1:user"
+        later = [first["messages"][0],
+            {"role": "user", "content": RAW, "metadata": {"chat_turn_ref": anchor}},
+            {"role": "assistant", "content": "Answer."}, {"role": "user", "content": "Next."}]
+        payload = {**wire(sid, True, True, later), "chat_history_start_ref": anchor}
+        with (
+            patch("backend.api.chat._should_auto_compact_chat", return_value=True),
+            patch.object(record, "register_local_memory_compaction", return_value=False),
+        ):
+            response = client.post("/v1/chat/completions", json=payload)
+        assert response.status_code == 200
+        assert '"kind": "compact_completed"' not in response.text
+        assert '"kind": "compact_failed"' in response.text
+        assert summary_id in response.text
+        assert [message.content for message in service.calls[-1]["messages"]] == [
+            "Stable system.", RAW + SUFFIX, "Answer.", "Next." + SUFFIX,
+        ]
+        assert record.local_memory_source_turns() == frozenset({1, 2})
 
 
 @pytest.mark.parametrize("outcome", ["rejected", "stopped", "no_match", "unavailable", "off"])

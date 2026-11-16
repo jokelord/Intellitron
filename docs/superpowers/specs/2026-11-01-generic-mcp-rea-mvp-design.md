@@ -603,3 +603,21 @@ selection 的 409/422 沿用现有 `tool_catalog_changed` / `tool_configuration_
 后续版本需要独立决定并验证：搜索召回/排序、inspect-before-call 是否必需、元工具参数校验、调用审计映射、并发限制、schema 版本和缓存边界，以及是否允许已披露工具跨 turn 保留。未在本 MVP 中暗中加入这套协议，也不保证无需新的适配版本即可启用。
 
 对完全披露版本应先测量真实 tokenizer 下的 REA schema token 数、工具选择成功率和首轮延迟；这些测量决定下一版是否值得引入搜索，不能把某厂商的测试收益直接当作本项目收益。
+
+## 附录：REA 环境依赖备忘（2026-11-11）
+
+> **本节是 SPEC 完成后的运维备忘，并非编写原 SPEC / PRD 时提出的用户需求。** 以下是一次本机诊断的结果，不新增实施范围、部署要求或验收门槛。
+
+检查环境为 Jetson Thor（Ubuntu 24.04、Linux ARM64）和 `rea-agents@6.8.0`。使用仓库配置的 Node 26.13.0 和实际 MCP 启动环境，确认 npm、procps `ps` 可用，`tools/list` 返回 229 个工具，`binary_session({})` 能返回身份和可用性诊断。仓库内的主 `SKILL.md` 与安装包一致。以下状态来自本机路径检查、REA `doctor`、MCP 诊断和模块加载检查，未逐项执行对应分析任务。
+
+| 用途 | 本机缺项或待配置事项 |
+|---|---|
+| 静态 APK 类与方法反编译 | 未在 MCP 的 `PATH` 和常见 JDK 目录找到 `java`、`javac`，也未配置 `REA_JADX_MCP_JAR`。该路径需要含 `jdk.compiler` 的完整 ARM64 JDK 17+，以及调用方提供的 `jadx-headless-mcp` **0.7.1** JAR。独立的 JADX CLI、Android SDK 和模拟器无需为此路径另装。[Android 分析说明](https://github.com/morluto/rea/blob/rea-agents-6.8.0/docs/android-analysis.md#supply-tools) |
+| 原生二进制反编译，包括 APK 内的 JNI `.so` | `doctor` 未发现 Ghidra，`GHIDRA_INSTALL_DIR` 未配置。REA 6.8.0 接受 **Ghidra 12.1.x**，需符合该安装版本要求的完整 ARM64 JDK，以及 `linux_arm_64` 原生反编译组件。完整 ARM64 JDK 21 可同时用于该版本线与 JADX。GNU `objdump` 和 GDB 已在 MCP 的 `PATH` 中，Rizin 未找到。Hopper、IDA 和 Kuna 也未在本次诊断中就绪，均为按需选择的其他 provider。[Ghidra 安装说明](https://github.com/morluto/rea/blob/rea-agents-6.8.0/docs/installation.md#ghidra) |
+| Android 资源、真机及 JEB | 未找到 **Apktool**（资源表、字符串和本地化资源）或 **`adb`**（设备日志、截图、APK 拉取等）。JEB 仅用于相应工作流，本次未发现可用的 JEB MCP 服务。 |
+| 动态插桩、终端进程录制 | REA 安装包环境无法解析 **`frida`** Node 模块。`@lydell/node-pty` 的 JS 包存在，但加载时报缺少 **`@lydell/node-pty-linux-arm64`** 原生二进制。两项分别影响 Frida 插桩和终端录制。[进程录制说明](https://github.com/morluto/rea/blob/rea-agents-6.8.0/docs/process-capture.md) |
+| PCAP、固件、WASM、逻辑信号与 mitmproxy 录制 | 未找到 **TShark 4.x** 或 **`capinfos`**、**Binwalk 3.1.x / Unblob 26.6.x**、**WABT 1.0.42**、**`sigrok-cli` 0.7.2**、**`mitmdump`**。各工具按任务选用。固件提取还取决于具体格式所需的解包程序。系统 `prlimit` 已有，普通 HAR 可直接读取。[REA 6.8.0 功能与依赖清单](https://github.com/morluto/rea/blob/rea-agents-6.8.0/README.md#what-you-can-analyze) |
+
+Chromium 和 Playwright Core 已存在。网页原生 JS 模块解析仍需在 REA 启动环境中指定 `REA_BROWSER_EXECUTABLE`，此次未实跑浏览器。REA 6.8.0 的本机诊断将 pwntools 的 ELF 布局与 core dump 工作流、Wakaru 源码恢复和离线 EVM 分析标记为 `unsupported_host`。这些属于当前版本的架构限制。
+
+后续按实际任务补齐对应工具，再用同一 MCP 启动环境检查 `binary_session({})` 的 `tool_availability`，并用小型样本执行目标操作。当前 MCP 启动环境由本仓库的 `mcp.servers[].env` 和受控 `PATH` 决定，交互终端能找到工具仅说明该终端可用。本次诊断未安装软件或更改运行配置。

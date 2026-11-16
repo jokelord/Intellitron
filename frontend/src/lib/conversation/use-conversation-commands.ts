@@ -1,6 +1,6 @@
 'use client';
 
-import {useCallback, useMemo} from 'react';
+import {useCallback, useLayoutEffect, useMemo} from 'react';
 import type React from 'react';
 import {llmClient} from '../api';
 import {SLASH_COMMANDS, detectSlashCommand, filterCommands, isCompleteSlashCommand, mergeSlashCommandState, parseCompactCustomInstruction, type SlashCommand} from '../slash-commands';
@@ -13,13 +13,14 @@ import {insertMessageTemplateIntoInput, sendMessageTemplateThroughExistingPipeli
 import {writeStoredWebUIMessageTemplates, clearStoredWebUIMessageTemplates, writeStoredWebUIMessageTemplateImmediateSend} from '../web-ui-config';
 import type {VoiceInputController} from '../voice-input';
 import type {CycleExecutionStatus} from '../cycle-types';
-import type {ConversationState} from './use-conversation-state';
+import {cancelManualCompact, finishManualCompact, type ConversationState, type ManualCompactRun} from './use-conversation-state';
 import type {ConversationSend} from './use-conversation-voice';
 
 export interface ConversationCommandsOptions {
   state: ConversationState;
   pageMode: 'text' | 'vision';
   busy: boolean;
+  isBusyNow?(): boolean;
   cycleStatus: CycleExecutionStatus;
   send: ConversationSend;
   voiceController: VoiceInputController;
@@ -27,12 +28,26 @@ export interface ConversationCommandsOptions {
   client?: Pick<typeof llmClient, 'runCompact'>;
 }
 
-export function useConversationCommands({state, pageMode, busy, cycleStatus, send,
+const manualProjectionOptions = {deferHistoryMarking: true};
+
+export function useConversationCommands({state, pageMode, busy, isBusyNow, cycleStatus, send,
   voiceController, buildRuntimeTimeContext, client = llmClient}: ConversationCommandsOptions) {
   const {setMessageTemplates, setMessageTemplateStorageError, yamlMessageTemplates,
     setMessageTemplateImmediateSend, setInput, inputRef, slashMenu, setSlashMenu,
     settings, agentToolState, agentSessionId, setMessages, newlyCompactMarkedRef,
-    messagesRef, runtimeContextConfig, runtimeTimeContext, chatSessionId, input, inputMode} = state;
+    messagesRef, runtimeContextConfig, runtimeTimeContext, chatSessionId, input, inputMode,
+    isLoadingRef, isManualCompacting, setIsManualCompacting, manualCompactRef} = state;
+
+  useLayoutEffect(() => {
+    const onPageHide = () => cancelManualCompact({manualCompactRef, setIsManualCompacting, setMessages});
+    window.addEventListener?.('pagehide', onPageHide);
+    return () => {
+      window.removeEventListener?.('pagehide', onPageHide);
+      const run = manualCompactRef.current;
+      manualCompactRef.current = null;
+      run?.controller.abort();
+    };
+  }, [manualCompactRef, setIsManualCompacting, setMessages]);
   const handleMessageTemplatesChange = useCallback((next: string[]) => {
     setMessageTemplates(next);
     if (!writeStoredWebUIMessageTemplates(next)) {
@@ -65,8 +80,9 @@ export function useConversationCommands({state, pageMode, busy, cycleStatus, sen
   }, []);
 
   const handleSendMessageTemplate = useCallback((text: string) => {
+    if (manualCompactRef.current) return;
     void sendMessageTemplateThroughExistingPipeline(text, send);
-  }, [send]);
+  }, [manualCompactRef, send]);
 
   const filteredSlashCommands = useMemo(
     () => filterCommands(slashMenu.query),
@@ -78,7 +94,7 @@ export function useConversationCommands({state, pageMode, busy, cycleStatus, sen
       mode: pageMode,
       agentMode: settings.agentMode,
       cycleRunning: cycleStatus === 'running',
-      isLoading: busy,
+      isLoading: busy || isManualCompacting,
       sessionId: undefined,
       agentSessionId: settings.agentMode ? (agentToolState.pairedSessionId ?? undefined) : agentSessionId,
       llmClient: client,
@@ -87,10 +103,12 @@ export function useConversationCommands({state, pageMode, busy, cycleStatus, sen
     };
     for (const c of SLASH_COMMANDS) m.set(c.name, c.disabledWhen?.(ctx) ?? null);
     return m;
-  }, [pageMode, settings.agentMode, cycleStatus, busy, agentSessionId, agentToolState.pairedSessionId, client, setMessages, setInput]);
+  }, [pageMode, settings.agentMode, cycleStatus, busy, isManualCompacting, agentSessionId, agentToolState.pairedSessionId, client, setMessages, setInput]);
 
   const handleSelectSlashCommand = useCallback(
     async (cmd: SlashCommand, args = '') => {
+      if (manualCompactRef.current || isLoadingRef.current || isBusyNow?.()) return;
+      let run: ManualCompactRun | undefined;
       try {
         const disabled = disabledCommandMap.get(cmd.name);
         if (disabled) {
@@ -108,7 +126,8 @@ export function useConversationCommands({state, pageMode, busy, cycleStatus, sen
               reason: 'invalid_custom_instruction',
             },
             setMessages,
-            newlyCompactMarkedRef
+            newlyCompactMarkedRef,
+            manualProjectionOptions,
           );
           return;
         }
@@ -124,7 +143,8 @@ export function useConversationCommands({state, pageMode, busy, cycleStatus, sen
               reason: 'empty_history',
             },
             setMessages,
-            newlyCompactMarkedRef
+            newlyCompactMarkedRef,
+            manualProjectionOptions,
           );
           return;
         }
@@ -133,6 +153,7 @@ export function useConversationCommands({state, pageMode, busy, cycleStatus, sen
             { kind: 'compact_failed', summaryMessageId: `compact-failed-${Date.now()}`, reason: 'missing_agent_session' },
             setMessages,
             newlyCompactMarkedRef,
+            manualProjectionOptions,
           );
           return;
         }
@@ -151,41 +172,49 @@ export function useConversationCommands({state, pageMode, busy, cycleStatus, sen
             ? (runtimeTimeContext ?? buildRuntimeTimeContext())
             : null,
         });
+        const ownedRun: ManualCompactRun = {controller: new AbortController()};
+        run = ownedRun;
+        manualCompactRef.current = ownedRun;
+        setIsManualCompacting(true);
+        let terminal = false;
         await client.runCompact(body, (ev) => {
+          if (manualCompactRef.current !== ownedRun || terminal) return;
           const projection = projectTimelineEvent(
             ev as Parameters<typeof projectTimelineEvent>[0]
           );
-          if (projection.kind === 'noop') return;
           if (
             projection.kind === 'compact_started' ||
             projection.kind === 'compact_delta' ||
             projection.kind === 'compact_completed' ||
             projection.kind === 'compact_failed'
           ) {
+            if (!projection.summaryMessageId) return;
+            if (projection.kind === 'compact_started') {
+              if (ownedRun.summaryMessageId) return;
+              ownedRun.summaryMessageId = projection.summaryMessageId;
+            } else if (projection.summaryMessageId !== ownedRun.summaryMessageId) {
+              return;
+            }
+            terminal = projection.kind === 'compact_completed' || projection.kind === 'compact_failed';
             applyCompactProjection(
               projection,
               setMessages,
-              newlyCompactMarkedRef
+              newlyCompactMarkedRef,
+              manualProjectionOptions,
             );
           }
-        });
+        }, ownedRun.controller.signal);
       } catch (err) {
+        if (run && manualCompactRef.current !== run) return;
         console.error('[compact] handleSelectSlashCommand crashed:', err);
-        const failedId = `compact-failed-${Date.now()}`;
-        applyCompactProjection(
-          {
-            kind: 'compact_failed',
-            summaryMessageId: failedId,
-            reason: 'crash',
-          },
-          setMessages,
-          newlyCompactMarkedRef
-        );
+      } finally {
+        if (run) finishManualCompact({manualCompactRef, setIsManualCompacting, setMessages}, run);
       }
     },
     [
       disabledCommandMap,
       client,
+      isBusyNow, isLoadingRef, manualCompactRef, setIsManualCompacting,
       setInput, setSlashMenu, setMessages, messagesRef, newlyCompactMarkedRef,
       settings.agentMode,
       settings.systemPrompt,
@@ -200,6 +229,7 @@ export function useConversationCommands({state, pageMode, busy, cycleStatus, sen
 
   const handleSubmit = useCallback(
     () => {
+      if (manualCompactRef.current) return;
       if (voiceController.isVoiceMode && inputMode === 'voice') {
         const transcript = voiceController.state.pendingTranscript.trim();
         if (!transcript) return;
@@ -218,7 +248,7 @@ export function useConversationCommands({state, pageMode, busy, cycleStatus, sen
       }
       send();
     },
-    [handleSelectSlashCommand, send, input, inputMode, voiceController]
+    [handleSelectSlashCommand, manualCompactRef, send, input, inputMode, voiceController]
   );
 
   const handleKeyDown = useCallback(

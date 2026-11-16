@@ -19,6 +19,33 @@ def test_overall_routes_vision_config_through_vision_key():
     assert "vision_automation" not in overall
 
 
+def test_camera_config_is_loaded_from_nested_vision_yaml():
+    config = ConfigLoader(PROJECT_ROOT / "config/config-overall.yaml").load()
+
+    assert config.camera.capture_dimension == 3840
+    assert config.camera.usb_device_open_delay == config.camera.builtin_device_open_delay == 0.1
+    assert config.camera.usb_warmup_frames == config.camera.builtin_warmup_frames == 2
+    assert config.model.camera_max_dimension == 1600
+
+
+def test_camera_nested_fields_override_legacy_dotted_config(tmp_path):
+    vision = tmp_path / "vision.yaml"
+    vision.write_text(
+        "camera:\n  usb:\n    warmup_frames: 0\n  common:\n"
+        "    capture_dimension: 0\n    min_brightness: 5.0\n"
+        "camera.usb:\n  warmup_frames: 9\n  device_open_delay: 0.2\n",
+        encoding="utf-8",
+    )
+    overall = tmp_path / "overall.yaml"
+    overall.write_text(f"vision: {vision}\n", encoding="utf-8")
+
+    camera = ConfigLoader(overall).load().camera
+    assert camera.capture_dimension == 0
+    assert camera.usb_warmup_frames == 0
+    assert camera.usb_device_open_delay == 0.2
+    assert camera.min_brightness == 5.0
+
+
 def test_vision_automation_defaults_are_loaded_from_overall():
     config = ConfigLoader(PROJECT_ROOT / "config/config-overall.yaml").load()
 

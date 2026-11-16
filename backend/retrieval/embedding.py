@@ -51,7 +51,11 @@ class LocalE5Encoder:
         self._torch = torch
         self.tokenizer = AutoTokenizer.from_pretrained(str(path), local_files_only=True, trust_remote_code=False)
         self.model = AutoModel.from_pretrained(str(path), local_files_only=True, trust_remote_code=False).to('cpu').float().eval()
-        identity = {'config': asdict(config), 'artifact_digest': digest, 'pooling': 'masked_mean', 'normalization': 'l2', 'query_prefix': 'query: ', 'passage_prefix': 'passage: '}
+        identity_config = asdict(config)
+        # Keep the preexisting identity of default-batch collections. The actual
+        # batch size only controls how many documents share a forward pass.
+        identity_config['batch_size'] = 8
+        identity = {'config': identity_config, 'artifact_digest': digest, 'pooling': 'masked_mean', 'normalization': 'l2', 'query_prefix': 'query: ', 'passage_prefix': 'passage: '}
         self.fingerprint = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
     def _encode(self, texts, prefix):

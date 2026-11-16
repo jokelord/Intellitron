@@ -2,7 +2,13 @@
 
 import { ChevronDown, ChevronUp, MonitorUp, RefreshCw, Square } from 'lucide-react';
 import type { VisionAutomationServerConfig } from '@/lib/vision-automation/config';
-import type { SourceDescriptor, TickBundle, VisionAutomationPhase } from '@/lib/vision-automation/types';
+import {
+  FRAME_ROTATIONS_DEGREES,
+  type FrameRotationDegrees,
+  type SourceDescriptor,
+  type TickBundle,
+  type VisionAutomationPhase,
+} from '@/lib/vision-automation/types';
 import {
   getVisionAutomationPanelState,
   mergeSourceHealthPresentation,
@@ -27,6 +33,7 @@ export interface VisionAutomationPanelProps {
   config: VisionAutomationServerConfig;
   availableSources: readonly SourceDescriptor[];
   selectedSourceIds: ReadonlySet<string>;
+  sourceRotations: ReadonlyMap<string, FrameRotationDegrees>;
   activeSources: readonly SourceDescriptor[];
   bundles: readonly TickBundle[];
   sourceHealth: readonly VisionAutomationSourceHealth[];
@@ -34,6 +41,7 @@ export interface VisionAutomationPanelProps {
   error?: string | null;
   onCollapsedChange: (collapsed: boolean) => void;
   onSourceSelectionChange: (sourceId: string, selected: boolean) => void;
+  onSourceRotationChange: (sourceId: string, rotation: FrameRotationDegrees) => void;
   onConfigChange: (patch: Partial<VisionAutomationServerConfig>) => void;
   startDisabled: boolean;
   onStart: () => void;
@@ -115,7 +123,7 @@ export default function VisionAutomationPanel(props: VisionAutomationPanelProps)
       </header>
 
       {!props.collapsed && (
-        <div className="space-y-4 border-t border-gray-800 px-4 py-4">
+        <div className="max-h-[25dvh] space-y-4 overflow-y-auto border-t border-gray-800 px-4 py-4">
           <fieldset disabled={panelState.controlsLocked} className="space-y-2 disabled:opacity-60">
             <legend className="text-xs font-medium uppercase tracking-wider text-gray-400">视觉源</legend>
             <button
@@ -127,16 +135,39 @@ export default function VisionAutomationPanel(props: VisionAutomationPanelProps)
               <RefreshCw className="h-3.5 w-3.5" />刷新摄像头
             </button>
             <div className="grid gap-2 sm:grid-cols-2">
-              {props.availableSources.map((source) => (
-                <label key={source.sourceId} className="flex items-center gap-2 rounded-lg border border-gray-800 px-3 py-2 text-sm text-gray-200">
-                  <input
-                    type="checkbox"
-                    checked={props.selectedSourceIds.has(source.sourceId)}
-                    onChange={(event) => props.onSourceSelectionChange(source.sourceId, event.target.checked)}
-                  />
-                  {source.kind === 'display' ? '桌面共享' : source.label}
-                </label>
-              ))}
+              {props.availableSources.map((source) => {
+                const sourceLabel = source.kind === 'display' ? '桌面共享' : source.label;
+                const rotationLabel = source.kind === 'display'
+                  ? `${sourceLabel}逆时针旋转`
+                  : `摄像头 ${source.stableAlias.slice(7)}（${sourceLabel}）逆时针旋转`;
+                return (
+                  <div key={source.sourceId} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-gray-800 px-3 py-2 text-sm text-gray-200">
+                    <label className="flex min-w-0 items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={props.selectedSourceIds.has(source.sourceId)}
+                        onChange={(event) => props.onSourceSelectionChange(source.sourceId, event.target.checked)}
+                      />
+                      <span className="truncate" title={sourceLabel}>{sourceLabel}</span>
+                    </label>
+                    <label className="flex shrink-0 items-center gap-1.5 text-xs text-gray-400">
+                      旋转
+                      <select
+                        aria-label={rotationLabel}
+                        disabled={panelState.controlsLocked}
+                        value={props.sourceRotations.get(source.sourceId) ?? 0}
+                        onChange={(event) => {
+                          const rotation = FRAME_ROTATIONS_DEGREES.find((value) => String(value) === event.currentTarget.value);
+                          if (rotation !== undefined) props.onSourceRotationChange(source.sourceId, rotation);
+                        }}
+                        className="rounded bg-gray-900 px-2 py-1 text-gray-100"
+                      >
+                        {FRAME_ROTATIONS_DEGREES.map((rotation) => <option key={rotation} value={rotation}>{rotation}°</option>)}
+                      </select>
+                    </label>
+                  </div>
+                );
+              })}
             </div>
           </fieldset>
 

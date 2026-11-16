@@ -11,6 +11,7 @@ import io
 import json
 import os
 import re
+import socket
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -162,22 +163,33 @@ def register_request(request_id: str) -> object:
     return registration
 
 
-def abort_request(request_id: str) -> None:
+def abort_request(
+    request_id: str, *, registration: object | None = None,
+    upstream_registration: object | None = None,
+) -> None:
     """Mark a request as aborted and close any blocking upstream stream."""
     with _requests_lock:
+        entry = _active_requests.get(request_id)
+        if registration is not None and (entry is None or entry.get("registration") is not registration):
+            return
         _pending_request_aborts.add(request_id)
-        if request_id in _active_requests:
-            _active_requests[request_id]["aborted"] = True
+        if entry is not None:
+            entry["aborted"] = True
 
     # This is intentionally best-effort: the stream may not have registered
     # yet (for example, a stop can race request creation).
-    _close_upstream_stream(request_id)
+    _close_upstream_stream(request_id, upstream_registration)
 
 
-def is_request_aborted(request_id: str) -> bool:
-    """Check if a request has been aborted."""
+def is_request_aborted(request_id: str, *, registration: object | None = None) -> bool:
+    """Check for cancellation, treating a superseded worker as cancelled."""
     with _requests_lock:
-        return _active_requests.get(request_id, {}).get("aborted", False) or request_id in _pending_request_aborts
+        entry = _active_requests.get(request_id, {})
+        return (
+            (registration is not None and entry.get("registration") is not registration)
+            or entry.get("aborted", False)
+            or request_id in _pending_request_aborts
+        )
 
 
 def unregister_request(request_id: str, registration: object | None = None) -> None:
@@ -198,15 +210,20 @@ def active_request_ids() -> tuple[str, ...]:
 
 
 def register_upstream_stream(
-    request_id: str, backend_name: str, closer: Callable[[], None]
+    request_id: str, backend_name: str, closer: Callable[[], None],
+    *, request_registration: object | None = None,
 ) -> object | None:
     """Register the currently open upstream HTTP stream for cancellation."""
     if not request_id:
         return None
     registration = object()
-    with _upstream_streams_lock:
-        _active_upstream_streams[request_id] = (backend_name, closer, registration)
-    if is_request_aborted(request_id):
+    with _requests_lock:
+        entry = _active_requests.get(request_id, {})
+        if request_registration is not None and entry.get("registration") is not request_registration:
+            return None
+        with _upstream_streams_lock:
+            _active_upstream_streams[request_id] = (backend_name, closer, registration)
+    if is_request_aborted(request_id, registration=request_registration):
         _close_upstream_stream(request_id, registration)
     return registration
 
@@ -267,7 +284,17 @@ def _extract_reasoning_content(message: dict) -> Optional[str]:
     return reasoning
 
 
+def _raise_openai_payload_error(parsed: dict) -> None:
+    error = parsed.get("error")
+    if error is not None:
+        message = error.get("message") if isinstance(error, dict) else error
+        detail = redact_data_urls(message) if isinstance(message, str) and message else "unspecified error"
+        raise RuntimeError(f"Upstream response error: {detail}")
+
+
 def _openai_stream_payload_to_chunk(parsed: dict) -> dict | None:
+    _raise_openai_payload_error(parsed)
+
     choices = parsed.get("choices") or []
     choice = choices[0] if choices else {}
     delta = choice.get("delta", {})
@@ -283,6 +310,8 @@ def _openai_stream_payload_to_chunk(parsed: dict) -> dict | None:
     usage = parsed.get("usage")
     finish_reason = choice.get("finish_reason")
 
+    if finish_reason == "abort":
+        return {"content": None, "reasoning": None, "aborted": True}
     if not (content or reasoning or tool_calls or usage or finish_reason):
         return None
 
@@ -317,6 +346,156 @@ def _stream_termination_chunk(
         "stream_done": done,
         "stream_residual_chars": len(residual),
     }
+
+
+class _OpenAIStreamCancellation:
+    def __init__(self) -> None:
+        self.aborted = threading.Event()
+        self._lock = threading.Lock()
+        self._socket: socket.socket | None = None
+        self._close_response: Callable[[], None] | None = None
+
+    def trace(self, event: str, info: dict) -> None:
+        # HTTPX opens the connection before it waits for response headers.
+        # Capture its socket at connect time so Stop works in that gap too.
+        if event not in {"connection.connect_tcp.complete", "connection.start_tls.complete"}:
+            return
+        connection = info["return_value"].get_extra_info("socket")
+        with self._lock:
+            self._socket = connection
+            if self.aborted.is_set():
+                self._interrupt()
+
+    def bind_response(self, response) -> None:
+        # The response also exposes the stream for transports whose connection
+        # trace does not provide a socket. Retain best-effort close as fallback.
+        network_stream = getattr(response, "extensions", {}).get("network_stream")
+        with self._lock:
+            if network_stream is not None:
+                connection = network_stream.get_extra_info("socket")
+                if connection is not None:
+                    self._socket = connection
+            self._close_response = getattr(response, "close", None)
+            if self.aborted.is_set():
+                self._interrupt()
+
+    def release_response(self) -> None:
+        with self._lock:
+            self._socket = None
+            self._close_response = None
+
+    def cancel(self) -> None:
+        with self._lock:
+            self.aborted.set()
+            self._interrupt()
+
+    def _interrupt(self) -> None:
+        # shutdown wakes a blocked reader. The HTTPX thread owns closing the
+        # response and socket when it unwinds its context managers.
+        if self._socket is not None:
+            try:
+                self._socket.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            else:
+                return
+        if self._close_response is not None:
+            self._close_response()
+
+
+def _iter_openai_compatible_chunks(response, *, backend, request_id, debug, is_aborted):
+    buffer = ""
+    for chunk in response.iter_text():
+        buffer += chunk
+        while "\n" in buffer:
+            if is_aborted():
+                return
+            line, buffer = buffer.split("\n", 1)
+            line = line.strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].lstrip()
+            if data == "[DONE]":
+                yield _stream_termination_chunk(
+                    backend=backend, request_id=request_id, done=True, residual=buffer,
+                )
+                return
+            try:
+                payload = _openai_stream_payload_to_chunk(json.loads(data))
+            except json.JSONDecodeError as exc:
+                debug.inference(f"JSON 解析错误: {exc}, 数据: {redact_data_urls(data)}")
+                continue
+            if payload is not None:
+                yield payload
+                if payload.get("aborted"):
+                    return
+    if not is_aborted():
+        yield _stream_termination_chunk(
+            backend=backend, request_id=request_id, done=False, residual=buffer,
+        )
+
+
+def _stream_openai_compatible(
+    request_data, request_id, request_registration, *,
+    backend, url, timeout, debug, error_prefix, retry_builders,
+) -> Generator[dict, None, None]:
+    import httpx
+
+    cancellation = _OpenAIStreamCancellation()
+    is_aborted = cancellation.aborted.is_set
+    upstream_registration = None
+    extensions = {}
+    if request_id:
+        upstream_registration = register_upstream_stream(
+            request_id, backend, cancellation.cancel, request_registration=request_registration,
+        )
+        if upstream_registration is None:
+            cancellation.cancel()
+        extensions["extensions"] = {"trace": cancellation.trace}
+
+    try:
+        while not is_aborted():
+            try:
+                with httpx.Client(timeout=timeout, trust_env=False) as client:
+                    with client.stream("POST", url, json=request_data, **extensions) as response:
+                        if request_id:
+                            cancellation.bind_response(response)
+                        if response.status_code == 200:
+                            yield from _iter_openai_compatible_chunks(
+                                response, backend=backend, request_id=request_id,
+                                debug=debug, is_aborted=is_aborted,
+                            )
+                            break
+
+                        error_text = _extract_error_text_from_response(response)
+                        if is_aborted():
+                            break
+                        for build_retry in retry_builders:
+                            retry = build_retry(request_data, error_text, lambda data: data)
+                            if retry is not None:
+                                request_data = retry
+                                break
+                        else:
+                            raise RuntimeError(f"{error_prefix}: {response.status_code} - {error_text}")
+            finally:
+                cancellation.release_response()
+    except Exception as exc:
+        if not is_aborted():
+            safe_error = redact_data_urls(exc)
+            debug.inference(f"流式生成异常: {safe_error}")
+            yield {
+                "content": f"\n[流式生成错误] {type(exc).__name__}: {safe_error}\n",
+                "transport_error": f"{type(exc).__name__}: {safe_error}",
+                "reasoning": None,
+            }
+    finally:
+        if upstream_registration is not None:
+            unregister_upstream_stream(request_id, upstream_registration)
+        if request_registration is not None:
+            unregister_request(request_id, request_registration)
+
+    if is_aborted():
+        yield {"content": None, "reasoning": None, "aborted": True}
 
 
 def abort_sglang_all(sglang_url: str) -> bool:
@@ -697,7 +876,7 @@ class SGLangProvider(LLMProviderInterface):
             }
 
         if request_id:
-            request_data["request_id"] = request_id
+            request_data["rid"] = request_id
 
         # 添加转换后的工具
         if converted_tools:
@@ -732,6 +911,7 @@ class SGLangProvider(LLMProviderInterface):
                 )
 
             result = response.json()
+            _raise_openai_payload_error(result)
 
         elapsed = time.perf_counter() - start_time
 
@@ -776,7 +956,14 @@ class SGLangProvider(LLMProviderInterface):
 
         first_chunk_time = None
         upstream_registration = None
+
+        def is_aborted() -> bool:
+            return bool(request_id and is_request_aborted(request_id, registration=request_registration))
+
         try:
+            if is_aborted():
+                yield {"content": None, "reasoning": None, "aborted": True}
+                return
             with httpx.Client(timeout=self._timeout, trust_env=False) as client:
                 request_start = time.perf_counter()
                 with client.stream(
@@ -788,8 +975,12 @@ class SGLangProvider(LLMProviderInterface):
                         upstream_registration = register_upstream_stream(
                             request_id,
                             "sglang",
-                            lambda: response.close(),
+                            response.close,
+                            request_registration=request_registration,
                         )
+                        if upstream_registration is None or is_aborted():
+                            yield {"content": None, "reasoning": None, "aborted": True}
+                            return
                     request_time = time.perf_counter() - request_start
                     self.debug.inference(
                         f"SGLang 请求耗时: {request_time:.2f}s (建立连接)"
@@ -807,7 +998,7 @@ class SGLangProvider(LLMProviderInterface):
                     buffer = ""
                     for chunk in response.iter_text():
                         # Check abort flag before processing each chunk
-                        if request_id and is_request_aborted(request_id):
+                        if is_aborted():
                             self.debug.inference(f"请求 {request_id} 已中止")
                             # Yield abort signal before returning
                             yield {
@@ -829,7 +1020,7 @@ class SGLangProvider(LLMProviderInterface):
 
                                 if data == "[DONE]":
                                     # Check abort before returning
-                                    if request_id and is_request_aborted(request_id):
+                                    if is_aborted():
                                         self.debug.inference(
                                             f"请求 {request_id} 在 [DONE] 处中止"
                                         )
@@ -860,12 +1051,17 @@ class SGLangProvider(LLMProviderInterface):
                                     chunk_payload = _openai_stream_payload_to_chunk(parsed)
                                     if chunk_payload is not None:
                                         yield chunk_payload
+                                        if chunk_payload.get("aborted"):
+                                            return
                                 except json.JSONDecodeError as e:
                                     self.debug.inference(
                                         f"JSON 解析错误: {e}, "
                                         f"数据: {redact_data_urls(data)}"
                                     )
                                     pass
+                    if is_aborted():
+                        yield {"content": None, "reasoning": None, "aborted": True}
+                        return
                     yield _stream_termination_chunk(
                         backend="sglang",
                         request_id=request_id,
@@ -875,15 +1071,18 @@ class SGLangProvider(LLMProviderInterface):
         except Exception as e:
             safe_error = redact_data_urls(e)
             self.debug.inference(f"流式生成异常: {safe_error}")
-            if not (request_id and is_request_aborted(request_id)):
+            if is_aborted():
+                yield {"content": None, "reasoning": None, "aborted": True}
+            else:
                 yield {
                     "content": f"\n[流式生成错误] {type(e).__name__}: {safe_error}\n",
                     "transport_error": f"{type(e).__name__}: {safe_error}",
                     "reasoning": None,
                 }
         finally:
-            if request_id:
+            if upstream_registration is not None:
                 unregister_upstream_stream(request_id, upstream_registration)
+            if request_registration is not None:
                 unregister_request(request_id, request_registration)
 
     def is_loaded(self) -> bool:
@@ -1261,6 +1460,7 @@ class VLLMProvider(LLMProviderInterface):
                 )
 
             result = response.json()
+            _raise_openai_payload_error(result)
 
         elapsed = time.perf_counter() - start_time
 
@@ -1291,104 +1491,13 @@ class VLLMProvider(LLMProviderInterface):
         request_id: Optional[str] = None,
         request_registration: object | None = None,
     ) -> Generator[dict, None, None]:
-        """流式生成，并支持通过 request_id 关闭上游 vLLM 连接。"""
-        import httpx
-        import json
-
-        upstream_registration = None
-        try:
-            with httpx.Client(timeout=self._timeout, trust_env=False) as client:
-                with client.stream(
-                    "POST",
-                    f"{self._api_url}/chat/completions",
-                    json=request_data,
-                ) as response:
-                    if request_id:
-                        upstream_registration = register_upstream_stream(
-                            request_id,
-                            "vllm",
-                            lambda: response.close(),
-                        )
-                    if response.status_code != 200:
-                        error_text = self._extract_error_text(response)
-                        retried = self._maybe_retry_with_capped_max_tokens(
-                            request_data,
-                            error_text,
-                            lambda data: self._stream_generate(
-                                data, request_id, request_registration
-                            ),
-                        )
-                        if retried is not None:
-                            yield from retried
-                            return
-                        retried = self._maybe_retry_with_context_budget(
-                            request_data,
-                            error_text,
-                            lambda data: self._stream_generate(
-                                data, request_id, request_registration
-                            ),
-                        )
-                        if retried is not None:
-                            yield from retried
-                            return
-                        self.debug.inference(
-                            f"vLLM 流式请求失败: {response.status_code} - {error_text}"
-                        )
-                        raise RuntimeError(
-                            f"vLLM 服务响应错误: {response.status_code} - {error_text}"
-                        )
-
-                    buffer = ""
-                    for chunk in response.iter_text():
-                        buffer += chunk
-
-                        # 解析 SSE 数据
-                        while "\n" in buffer:
-                            line, buffer = buffer.split("\n", 1)
-                            line = line.strip()
-
-                            if line.startswith("data:"):
-                                data = line[5:].lstrip()
-
-                                if data == "[DONE]":
-                                    yield _stream_termination_chunk(
-                                        backend="vllm",
-                                        request_id=request_id,
-                                        done=True,
-                                        residual=buffer,
-                                    )
-                                    return
-
-                                try:
-                                    parsed = json.loads(data)
-                                    chunk_payload = _openai_stream_payload_to_chunk(parsed)
-                                    if chunk_payload is not None:
-                                        yield chunk_payload
-                                except json.JSONDecodeError as e:
-                                    self.debug.inference(
-                                        f"JSON 解析错误: {e}, 数据: {redact_data_urls(data)}"
-                                    )
-                                    pass
-                    yield _stream_termination_chunk(
-                        backend="vllm",
-                        request_id=request_id,
-                        done=False,
-                        residual=buffer,
-                    )
-        except Exception as e:
-            if request_id and is_request_aborted(request_id):
-                return
-            safe_error = redact_data_urls(e)
-            self.debug.inference(f"流式生成异常: {safe_error}")
-            yield {
-                "content": f"\n[流式生成错误] {type(e).__name__}: {safe_error}\n",
-                "transport_error": f"{type(e).__name__}: {safe_error}",
-                "reasoning": None,
-            }
-        finally:
-            if request_id:
-                unregister_upstream_stream(request_id, upstream_registration)
-                unregister_request(request_id, request_registration)
+        """Stream vLLM output with targeted cancellation and budget retries."""
+        return _stream_openai_compatible(
+            request_data, request_id, request_registration,
+            backend="vllm", url=f"{self._api_url}/chat/completions",
+            timeout=self._timeout, debug=self.debug, error_prefix="vLLM 服务响应错误",
+            retry_builders=(self._maybe_retry_with_capped_max_tokens, self._maybe_retry_with_context_budget),
+        )
 
     def is_loaded(self) -> bool:
         """检查是否已连接"""
@@ -1654,6 +1763,7 @@ class OpenAICompatibleProxyProvider(LLMProviderInterface):
                 )
 
             result = response.json()
+            _raise_openai_payload_error(result)
 
         elapsed = time.perf_counter() - start_time
 
@@ -1683,87 +1793,13 @@ class OpenAICompatibleProxyProvider(LLMProviderInterface):
         request_id: Optional[str] = None,
         request_registration: object | None = None,
     ) -> Generator[dict, None, None]:
-        """流式生成，并支持通过 request_id 关闭上游连接。"""
-        import httpx
-
-        upstream_registration = None
-        try:
-            with httpx.Client(timeout=self._timeout, trust_env=False) as client:
-                with client.stream(
-                    "POST",
-                    f"{self._api_url}/chat/completions",
-                    json=request_data,
-                ) as response:
-                    if request_id:
-                        upstream_registration = register_upstream_stream(
-                            request_id,
-                            "openai_proxy",
-                            lambda: response.close(),
-                        )
-                    if response.status_code != 200:
-                        error_text = self._extract_error_text(response)
-                        retried = self._maybe_retry_with_context_budget(
-                            request_data,
-                            error_text,
-                            lambda data: self._stream_generate(
-                                data, request_id, request_registration
-                            ),
-                        )
-                        if retried is not None:
-                            yield from retried
-                            return
-                        raise RuntimeError(
-                            f"容器响应错误: {response.status_code} - {error_text}"
-                        )
-
-                    buffer = ""
-                    for chunk in response.iter_text():
-                        buffer += chunk
-
-                        # 解析 SSE 数据
-                        while "\n" in buffer:
-                            line, buffer = buffer.split("\n", 1)
-                            line = line.strip()
-
-                            if line.startswith("data:"):
-                                data = line[5:].lstrip()
-
-                                if data == "[DONE]":
-                                    yield _stream_termination_chunk(
-                                        backend="openai_proxy",
-                                        request_id=request_id,
-                                        done=True,
-                                        residual=buffer,
-                                    )
-                                    return
-
-                                try:
-                                    parsed = json.loads(data)
-                                    chunk_payload = _openai_stream_payload_to_chunk(parsed)
-                                    if chunk_payload is not None:
-                                        yield chunk_payload
-                                except json.JSONDecodeError:
-                                    pass
-                    yield _stream_termination_chunk(
-                        backend="openai_proxy",
-                        request_id=request_id,
-                        done=False,
-                        residual=buffer,
-                    )
-        except Exception as e:
-            if request_id and is_request_aborted(request_id):
-                return
-            safe_error = redact_data_urls(e)
-            self.debug.inference(f"容器流式生成异常: {safe_error}")
-            yield {
-                "content": f"\n[流式生成错误] {type(e).__name__}: {safe_error}\n",
-                "transport_error": f"{type(e).__name__}: {safe_error}",
-                "reasoning": None,
-            }
-        finally:
-            if request_id:
-                unregister_upstream_stream(request_id, upstream_registration)
-                unregister_request(request_id, request_registration)
+        """Stream proxy output with targeted cancellation and budget retries."""
+        return _stream_openai_compatible(
+            request_data, request_id, request_registration,
+            backend="openai_proxy", url=f"{self._api_url}/chat/completions",
+            timeout=self._timeout, debug=self.debug, error_prefix="容器响应错误",
+            retry_builders=(self._maybe_retry_with_context_budget,),
+        )
 
     def is_loaded(self) -> bool:
         """检查是否已连接"""
@@ -2094,6 +2130,10 @@ class LLMService:
                 if item is None:
                     stream_finished = True
                     break
+                if item.get("aborted") or item.get("transport_error"):
+                    stream_finished = True
+                    yield item
+                    break
                 yield item
         except asyncio.CancelledError:
             # FastAPI cancels this async generator when the browser closes the
@@ -2257,7 +2297,7 @@ def abort_sglang_request(sglang_url: str, request_id: str) -> bool:
     try:
         with httpx.Client(timeout=10, trust_env=False) as client:
             response = client.post(
-                f"{sglang_url}/abort_request", json={"request_id": request_id}
+                f"{sglang_url}/abort_request", json={"rid": request_id}
             )
             if response.status_code == 200:
                 logger.info(
@@ -2297,9 +2337,11 @@ def abort_request_by_id(
         bool: True when locally marked aborted; in strict SGLang mode, only
               when the targeted provider abort also succeeds.
     """
-    with _upstream_streams_lock:
-        upstream_entry = _active_upstream_streams.get(request_id)
-        upstream_backend = upstream_entry[0] if upstream_entry is not None else None
+    with _requests_lock:
+        registration = _active_requests.get(request_id, {}).get("registration")
+        with _upstream_streams_lock:
+            upstream_entry = _active_upstream_streams.get(request_id)
+    upstream_backend = upstream_entry[0] if upstream_entry is not None else None
     # vLLM/OpenAI-compatible servers abort when their upstream HTTP stream is
     # closed. They do not expose SGLang's /abort_request endpoint, so avoid a
     # misleading probe to the SGLang port for those requests. The stream may
@@ -2316,11 +2358,13 @@ def abort_request_by_id(
             # marker closes that response immediately when it appears.
             abort_request(request_id)
             abort_sglang_request(sglang_url, request_id)
-            return is_request_aborted(request_id)
+            return True
         if not abort_sglang_request(sglang_url, request_id):
             return False
-        abort_request(request_id)
-        return is_request_aborted(request_id)
+        # The provider's abort terminal can finish and unregister this worker
+        # before its Stop RPC returns. Target the captured generation only.
+        abort_request(request_id, registration=registration, upstream_registration=upstream_entry[2])
+        return True
 
     abort_request(request_id)
     if sglang_url and request_backend not in {"vllm", "openai_proxy"}:
@@ -2328,7 +2372,7 @@ def abort_request_by_id(
         if fallback_to_abort_all and not aborted:
             abort_sglang_all(sglang_url)
 
-    return is_request_aborted(request_id)
+    return True
 
 
 def get_active_backend() -> Optional[str]:

@@ -6,7 +6,6 @@ import base64
 import binascii
 import io
 import re
-import warnings
 from collections.abc import Iterable, Sequence
 from typing import Any
 
@@ -157,7 +156,7 @@ def _validate_image_urls(
     validate_encoded_data_url_budget(encoded_bytes, encoded_limit)
 
     model_config = getattr(config, "model", None)
-    supported_formats = _supported_formats(
+    supported_formats = supported_image_formats(
         getattr(model_config, "supported_formats", None)
     )
     max_image_size = getattr(model_config, "max_image_size", None)
@@ -198,7 +197,7 @@ def _validate_automation_metadata(
         raise VisionRequestValidationError("automation image count mismatch")
 
 
-def _supported_formats(value: Any) -> set[str]:
+def supported_image_formats(value: Any) -> set[str]:
     if not isinstance(value, str) or not value.strip():
         return {"JPEG", "PNG", "GIF", "WEBP"}
     normalized = set()
@@ -236,6 +235,31 @@ def _validate_one_image(
             "malformed Base64 payload",
             image_index=image_index,
         ) from None
+    with decode_image_bytes(
+        image_bytes,
+        image_index=image_index,
+        supported_formats=supported_formats,
+        max_image_size=max_image_size,
+        expected_format=expected_format,
+    ) as image:
+        width, height = image.size
+    if isinstance(max_dimension, int) and max_dimension > 0:
+        if width > max_dimension or height > max_dimension:
+            raise VisionRequestValidationError(
+                "image dimensions exceed limit",
+                image_index=image_index,
+            )
+
+
+def decode_image_bytes(
+    image_bytes: bytes,
+    *,
+    supported_formats: set[str],
+    max_image_size: int | None,
+    expected_format: str | None = None,
+    image_index: int | None = None,
+) -> Image.Image:
+    """Validate the encoded container and return an image with decoded pixels."""
     if isinstance(max_image_size, int) and max_image_size > 0:
         if len(image_bytes) > max_image_size:
             raise VisionRequestValidationError(
@@ -245,16 +269,37 @@ def _validate_one_image(
             )
 
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(io.BytesIO(image_bytes)) as image:
-                detected_format = (image.format or "").upper()
-                width, height = image.size
-                image.verify()
-            # verify() checks container structure but does not decode every
-            # format's pixel data (notably GIF). Reopen and force full decode.
-            with Image.open(io.BytesIO(image_bytes)) as image:
-                image.load()
+        with Image.open(io.BytesIO(image_bytes)) as image:
+            max_pixels = Image.MAX_IMAGE_PIXELS
+            if max_pixels is not None and image.width * image.height > max_pixels:
+                raise VisionRequestValidationError(
+                    "unsafe image dimensions", image_index=image_index
+                )
+            detected_format = (image.format or "").upper()
+            if expected_format is not None and detected_format != expected_format:
+                raise VisionRequestValidationError(
+                    "declared MIME does not match image format",
+                    image_index=image_index,
+                )
+            _validate_container_completeness(
+                image_bytes,
+                expected_format=detected_format,
+                image_index=image_index,
+            )
+            if detected_format not in supported_formats:
+                raise VisionRequestValidationError(
+                    "image format is not enabled",
+                    image_index=image_index,
+                )
+            image.verify()
+        # verify() checks the container. Reopen it and decode the pixels.
+        image = Image.open(io.BytesIO(image_bytes))
+        try:
+            image.load()
+        except Exception:
+            image.close()
+            raise
+        return image
     except (UnidentifiedImageError, OSError, SyntaxError, Image.DecompressionBombError):
         raise VisionRequestValidationError(
             "corrupt or unsafe image payload",
@@ -266,34 +311,12 @@ def _validate_one_image(
             image_index=image_index,
         ) from None
 
-    if detected_format != expected_format:
-        raise VisionRequestValidationError(
-            "declared MIME does not match image format",
-            image_index=image_index,
-        )
-    _validate_container_completeness(
-        image_bytes,
-        expected_format=detected_format,
-        image_index=image_index,
-    )
-    if detected_format not in supported_formats:
-        raise VisionRequestValidationError(
-            "image format is not enabled",
-            image_index=image_index,
-        )
-    if isinstance(max_dimension, int) and max_dimension > 0:
-        if width > max_dimension or height > max_dimension:
-            raise VisionRequestValidationError(
-                "image dimensions exceed limit",
-                image_index=image_index,
-            )
-
 
 def _validate_container_completeness(
     image_bytes: bytes,
     *,
     expected_format: str,
-    image_index: int,
+    image_index: int | None,
 ) -> None:
     complete = True
     if expected_format == "JPEG":

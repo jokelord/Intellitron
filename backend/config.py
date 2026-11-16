@@ -2863,23 +2863,33 @@ class ConfigLoader:
 
     def _parse_camera_config(self) -> CameraConfig:
         """解析摄像头配置（camera 段现位于 config-vision.yaml，与来源文件无关）"""
-        usb = self._data.get("camera", {}).get("usb", {})
-        builtin = self._data.get("camera", {}).get("builtin", {})
-        common = self._data.get("camera", {}).get("common", {})
+        camera = self._data.get("camera")
+        camera = camera if isinstance(camera, dict) else {}
+
+        def number(section, key, default, *, minimum=0):
+            nested = camera.get(section)
+            legacy = self._get(f"camera.{section}", key, default)
+            value = nested.get(key, legacy) if isinstance(nested, dict) else legacy
+            if value is None and key == "capture_dimension":
+                return 0
+            try:
+                parsed = type(default)(value)
+                if not isinstance(value, bool) and math.isfinite(parsed) and parsed >= minimum:
+                    if isinstance(default, float) or float(value) == parsed:
+                        return parsed
+            except (TypeError, ValueError, OverflowError):
+                pass
+            return default
+
+        defaults = CameraConfig()
         return CameraConfig(
-            usb_device_open_delay=self._get_float(
-                "camera.usb", "device_open_delay", 0.5
-            ),
-            usb_warmup_frames=self._get_int("camera.usb", "warmup_frames", 5),
-            builtin_device_open_delay=self._get_float(
-                "camera.builtin", "device_open_delay", 1.0
-            ),
-            builtin_warmup_frames=self._get_int("camera.builtin", "warmup_frames", 8),
-            max_capture_attempts=self._get_int(
-                "camera.common", "max_capture_attempts", 3
-            ),
-            min_brightness=self._get_float("camera.common", "min_brightness", 10.0),
-            capture_dimension=self._get_int("camera.common", "capture_dimension", 1280),
+            usb_device_open_delay=number("usb", "device_open_delay", defaults.usb_device_open_delay),
+            usb_warmup_frames=number("usb", "warmup_frames", defaults.usb_warmup_frames),
+            builtin_device_open_delay=number("builtin", "device_open_delay", defaults.builtin_device_open_delay),
+            builtin_warmup_frames=number("builtin", "warmup_frames", defaults.builtin_warmup_frames),
+            max_capture_attempts=number("common", "max_capture_attempts", defaults.max_capture_attempts, minimum=1),
+            min_brightness=number("common", "min_brightness", defaults.min_brightness),
+            capture_dimension=number("common", "capture_dimension", defaults.capture_dimension),
         )
 
     def _parse_vision_automation_config(self) -> VisionAutomationConfig:

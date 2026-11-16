@@ -79,13 +79,16 @@ export function ConversationMessageList({
                 {message.role === 'user' && message.images && message.images.length > 0 && (
                   <div className="flex gap-2 flex-wrap mb-2">
                     {message.images.map((img, idx) => (
-                      <img
+                      <button
                         key={idx}
-                        src={img}
-                        alt={`图片 ${idx + 1}`}
-                        className="w-16 h-16 object-cover rounded cursor-pointer hover:opacity-80 transition-opacity"
+                        type="button"
+                        aria-label={`查看图片 ${idx + 1}`}
+                        aria-haspopup="dialog"
+                        className="rounded cursor-zoom-in hover:opacity-80 transition-opacity focus-visible:outline focus-visible:outline-2"
                         onClick={() => onOpenImage(img)}
-                      />
+                      >
+                        <img src={img} alt={`图片 ${idx + 1}`} className="w-16 h-16 object-cover rounded" />
+                      </button>
                     ))}
                   </div>
                 )}

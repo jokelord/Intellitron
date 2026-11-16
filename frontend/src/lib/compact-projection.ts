@@ -27,10 +27,8 @@
  * streaming assistant stay unmarked because they belong to the
  * post-boundary context.
  *
- * The manual `/compact` slash-command path omits this hint
- * (preserves the legacy "mark all, append at end" semantics),
- * because the slash command is a standalone user action and has no
- * streaming assistant placeholder to anchor against.
+ * The standalone `/compact` path appends its provisional summary at the
+ * end and marks the source history only after completion.
  */
 import type { MutableRefObject } from "react";
 import type { Message } from "./message-types";
@@ -48,6 +46,8 @@ export interface ApplyCompactProjectionOptions {
    * the compact_summary at the end.
    */
   insertBeforeMessageId?: string;
+  /** Standalone compaction keeps its source messages until a summary commits. */
+  deferHistoryMarking?: boolean;
 }
 
 export type CompactProjection =
@@ -126,6 +126,8 @@ export function applyCompactProjection(
         },
       } as Message;
 
+      if (options?.deferHistoryMarking) return [...prev, compactSummary];
+
       // Build the marked pre-boundary array. Existing
       // compact_summary bubbles are NEVER marked (they are
       // historical boundaries, not the messages being summarized
@@ -174,8 +176,11 @@ export function applyCompactProjection(
     return;
   }
   if (projection.kind === "compact_completed") {
-    setMessages((prev) =>
-      prev.map((m) =>
+    setMessages((prev) => {
+      const boundaryIndex = options?.deferHistoryMarking
+        ? prev.findIndex((message) => message.compactionBoundaryId === projection.summaryMessageId)
+        : -1;
+      return prev.map((m, index) =>
         m.compactionBoundaryId === projection.summaryMessageId
           ? {
               ...m,
@@ -187,13 +192,19 @@ export function applyCompactProjection(
                   ?.summary_tokens,
               },
             }
-          : m
-      )
-    );
+          : index < boundaryIndex && m.bubbleKind !== "compact_summary"
+            ? { ...m, isPreCompact: true }
+            : m
+      );
+    });
     return;
   }
   if (projection.kind === "compact_failed") {
     const failedId = projection.summaryMessageId;
+    if (options?.deferHistoryMarking) {
+      setMessages((prev) => prev.filter((message) => message.compactionBoundaryId !== failedId));
+      return;
+    }
     const rollbackIds = newlyCompactMarkedRef.current;
     setMessages((prev) =>
       prev

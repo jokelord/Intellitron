@@ -163,6 +163,48 @@ test("payload is manual-first, then desktop and camera groups, with bounded conv
   assert.deepEqual(disposed, []);
 });
 
+test("payload reuses captured JPEG bytes at the matching tier and compresses them under byte pressure", async () => {
+  const captured = bundle(0, 0, 12, []);
+  const batch = frozenBatch([{
+    ...captured,
+    frames: captured.frames.map((frame) => ({
+      ...frame,
+      resource: { ...frame.resource, uploadJpeg: { quality: 85, longestEdgePx: 720 } },
+    })),
+  }]);
+  const reencodedTiers: string[] = [];
+  const prepare = (maxEncodedPayloadBytes: number, maxDimensionPx = 1280) => prepareVisionPayload({
+    manualDataUrls: [],
+    batch,
+    userText: "",
+    maxEncodedPayloadBytes,
+    compression: { initialQuality: 85, minimumQuality: 75, maxDimensionPx, minimumDimensionPx: maxDimensionPx || 256 },
+    encodeConcurrency: 2,
+    encodeFrame: async (_frame, tier) => {
+      reencodedTiers.push(`${tier.quality}:${tier.maxDimensionPx}`);
+      return new Blob(["new"], { type: "image/jpeg" });
+    },
+  });
+
+  const unchanged = await prepare(100);
+  assert.deepEqual(reencodedTiers, []);
+  assert.deepEqual(unchanged.images, Array(2).fill("data:image/jpeg;base64,AAAAAAAAAAAAAAAA"));
+
+  const native = await prepare(100, 0);
+  assert.deepEqual(reencodedTiers, []);
+  assert.equal(native.compressionTier.maxDimensionPx, 720);
+  assert.deepEqual(native.images, unchanged.images);
+
+  const compressed = await prepare(60);
+  assert.deepEqual(reencodedTiers.splice(0), ["75:1280", "75:1280"]);
+  assert.equal(compressed.compressionTier.quality, 75);
+  assert.deepEqual(compressed.images, Array(2).fill("data:image/jpeg;base64,bmV3"));
+
+  const resized = await prepare(100, 512);
+  assert.deepEqual(reencodedTiers, ["85:512", "85:512"]);
+  assert.deepEqual(resized.images, Array(2).fill("data:image/jpeg;base64,bmV3"));
+});
+
 test("byte pressure applies one tier to every frame before dropping whole oldest bundles", async () => {
   const disposed: number[] = [];
   const bundles = [

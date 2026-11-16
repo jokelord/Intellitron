@@ -192,7 +192,9 @@ function cycleOccurrenceKey(event: CycleSSEEvent, fallback: string): string {
 export function summarizeCycleProgress(events: CycleSSEEvent[], now = new Date()): CycleProgressSummary {
   const queued = new Set<string>();
   const delivered = new Set<string>();
-  const failed = events.filter((event) => event.type === 'scheduled_message_failed' || event.type === 'step_failed').length;
+  const failedEvents = events.filter((event) => event.type === 'scheduled_message_failed' || event.type === 'step_failed');
+  const failedOccurrences = new Set(failedEvents.filter(event => event.type === 'scheduled_message_failed')
+    .map((event, index) => cycleOccurrenceKey(event, `failed-${index}`)));
   let cumulativeLatenessSeconds = 0;
   let explicitNext: string | undefined;
   const futureCandidates: string[] = [];
@@ -200,7 +202,7 @@ export function summarizeCycleProgress(events: CycleSSEEvent[], now = new Date()
   events.forEach((event, index) => {
     const key = cycleOccurrenceKey(event, `${event.type}:${event.event_sequence ?? index}`);
     if (event.type === 'scheduled_message_queued') queued.add(key);
-    if (event.type === 'step_end' && event.track === 'scheduled' && !delivered.has(key)) {
+    if (event.type === 'step_end' && event.track === 'scheduled' && !delivered.has(key) && !failedOccurrences.has(key)) {
       delivered.add(key);
       if (typeof event.lateness_seconds === 'number' && Number.isFinite(event.lateness_seconds)) {
         cumulativeLatenessSeconds += Math.max(0, event.lateness_seconds);
@@ -223,7 +225,7 @@ export function summarizeCycleProgress(events: CycleSSEEvent[], now = new Date()
     ordinaryCompleted: events.filter((event) => event.type === 'step_end' && event.track !== 'scheduled').length,
     scheduledQueued: queued.size,
     scheduledDelivered: delivered.size,
-    failed,
+    failed: failedEvents.length,
     cumulativeLatenessSeconds,
     nextScheduledFor,
     terminalReason: terminal?.reason ?? terminal?.error,

@@ -100,7 +100,8 @@ export function getVisionAutomationPanelState(input: {
       && !input.cycleRunning
       && input.selectedSourceCount > 0,
     cameraRefreshDisabled: input.armed,
-    showThumbnailMatrix: !input.collapsed && input.bundleCount > 0,
+    // Keep any open preview mounted between capture cycles, when the bundle list is empty.
+    showThumbnailMatrix: !input.collapsed && (input.armed || input.bundleCount > 0),
   };
 }
 
@@ -213,14 +214,15 @@ export function createImagePreviewURLLease(resource: ImageResource): ImagePrevie
   if (resource.disposed || resource.uploadBlob === null) {
     throw new Error("Image preview resource is unavailable");
   }
-  const url = resource.acquireObjectURL("upload");
+  // A frame can leave the sampling buffer while its preview is still open.
+  const url = URL.createObjectURL(resource.uploadBlob);
   let released = false;
   return {
     url,
     release() {
       if (released) return;
       released = true;
-      resource.releaseObjectURL(url);
+      URL.revokeObjectURL(url);
     },
   };
 }

@@ -5,12 +5,14 @@ Tests for backend/cycle/executor.py
 import asyncio
 import json
 import pytest
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
 from backend.cycle.executor import CycleExecutor
-from backend.cycle.models import CycleStepRequest
+from backend.cycle.models import CycleStartRequest, CycleStepRequest, ScheduledMessageRequest
+from backend.llm_service import Message
 from backend.security.path_policy import PathPolicy
 
 
@@ -72,6 +74,128 @@ def executor(mock_agent_runner, mock_camera_service):
         max_depth=5,
         max_duration=3_600,
     )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("share_context", [True, False])
+async def test_cycle_chat_sends_photos_and_uses_cycle_owned_history(mock_camera_service, share_context):
+    prompts = []
+
+    async def stream(messages, **kwargs):
+        prompts.append((messages, kwargs))
+        yield {"content": "picture answer"}
+
+    executor = CycleExecutor(None, mock_camera_service, llm_service=SimpleNamespace(chat_stream_async=stream))
+    steps = [CycleStepRequest(type="message", message="Describe it", photo=[0]),
+             CycleStepRequest(type="message", message="Follow-up")]
+    events = parse_sse_events([chunk async for chunk in executor.start("photos", steps, share_context=share_context)])
+    image = mock_camera_service.capture.return_value[0]["image_base64"]
+    first_turn = Message(role="user", content=[{"type": "text", "text": "Describe it"},
+                                              {"type": "image_url", "image_url": {"url": image}}])
+    assert prompts[0][0] == [first_turn]
+    expected_history = [first_turn, Message(role="assistant", content="picture answer")] if share_context else []
+    assert prompts[1][0] == [*expected_history, Message(role="user", content="Follow-up")]
+    assert prompts[0][1]["request_id"] != prompts[1][1]["request_id"]
+    assert [event["content"] for event in events if event["type"] == "llm_done"] == ["picture answer"] * 2
+    assert executor.registry.resolve("photos").chat_history == []
+
+
+@pytest.mark.anyio
+async def test_cycle_chat_stop_closes_only_its_active_stream(mock_camera_service):
+    started = asyncio.Event()
+    closed = asyncio.Event()
+
+    async def stream(messages, **kwargs):
+        try:
+            started.set()
+            await asyncio.Event().wait()
+            yield {"content": "unreachable"}
+        finally:
+            closed.set()
+
+    executor = CycleExecutor(None, mock_camera_service, llm_service=SimpleNamespace(chat_stream_async=stream))
+    record = executor.ensure_run(CycleStartRequest(cycle_run_id="stop-chat", steps=[
+        CycleStepRequest(type="message", message="Describe it", photo=[0]),
+    ]))
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        assert executor.stop("stop-chat")
+        await asyncio.wait_for(record.producer_task, 1)
+        assert closed.is_set()
+        assert record.status == "stopped"
+        assert record.chat_history == []
+    finally:
+        await executor.shutdown()
+
+
+@pytest.mark.anyio
+async def test_cycle_photo_only_failure_does_not_submit_a_blank_turn(mock_camera_service):
+    mock_camera_service.capture.return_value = [{"camera_index": 0, "error": "cannot open camera"}]
+    service = MagicMock()
+    executor = CycleExecutor(None, mock_camera_service, llm_service=service)
+    steps = [CycleStepRequest(type="message", photo=[0])]
+    events = parse_sse_events([chunk async for chunk in executor.start("failed-photo", steps)])
+    assert any(e["type"] == "photo_captured" and e["error"] == "cannot open camera" for e in events)
+    assert any(e["type"] == "step_failed" for e in events)
+    assert not any(e["type"] == "llm_done" for e in events)
+    service.chat_stream_async.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_scheduled_cycle_chat_sends_camera_only_step(mock_camera_service):
+    now = [datetime(2026, 9, 17, 12, tzinfo=UTC)]
+    prompts = []
+
+    async def stream(messages, **kwargs):
+        prompts.append(messages)
+        yield {"content": "scheduled photo answer"}
+
+    executor = CycleExecutor(None, mock_camera_service, now=lambda: now[0],
+                             llm_service=SimpleNamespace(chat_stream_async=stream))
+    record = executor.ensure_run(CycleStartRequest(cycle_run_id="scheduled-photo", timezone="UTC", steps=[],
+        scheduled_messages=[ScheduledMessageRequest(id="photo", time="12:00:01", recurrence="once", photo=[0])]))
+    now[0] += timedelta(seconds=2)
+    try:
+        await asyncio.wait_for(record.producer_task, 1)
+        events = [entry.payload for _, entry in record.hub.records]
+        assert len(prompts) == 1
+        assert prompts[0][0].content == [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA"}}]
+        assert any(e["type"] == "llm_done" and e["track"] == "scheduled" for e in events)
+    finally:
+        await executor.shutdown()
+
+
+@pytest.mark.anyio
+async def test_cycle_binds_camera_indices_once_before_ordinary_and_scheduled_steps(mock_camera_service):
+    now = [datetime(2026, 9, 17, 12, tzinfo=UTC)]
+    bindings = {0: object(), 1: object()}
+    bind = MagicMock(return_value=bindings)
+
+    async def stream(messages, **kwargs):
+        assert bind.call_count == 1
+        now[0] += timedelta(seconds=2)
+        yield {"content": "photo answer"}
+
+    executor = CycleExecutor(None, mock_camera_service, now=lambda: now[0],
+                             llm_service=SimpleNamespace(chat_stream_async=stream), bind_camera_indices=bind)
+    record = executor.ensure_run(CycleStartRequest(cycle_run_id="bound-cameras", timezone="UTC",
+        steps=[CycleStepRequest(type="cycle", cycle_count=1, cycle_steps=[CycleStepRequest(type="message", photo=[0])])],
+        scheduled_messages=[ScheduledMessageRequest(id="photo", time="12:00:01", recurrence="once", photo=[1])]))
+    try:
+        await asyncio.wait_for(record.producer_task, 1)
+        bind.assert_called_once_with({0, 1})
+        assert [call.args for call in mock_camera_service.capture.call_args_list] == [([0],), ([1],)]
+        assert all(call.kwargs["bindings"] is bindings for call in mock_camera_service.capture.call_args_list)
+    finally:
+        await executor.shutdown()
+
+
+@pytest.mark.parametrize("index", [True, -1, 1.5, "1"])
+def test_cycle_rejects_invalid_camera_indices_on_both_tracks(index):
+    with pytest.raises(ValueError, match="photo"):
+        CycleStepRequest(type="message", message="Describe it", photo=[index])
+    with pytest.raises(ValueError, match="photo"):
+        ScheduledMessageRequest(id="photo", time="12:00:00", recurrence="once", photo=[index])
 
 
 class TestWaitStep:

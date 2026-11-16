@@ -16,7 +16,7 @@ const tick = () => new Promise<void>(resolve => setImmediate(resolve));
 // Mount the actual components, HTTP client and admission store. Only native
 // browser media/canvas/FileReader and the network are substituted. Removing any
 // post-await admission/lifetime check must let a stale draft or request escape.
-async function harness(t: TestContext, camera: boolean, autoStart = true) {
+async function harness(t: TestContext, camera: boolean, autoStart = true, cameraReady = true) {
   const originals = new Map<string, PropertyDescriptor | undefined>();
   const setGlobal = (key: string, value: unknown) => {
     originals.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
@@ -52,12 +52,19 @@ async function harness(t: TestContext, camera: boolean, autoStart = true) {
     if(deferEnumeration){deferEnumeration=false;return new Promise(resolve=>pendingEnumerations.push(resolve));}
     return cameraDevices;
   }}});
-  setGlobal('document', {querySelector:()=>({videoWidth:640,videoHeight:480})});
+  setGlobal('document', {querySelector:()=>({videoWidth:cameraReady?640:0,videoHeight:cameraReady?480:0})});
   setGlobal('window', {isSecureContext:true});
   setGlobal('FileReader', class {
     result = 'data:image/jpeg;base64,ZmFsbGJhY2s=';
     onload?: () => void;
-    readAsDataURL() {fallbackReads++;pendingReaders.push(this);}
+    readAsDataURL(blob: Blob) {
+      fallbackReads++;
+      pendingReaders.push(this);
+      if (!(blob instanceof File)) void blob.arrayBuffer().then(bytes => {
+        this.result = `data:${blob.type};base64,${Buffer.from(bytes).toString('base64')}`;
+        this.onload?.();
+      });
+    }
   });
   setGlobal('fetch', async(input: RequestInfo | URL) => {
     if (String(input).endsWith('/auth/status')) return Response.json({authenticated:authorized,client_ip:'192.168.1.30',method:authorized?'token':null,expires_at:authorized?2000000000:null});
@@ -66,7 +73,7 @@ async function harness(t: TestContext, camera: boolean, autoStart = true) {
     if (requests === 1 || holdNextImage) {holdNextImage=false;return new Promise<Response>(resolve => {imageResolvers.push(resolve);});}
     return Response.json({image:'data:image/jpeg;base64,bmV4dA=='});
   });
-  const methods = ['getContext','toBlob','toDataURL','play'] as const;
+  const methods = ['getContext','toBlob','toDataURL','play','readyState','videoWidth','videoHeight'] as const;
   const originalMethods = methods.map(name=>[name,Object.getOwnPropertyDescriptor(HostElement.prototype,name)] as const);
   HostElement.prototype.getContext = () => ({drawImage() {}});
   HostElement.prototype.toBlob = (callback: (blob: Blob)=>void) => {
@@ -75,6 +82,9 @@ async function harness(t: TestContext, camera: boolean, autoStart = true) {
   };
   HostElement.prototype.toDataURL = () => 'data:image/jpeg;base64,ZmFsbGJhY2s=';
   HostElement.prototype.play = async() => {};
+  HostElement.prototype.readyState = cameraReady ? 2 : 0;
+  HostElement.prototype.videoWidth = cameraReady ? 640 : 0;
+  HostElement.prototype.videoHeight = cameraReady ? 480 : 0;
   t.mock.method(console, 'warn', ()=>{});
   await security.fetchAccessStatus();
   function Uploader() {
@@ -113,7 +123,7 @@ async function harness(t: TestContext, camera: boolean, autoStart = true) {
       else renderer.act(()=>renderer.findOne((node:any)=>node.type==='input' && node.props.type==='file').props.onChange({target:{files:[new File(['one'],'one.jpg'),new File(['two'],'two.jpg')]}}));
       await settle();
     },
-    finish(success=true,index=0) {imageResolvers[index](success?Response.json({image:'data:image/jpeg;base64,b2xk'}):new Response('{}',{status:500}));},
+    finish(success=true,index=0, status=500) {imageResolvers[index](success?Response.json({image:'data:image/jpeg;base64,b2xk'}):Response.json({detail:'图片数据无效'},{status}));},
     finishBlob:()=>finishBlob!(),
     finishRead:()=>pendingReaders[0].onload(),
   };
@@ -134,10 +144,34 @@ test('manual photo canvas conversion invalidated by auth loss never sends the st
   await h.authLossAndRelogin();h.finishBlob();await h.settle();
   assert.equal(h.requests(),0);assert.deepEqual(h.captures,[]);
 });
-test('upload fallback already reading at auth loss cannot append or continue to the next file',async t=>{
-  const h=await harness(t,false);await h.start();h.finish(false);await h.settle();assert.equal(h.fallbackReads(),1);
-  await h.authLossAndRelogin();h.finishRead();await h.settle();
-  assert.deepEqual(h.images(),[]);assert.equal(h.requests(),1);
+test('rejected upload displays the error and retains only valid siblings',async t=>{
+  const h=await harness(t,false);await h.start();h.finish(false,0,400);await h.settle();
+  assert.equal(h.fallbackReads(),0);
+  assert.match(h.renderer.container.children.map(h.renderer.text).join(''), /图片数据无效/);
+  assert.deepEqual(h.images(),['data:image/jpeg;base64,bmV4dA==']);assert.equal(h.requests(),2);
+});
+
+test('shutter is disabled until the camera supplies a decoded video frame',async t=>{
+  const h=await harness(t,true,true,false);
+  const shutter=h.renderer.findOne((node:any)=>node.type==='button'&&node.props.onClick&&node.props.title!=='关闭摄像头'&&node.props.title!=='停止全部视频流并释放浏览器摄像头资源'&&String(node.props.className).includes('bottom-3'));
+  assert.equal(shutter.props.disabled,true);
+  assert.equal(h.requests(),0);
+});
+
+test('camera falls back to its captured JPEG on temporary preprocessing failure',async t=>{
+  const h=await harness(t,true);await h.start();h.finish(false);await h.settle();
+  assert.deepEqual(h.captures,['data:image/jpeg;base64,aW1hZ2U=']);
+});
+
+test('camera unmount releases its lease without stopping automation on the same stream',async t=>{
+  const h=await harness(t,true);
+  const automation=await browserMediaSourceRegistry.acquireCamera({ownerId:'automation',deviceId:'manual-camera'});
+  try {
+    h.renderer.unmount();
+    assert.equal(browserMediaSourceRegistry.getLeasedStream('camera:manual-camera','manual-photo'),null);
+    assert.equal(h.streams[0].stopCount,0);
+  } finally {automation.release();}
+  assert.equal(h.streams[0].stopCount,1);
 });
 for (const camera of [false,true]) test(`${camera?'manual photo':'upload'} ordinary completion still appends media`,async t=>{
   const h=await harness(t,camera);await h.start();h.finish();await h.settle();

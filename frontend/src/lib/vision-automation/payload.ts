@@ -241,6 +241,11 @@ async function encodeBundle(
     return { blob: frame.resource.uploadBlob, source: frame.source, bundle, frame };
   });
   const blobs = await mapConcurrentSafely(inputs, concurrency, async (frame, workerSignal) => {
+    const capture = frame.frame.resource.uploadJpeg;
+    if (capture?.quality === tier.quality && capture.longestEdgePx <= tier.maxDimensionPx
+      && frame.blob.type.toLowerCase() === AUTOMATION_JPEG_MIME) {
+      return frame.blob;
+    }
     const blob = await encoder(frame, tier, workerSignal);
     if (blob.type.toLowerCase() !== AUTOMATION_JPEG_MIME) {
       throw new InvalidJpegOutputError("Automation frame encoder must return a JPEG Blob");
@@ -278,7 +283,14 @@ export async function prepareVisionPayload(
     throw new Error("Manual images exceed the encoded payload budget");
   }
 
-  const tiers = buildCompressionTiers(input.compression);
+  const compression = input.compression;
+  const maxDimensionPx = compression.maxDimensionPx === 0
+    ? Math.max(
+      compression.minimumDimensionPx,
+      ...retained.flatMap((bundle) => bundle.frames.map((frame) => frame.resource.uploadJpeg?.longestEdgePx ?? 0)),
+    )
+    : compression.maxDimensionPx;
+  const tiers = buildCompressionTiers({ ...compression, maxDimensionPx });
   const lockFirstBundle = input.lockFirstBundle ?? false;
   let encodedFrames: EncodedFrame[] = [];
   let selectedTier = tiers.at(-1)!;

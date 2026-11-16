@@ -50,6 +50,11 @@ test("missing localStorage data uses the complete server configuration", () => {
   assert.deepEqual(loaded.config, serverConfig);
 });
 
+test("a zero automation image cap enables native frame dimensions", () => {
+  const loaded = loadVisionAutomationConfig({ ...serverConfig, maxImageDimensionPx: 0 }, null);
+  assert.equal(loaded.config.maxImageDimensionPx, 0);
+});
+
 test("valid local preferences override only browser-controlled fields", () => {
   const local = {
     schemaVersion: VISION_AUTOMATION_CONFIG_SCHEMA_VERSION,

@@ -27,6 +27,175 @@ for(const pageMode of ['text','vision'] as const)for(const agentMode of [false,t
   });
 }
 
+for (const agentMode of [false, true]) test(`Vision ${agentMode ? 'Agent' : 'Chat'} opens and zooms a recovered user image`, async t => {
+  const h = routeHarness(t, 'vision', agentMode, 'vision', {recover: true});
+  await h.settle();
+
+  const image = 'data:image/jpeg;base64,c2FtcGxl';
+  await h.restore({latestAutomationImage: image});
+
+  const {renderer} = h;
+  const {HostElement} = require('./route-renderer.cjs');
+  HostElement.prototype.showModal = function () {};
+  HostElement.prototype.close = function () {};
+  t.after(() => {
+    delete HostElement.prototype.showModal;
+    delete HostElement.prototype.close;
+  });
+  const thumbnail = renderer.findOne((node: any) => node.type === 'button' && node.props['aria-label'] === '查看图片 1');
+  renderer.click(thumbnail);
+  const isPreview = (node: any) => node.props.role === 'dialog' && node.props['aria-label'] === '图片预览';
+  const dialog = renderer.findOne(isPreview);
+  assert.match(renderer.text(dialog), /100%/);
+  assert.equal(renderer.findOne((node: any) => node.type === 'img' && node.props.alt === '图片预览').props.src, image);
+  const click = (label: string) => renderer.click(renderer.findOne((node: any) => node.props['aria-label'] === label));
+  click('放大');
+  assert.match(renderer.text(dialog), /125%/);
+  click('缩小');
+  assert.match(renderer.text(dialog), /100%/);
+  click('关闭图片预览');
+  assert.equal(renderer.findAll(isPreview).length, 0);
+});
+
+for (const boundary of ['Clear', 'mode switch', 'pagehide'] as const) test(`Vision discards pending upload across ${boundary}`, async t => {
+  const h = routeHarness(t, 'vision', false);
+  await h.settle();
+  const originalFetch = globalThis.fetch;
+  let finish!: (response: Response) => void;
+  t.mock.method(globalThis, 'fetch', (input: RequestInfo | URL, init?: RequestInit) =>
+    String(input).endsWith('/process-image-binary')
+      ? new Promise<Response>(resolve => { finish = resolve; })
+      : originalFetch(input, init));
+  const findButton = (label: string) => h.renderer.findOne((node: any) => node.type === 'button' && node.props['aria-label'] === label);
+  h.renderer.click(findButton('展开输入操作'));
+  const picker = h.renderer.findOne((node: any) => node.type === 'input' && node.props.type === 'file');
+  h.renderer.act(() => picker.props.onChange({target: {files: [new File(['synthetic'], 'test.jpg', {type: 'image/jpeg'})]}}));
+  await h.settle();
+  assert.ok(finish);
+  await h.submitKeyboard('Wait for the image');
+  assert.match(h.text(), /正在处理图片/);
+  assert.equal(h.calls.some(call => call.path === '/v1/chat/completions'), false);
+  if (boundary === 'Clear') h.renderer.click(findButton('清空对话'));
+  else if (boundary === 'mode switch') await h.changeMode();
+  else h.pageHide();
+  await h.settle();
+  finish(Response.json({image: 'data:image/jpeg;base64,c2FtcGxl'}));
+  await h.settle();
+  assert.equal(h.renderer.findAll((node: any) => node.type === 'img' && node.props.alt === '待发送图片 1').length, 0);
+  if (boundary !== 'pagehide') {
+    await h.submit('New message after boundary');
+    const sent = h.calls.find(call => ['/v1/agent/chat', '/v1/chat/completions'].includes(call.path));
+    assert.ok(sent);
+    if (boundary === 'Clear') assert.equal(sent.body.messages.at(-1).content, 'New message after boundary');
+    else assert.equal(sent.body.images, undefined);
+  }
+});
+
+test('Vision blocks button and keyboard Send while an attachment is still processing', async t => {
+  const h = routeHarness(t, 'vision', false);
+  await h.settle();
+  const originalFetch = globalThis.fetch;
+  let finish!: (response: Response) => void;
+  t.mock.method(globalThis, 'fetch', (input: RequestInfo | URL, init?: RequestInit) =>
+    String(input).endsWith('/process-image-binary')
+      ? new Promise<Response>(resolve => { finish = resolve; })
+      : originalFetch(input, init));
+  h.renderer.click(h.renderer.findOne((node: any) => node.type === 'button' && node.props['aria-label'] === '展开输入操作'));
+  const picker = h.renderer.findOne((node: any) => node.type === 'input' && node.props.type === 'file');
+  h.renderer.act(() => picker.props.onChange({target: {files: [new File(['synthetic'], 'test.jpg', {type: 'image/jpeg'})]}}));
+  await h.settle();
+  assert.ok(finish);
+  await h.submitKeyboard('Wait for attachment');
+  const isChatRequest = (call: {path: string}) => call.path === '/v1/chat/completions';
+  assert.equal(h.calls.some(isChatRequest), false);
+  assert.equal(h.renderer.findOne((node: any) => node.type === 'button' && node.props['aria-label'] === '发送').props.disabled, true);
+  assert.match(h.text(), /正在处理图片/);
+  const image = 'data:image/jpeg;base64,c2FtcGxl';
+  finish(Response.json({image}));
+  await h.settle();
+  await h.submit('Wait for attachment');
+  const sent = h.calls.find(isChatRequest);
+  assert.ok(sent);
+  const imagePart = sent.body.messages.at(-1).content.find((part: any) => part.type === 'image_url');
+  assert.equal(imagePart.image_url.url, image);
+});
+
+test('Vision rotates only a captured attachment and sends the result after a duplicate neighbor is removed', async t => {
+  const h = routeHarness(t, 'vision', false);
+  await h.settle();
+  const { HostElement } = require('./route-renderer.cjs');
+  const { browserMediaSourceRegistry } = require('../vision-automation/media-source-registry.ts');
+  const original = 'data:image/jpeg;base64,b3JpZ2luYWw=';
+  const rotated = 'data:image/jpeg;base64,cm90YXRlZA==';
+  const originalFetch = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', (request: RequestInfo | URL, init?: RequestInit) => String(request).endsWith('/process-image-binary')
+    ? Promise.resolve(Response.json({ image: original }))
+    : originalFetch(request, init));
+  t.mock.method(navigator.mediaDevices, 'enumerateDevices', async () => [
+    { kind: 'videoinput', deviceId: 'route-camera', label: 'Test camera', groupId: '' },
+  ]);
+  t.mock.method(navigator.mediaDevices, 'getUserMedia', async () => {
+    const stream = { active: true, getTracks: () => [track], getVideoTracks: () => [track] };
+    const track = { stop() { stream.active = false; } };
+    return stream;
+  });
+  const methods = {
+    readyState: 2, videoWidth: 640, videoHeight: 480, play: async () => undefined,
+    getContext: () => ({ drawImage() {}, translate() {}, rotate() {} }),
+    toBlob: (callback: (result: Blob) => void) => callback(new Blob(['jpeg'], { type: 'image/jpeg' })),
+  };
+  Object.assign(HostElement.prototype, methods);
+  let finishDecode!: () => void;
+  const globals = {
+    Image: class {
+      naturalWidth = 640; naturalHeight = 480;
+      decode() { return new Promise<void>((resolve) => { finishDecode = resolve; }); }
+    },
+    FileReader: class {
+      result = rotated;
+      onload?: () => void;
+      readAsDataURL() { this.onload?.(); }
+    },
+  };
+  const previousGlobals = Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const);
+  Object.assign(globalThis, globals);
+  t.after(() => {
+    browserMediaSourceRegistry.releaseOwner('manual-photo');
+    browserMediaSourceRegistry.clearDeviceCache();
+    for (const name of Object.keys(methods)) delete HostElement.prototype[name];
+    for (const [key, value] of previousGlobals) {
+      if (value) Object.defineProperty(globalThis, key, value);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  });
+  const button = (label: string) => h.renderer.findOne((node: any) => node.type === 'button' && node.props['aria-label'] === label);
+  h.renderer.click(button('展开输入操作'));
+  const fileInput = h.renderer.findOne((node: any) => node.type === 'input' && node.props.type === 'file');
+  h.renderer.act(() => fileInput.props.onChange({ target: { files: [new File(['file'], 'still.jpg', { type: 'image/jpeg' })] } }));
+  await h.settle();
+  h.renderer.click(button('手动拍照'));
+  await h.settle();
+  h.renderer.click(h.renderer.findOne((node: any) => node.type === 'button' && h.renderer.text(node) === '开启摄像头'));
+  await h.settle();
+  h.renderer.click(h.renderer.findOne((node: any) => node.type === 'button' && node.props.title === '点击拍照'));
+  await h.settle();
+
+  assert.equal(h.renderer.findAll((node: any) => node.props.title === '逆时针旋转 90°').length, 1);
+  h.renderer.click(button('逆时针旋转图片 2 90°'));
+  assert.equal(button('逆时针旋转图片 2 90°').props.disabled, true);
+  h.renderer.click(button('删除待发送图片 1'));
+  await h.submitKeyboard('Wait for rotated camera photo');
+  assert.equal(h.calls.some(call => call.path === '/v1/chat/completions'), false);
+
+  finishDecode();
+  await h.settle();
+  assert.equal(h.renderer.findOne((node: any) => node.type === 'img' && node.props.alt === '待发送图片 1').props.src, rotated);
+  assert.equal(button('逆时针旋转图片 1 90°').props.disabled, false);
+  await h.submit('Send the rotated camera photo');
+  const sent = h.calls.find(call => call.path === '/v1/chat/completions');
+  assert.equal(sent?.body.messages.at(-1).content.find((part: any) => part.type === 'image_url').image_url.url, rotated);
+});
+
 for(const agentMode of [false,true])test(`direct Vision with text backend keeps ordinary ${agentMode?'Agent':'Chat'} input and has no media controls`,async(t)=>{
   const h=routeHarness(t,'vision',agentMode,'text');await h.settle();
   h.renderer.click(h.renderer.findOne((node:any)=>node.type==='button'&&node.props['aria-label']==='展开输入操作'));

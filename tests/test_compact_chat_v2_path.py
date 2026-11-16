@@ -118,13 +118,13 @@ def test_chat_auto_compact_excludes_current_user_from_compact_body() -> None:
     assert captured_request.get("messages") is None, (
         "CompactRequest.messages should NOT be set in v2 path (deprecated)"
     )
-    # The post-compact chat call receives the new context: summary envelope + current user.
+    # The post-compact call retains the system prefix and replaces the prior turns.
     final_messages = captured_final["messages"]
-    assert len(final_messages) == 2
-    assert final_messages[0].role == "user"
-    assert "cleaned" in final_messages[0].content
+    assert len(final_messages) == 3
+    assert final_messages[0] == Message(role="system", content="SYS from chat")
     assert final_messages[1].role == "user"
-    assert final_messages[1].content == "Q2"
+    assert "cleaned" in final_messages[1].content
+    assert final_messages[2] == Message(role="user", content="Q2")
 
 
 def test_chat_no_auto_compact_unchanged_behavior() -> None:

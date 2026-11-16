@@ -13,6 +13,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from smolagents.memory import TaskStep
+from smolagents.utils import AgentGenerationError
 
 from backend.agent.agent_runner import AgentRunner
 from backend.api.agent import AgentChatRequest, router
@@ -601,6 +602,147 @@ def test_public_memory_showcase_is_frozen_bound_to_raw_user_turn_and_replayable(
         replay_after = client.get(f"/v1/session/{sid}/events")
         assert [p["event"] for p in memory_events(replay_after.text)] == [expected]
         assert len(runner.local_memory_service.calls) == 2
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_public_sync_replay_keeps_only_accepted_memory_on_transport_failure(partial):
+    runner, service = make_runner()
+    sid = str(uuid4())
+    chunks = ([{"content": "Partial answer."}] if partial else []) + [
+        {"transport_error": "upstream disconnected", "content": "Provider error."},
+    ]
+    service.chat.side_effect = lambda **_kwargs: iter(chunks)
+
+    with TestClient(app_for(runner, RequestLifecycleRegistry()), raise_server_exceptions=False) as client:
+        response = client.post("/v1/agent/chat", json={"session_id": sid, "message": RAW,
+            "stream": False, "enable_local_memory": True})
+        assert response.status_code >= 400
+        replay = client.get(f"/v1/session/{sid}/events")
+        assert replay.status_code == 200
+        expected = [{"kind": "local_memory_retrieved", "session_id": sid, "turn_index": 1,
+            "chunks": [{"text": MEMORY_TEXT}]}] if partial else []
+        assert [payload["event"] for payload in memory_events(replay.text)] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("protocol", ["legacy_text", "qwen35-native"])
+@pytest.mark.parametrize("partial", [False, True])
+async def test_agent_retrieved_tail_tracks_provider_acceptance_before_transport_failure(stream, protocol, partial):
+    runner, service = make_runner(protocol=protocol)
+    sid = str(uuid4())
+    await runner.run_sync(sid, "An earlier accepted task.")
+    session = runner.sessions.get(sid)
+    baseline = tuple(session.agent.memory.steps)
+    rejection = {"transport_error": "HTTP 400", "content": "[流式生成错误] HTTP 400", "reasoning": None}
+    chunks = ([{"content": "An unfinished fragment."}] if partial else []) + [rejection]
+    service.chat.side_effect = lambda **_kwargs: iter(chunks)
+
+    if stream:
+        frames = [frame async for frame in runner.run_stream(sid, RAW, enable_local_memory=True)]
+        payloads = [json.loads(frame[6:]) for frame in frames]
+        assert any(payload["type"] == "error" for payload in payloads)
+        assert not any(payload["type"] == "content" for payload in payloads)
+        assert len(memory_events("".join(frames))) == int(partial)
+    else:
+        with pytest.raises(AgentGenerationError):
+            await runner.run_sync(sid, RAW, enable_local_memory=True)
+
+    assert all(actual is before for actual, before in zip(session.agent.memory.steps, baseline, strict=False))
+    assert [step.task for step in session.agent.memory.steps if isinstance(step, TaskStep)] == [
+        "An earlier accepted task.", ENRICHED if partial else RAW,
+    ]
+    assert sum(event.get("kind") == "local_memory_retrieved" for event in session.timeline_events) == int(partial)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("partial", [False, True])
+async def test_stop_during_provider_stream_retains_only_accepted_memory(partial):
+    runner, service = make_runner()
+    sid = str(uuid4())
+    await runner.run_sync(sid, "Earlier task.")
+    session = runner.sessions.get(sid)
+    baseline = tuple(session.agent.memory.steps)
+
+    def response(**kwargs):
+        assert ENRICHED in str(kwargs["messages"][-1].content).replace("\\n", "\n")
+        if partial:
+            yield {"reasoning": "Partial response."}
+        assert runner.abort_session(sid)
+        yield {"aborted": True}
+
+    service.chat.side_effect = response
+    frames = [event async for event in runner.run_stream(sid, RAW, enable_local_memory=True)]
+    await asyncio.wait_for(asyncio.to_thread(session.wait_for_run_scopes, session.capture_active_run_scopes()), 2)
+
+    assert len(memory_events("".join(frames))) == int(partial)
+    assert all(actual is before for actual, before in zip(session.agent.memory.steps, baseline, strict=False))
+    assert [step.task for step in session.agent.memory.steps if isinstance(step, TaskStep)] == [
+        "Earlier task.", ENRICHED if partial else RAW,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_agent_task_log_uses_raw_text_while_the_model_receives_retrieved_memory(capsys):
+    runner, service = make_runner()
+    sid = str(uuid4())
+    await runner.run_sync(sid, "An earlier accepted task.")
+    capsys.readouterr()
+    await runner.run_sync(sid, RAW, enable_local_memory=True)
+    output = capsys.readouterr().out
+    assert RAW in output
+    assert MEMORY_TEXT not in output
+    assert ENRICHED in str(service.chat.call_args.kwargs["messages"][-1].content).replace("\\n", "\n")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol", ["legacy_text", "qwen35-native"])
+@pytest.mark.parametrize("partial", [False, True])
+async def test_routing_transport_failure_freezes_the_task_only_after_a_positive_delta(protocol, partial):
+    runner, service = make_runner("coordinator_1", protocol)
+    sid = str(uuid4())
+    rejection = {"transport_error": "upstream disconnected", "content": "Provider error."}
+    frames = ([{"reasoning": "Some partial reasoning."}] if partial else []) + [rejection]
+    service.chat.side_effect = lambda **_kwargs: iter(frames)
+    events = []
+
+    with pytest.raises(RuntimeError, match="upstream disconnected"):
+        async for event in runner.run_stream(sid, RAW, enable_local_memory=True):
+            events.append(event)
+
+    session = runner.sessions.get(sid)
+    tasks = [step for step in session.agent.memory.steps if isinstance(step, TaskStep)]
+    assert len(tasks) == int(partial)
+    assert len(memory_events("".join(events))) == int(partial)
+    if partial and protocol == "qwen35-native":
+        assert tasks[0].canonical_routing_tail is True
+        assert tasks[0].task == service.chat.call_args.kwargs["messages"][-1].content[-1]["text"]
+    elif partial:
+        assert tasks[0].task == ENRICHED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("partial", [False, True])
+async def test_routing_stop_retains_only_pre_stop_accepted_memory(partial):
+    runner, service = make_runner("coordinator_1", "qwen35-native")
+    sid = str(uuid4())
+
+    def response(**kwargs):
+        if partial:
+            yield {"reasoning": "Partial response."}
+        assert runner.abort_session(sid)
+        yield {"aborted": True}
+
+    service.chat.side_effect = response
+    frames = [event async for event in runner.run_stream(sid, RAW, enable_local_memory=True)]
+    session = runner.sessions.get(sid)
+    await asyncio.wait_for(asyncio.to_thread(session.wait_for_run_scopes, session.capture_active_run_scopes()), 2)
+    tasks = [step for step in session.agent.memory.steps if isinstance(step, TaskStep)]
+    assert len(tasks) == int(partial)
+    assert len(memory_events("".join(frames))) == int(partial)
+    if partial:
+        assert tasks[0].task == service.chat.call_args.kwargs["messages"][-1].content[-1]["text"]
+        assert tasks[0].canonical_routing_tail is True
 
 
 @pytest.mark.asyncio

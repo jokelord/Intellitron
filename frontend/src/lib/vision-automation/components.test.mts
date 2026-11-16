@@ -11,7 +11,8 @@ import {
   mergeSourceHealthPresentation,
   shouldMountAutomationPresentation,
 } from "./ui-contracts.ts";
-import type { ImageResource, SourceDescriptor } from "./types.ts";
+import { OwnedImageResource } from "./image-resources.ts";
+import type { SourceDescriptor } from "./types.ts";
 
 test("upload and concurrent camera commits enforce the manual nine-image cap atomically", () => {
   const uploaded = Array.from({ length: 8 }, (_, index) => `upload-${index}`);
@@ -151,28 +152,19 @@ test("partial source health overlays every active source and keeps explicit fail
   ]);
 });
 
-test("working image preview acquires upload URL and releases it exactly once", () => {
-  const acquiredKinds: string[] = [];
+test("working image preview leases the upload blob independently and revokes the URL exactly once", async (t) => {
   const releasedURLs: string[] = [];
-  const resource: ImageResource = {
-    uploadBlob: new Blob(["jpeg"], { type: "image/jpeg" }),
-    thumbnailBlob: null,
-    disposed: false,
-    acquireObjectURL(kind) {
-      acquiredKinds.push(kind);
-      return "blob:preview";
-    },
-    releaseObjectURL(url) {
-      releasedURLs.push(url);
-      return true;
-    },
-    dispose() { this.disposed = true; },
-  };
+  const revokeObjectURL = URL.revokeObjectURL;
+  t.mock.method(URL, "revokeObjectURL", (url: string) => {
+    releasedURLs.push(url);
+    revokeObjectURL(url);
+  });
+  const resource = new OwnedImageResource(new Blob(["jpeg"], { type: "image/jpeg" }));
   const lease = createImagePreviewURLLease(resource);
-  assert.equal(lease.url, "blob:preview");
-  assert.deepEqual(acquiredKinds, ["upload"]);
+  resource.dispose();
+  assert.equal(await (await fetch(lease.url)).text(), "jpeg");
   lease.release();
   lease.release();
-  assert.deepEqual(releasedURLs, ["blob:preview"]);
-  assert.equal(resource.disposed, false);
+  assert.deepEqual(releasedURLs, [lease.url]);
+  await assert.rejects(fetch(lease.url));
 });

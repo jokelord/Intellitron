@@ -47,6 +47,7 @@ export interface CreateLeasedCaptureSourceOptions {
 }
 
 export interface BrowserFrameCaptureOptions {
+  /** Longest edge in pixels. Zero keeps the source resolution. */
   maxDimensionPx: number;
   thumbnailSizePx: number;
   jpegQuality: number;
@@ -185,14 +186,24 @@ export async function captureBrowserFrame(
     if (video.videoWidth === 0 || video.videoHeight === 0) {
       await waitForVideoFrame(video, context.signal);
     }
-    const scale = Math.min(1, options.maxDimensionPx / Math.max(video.videoWidth, video.videoHeight));
+    const scale = options.maxDimensionPx === 0
+      ? 1
+      : Math.min(1, options.maxDimensionPx / Math.max(video.videoWidth, video.videoHeight));
     const width = Math.max(1, Math.floor(video.videoWidth * scale));
     const height = Math.max(1, Math.floor(video.videoHeight * scale));
+    const rotation = context.descriptor.rotationDegrees ?? 0;
+    const swapsAxes = rotation === 90 || rotation === 270;
     const canvas = document.createElement("canvas");
-    canvas.width = width;
-    canvas.height = height;
+    canvas.width = swapsAxes ? height : width;
+    canvas.height = swapsAxes ? width : height;
     const draw = canvas.getContext("2d");
     if (draw === null) throw new Error("Canvas 2D context is unavailable");
+    if (scale < 1) draw.imageSmoothingQuality = "high";
+    if (rotation !== 0) {
+      draw.translate(canvas.width / 2, canvas.height / 2);
+      draw.rotate(-rotation * Math.PI / 180);
+      draw.translate(-width / 2, -height / 2);
+    }
     draw.drawImage(video, 0, 0, width, height);
     const uploadBlob = await canvasToBlob(canvas, options.jpegQuality / 100, context.signal);
 
@@ -203,7 +214,10 @@ export async function captureBrowserFrame(
     if (thumbnailDraw === null) throw new Error("Thumbnail canvas context is unavailable");
     thumbnailDraw.drawImage(canvas, 0, 0, options.thumbnailSizePx, options.thumbnailSizePx);
     const thumbnailBlob = await canvasToBlob(thumbnail, 0.72, context.signal);
-    return new OwnedImageResource(uploadBlob, thumbnailBlob);
+    return new OwnedImageResource(uploadBlob, thumbnailBlob, undefined, {
+      quality: options.jpegQuality,
+      longestEdgePx: Math.max(width, height),
+    });
   } finally {
     video.pause();
     video.srcObject = null;

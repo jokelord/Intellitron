@@ -13,6 +13,7 @@ import uuid
 import re
 from copy import deepcopy
 from dataclasses import dataclass
+from itertools import takewhile
 from types import SimpleNamespace
 from typing import Any, AsyncGenerator, Dict, List, Optional, Union
 
@@ -48,9 +49,16 @@ from ..vision.contracts import (
     VisionAutomationTransportMetadata,
     fingerprint_request_payload,
 )
+from ..vision.image_processing import (
+    flatten_transparency,
+    orient_image,
+    resize_to_max_dimension,
+)
 from ..vision.validation import (
     VisionRequestValidationError,
+    decode_image_bytes,
     redact_data_urls,
+    supported_image_formats,
     validate_chat_vision_request,
 )
 from ..session_hub_runtime import (
@@ -711,9 +719,6 @@ async def produce_chat_nonstream_session(
             except ChatMemoryAborted:
                 outcome = "aborted"
                 return GenerationResult(text="")
-            event = memory_turn.event()
-            if event is not None:
-                publisher.publish({"type": "timeline_event", "event": event})
         result = await service.chat_async(
             messages=messages,
             max_new_tokens=max_tokens,
@@ -726,7 +731,9 @@ async def produce_chat_nonstream_session(
         if getattr(result, "transport_error", None):
             raise RuntimeError(result.transport_error)
         if memory_turn is not None:
-            memory_turn.commit()
+            event = memory_turn.commit()
+            if event is not None:
+                publisher.publish({"type": "timeline_event", "event": event})
         message_id = prepared_turn.turn_started["event"]["message_id"]
         for reasoning, text in (
             (True, getattr(result, "reasoning_content", None)),
@@ -1331,8 +1338,8 @@ async def _generate_stream_response(
     # pre_compact + compact_summary in the wire metadata, and we MUST
     # drop the marked messages and replace the summary with the
     # envelope before sending to SGLang. The auto-compact branch below
-    # is the only path that overrides this default (it builds a
-    # brand-new [envelope, last] pair from the just-generated summary).
+    # is the only path that overrides this default by replacing prior turns
+    # with the new summary envelope.
     filtered = _prepare_chat_messages_for_llm(messages, original_chat_messages)
     service_config = getattr(service, "config", None)
     max_image_dimension = getattr(
@@ -1349,6 +1356,7 @@ async def _generate_stream_response(
     if raw_request is not None and original_chat_messages is not None:
         prompts_cfg = get_config().agent_prompts.compaction
         if prompts_cfg is not None:
+            summary_id = None
             try:
                 # Threshold check goes through the same code path as agent mode
                 # (`_should_auto_compact_chat` mirrors `_should_auto_compact_session`):
@@ -1392,29 +1400,31 @@ async def _generate_stream_response(
                                 else None
                             ),
                         )
-                        cleaned_text: Optional[str] = None
-                        completed_summary_id = None
+                        completed_event = None
                         memory_bootstrap_snapshot = (memory_turn.record.local_memory_bootstrap_snapshot()
                             if memory_turn is not None and memory_turn.record is not None else {})
                         memory_compact_snapshot = (memory_turn.record.local_memory_source_snapshot()
                             if memory_turn is not None and memory_turn.record is not None else {})
                         async for ev in orchestrator.run_compact(compact_req):
-                            yield f"data: {json.dumps(_event_to_sse_dict(ev), ensure_ascii=False)}\n\n"
+                            summary_id = ev.summary_message_id
                             if ev.kind == CompactEventKind.COMPLETED:
-                                cleaned_text = ev.text
-                                completed_summary_id = ev.summary_message_id
+                                completed_event = ev
+                                continue
+                            yield f"data: {json.dumps(_event_to_sse_dict(ev), ensure_ascii=False)}\n\n"
                             if ev.kind == CompactEventKind.FAILED:
-                                cleaned_text = None
+                                completed_event = None
                                 break
-                        if cleaned_text:
+                        if completed_event is not None and completed_event.text:
                             if memory_turn is not None:
-                                memory_turn.compacted(completed_summary_id, cleaned_text, memory_compact_snapshot, memory_bootstrap_snapshot)
+                                memory_turn.compacted(completed_event.summary_message_id, completed_event.text,
+                                    memory_compact_snapshot, memory_bootstrap_snapshot)
                             envelope_content = (
                                 prompts_cfg.summary_envelope_preface
-                                + cleaned_text
+                                + completed_event.text
                                 + prompts_cfg.summary_envelope_suffix
                             )
-                            new_messages: List[Message] = [Message(role="user", content=envelope_content)]
+                            new_messages = list(takewhile(lambda message: message.role == "system", prepared_messages))
+                            new_messages.append(Message(role="user", content=envelope_content))
                             if current_user_message is not None:
                                 new_messages.append(
                                     Message(
@@ -1426,11 +1436,16 @@ async def _generate_stream_response(
                                 last = prepared_messages[-1]
                                 new_messages.append(Message(role=last.role, content=last.content))
                             final_messages = new_messages
+                        if completed_event is not None:
+                            yield f"data: {json.dumps(_event_to_sse_dict(completed_event), ensure_ascii=False)}\n\n"
             except Exception as exc:
                 logger.warning(
                     "auto-compact skipped due to error: %s",
                     redact_data_urls(exc),
                 )
+                if summary_id is not None:
+                    failed_event = CompactEvent.failed(summary_id, "auto_compact_error")
+                    yield f"data: {json.dumps(_event_to_sse_dict(failed_event), ensure_ascii=False)}\n\n"
 
     if memory_turn is not None:
         try:
@@ -1438,9 +1453,6 @@ async def _generate_stream_response(
         except ChatMemoryAborted:
             yield _ChatStreamTerminal("aborted")
             return
-        memory_event = memory_turn.event()
-        if memory_event is not None:
-            yield f"data: {json.dumps({'type': 'timeline_event', 'event': memory_event}, ensure_ascii=False)}\n\n"
 
     # 发送角色信息（第一个块）
     first_chunk = ChatCompletionChunk(
@@ -1457,25 +1469,15 @@ async def _generate_stream_response(
 
     # 流式生成内容
     try:
-        # Diagnostic: dump the EXACT messages being sent to SGLang so
-        # the user can copy-paste this into a bug report when the chat
-        # template raises "No user query found in messages." or
-        # "System message must be at the beginning." or similar.
+        # Role, size and image counts diagnose template shape without logging prompt text.
         try:
             for i, m in enumerate(final_messages):
                 role = getattr(m, "role", "?")
                 content = getattr(m, "content", None)
                 if isinstance(content, str):
-                    safe_content = redact_data_urls(content)
-                    head = safe_content[:200].replace("\n", "\\n")
-                    tail = (
-                        safe_content[-200:].replace("\n", "\\n")
-                        if len(safe_content) > 200
-                        else ""
-                    )
                     logger.info(
-                        f"[chat] LLM call msg[{i}]: role={role} content_len={len(content)} "
-                        f"head={head!r} tail={tail!r}"
+                        "[chat] LLM call msg[%d]: role=%s content_len=%d",
+                        i, role, len(content),
                     )
                 elif isinstance(content, list):
                     image_count = sum(
@@ -1484,9 +1486,9 @@ async def _generate_stream_response(
                         if isinstance(item, dict) and item.get("type") == "image_url"
                     )
                     text_chars = sum(
-                        len(str(item.get("text", "")))
+                        len(item["text"])
                         for item in content
-                        if isinstance(item, dict) and item.get("type") == "text"
+                        if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str)
                     )
                     logger.info(
                         f"[chat] LLM call msg[{i}]: role={role} content_type=list "
@@ -1503,7 +1505,7 @@ async def _generate_stream_response(
         except Exception as diag_exc:
             logger.warning(
                 "[chat] diagnostic logging failed: %s",
-                redact_data_urls(diag_exc),
+                type(diag_exc).__name__,
             )
         async for chunk_data in service.chat_stream_async(
             messages=final_messages,
@@ -1525,7 +1527,9 @@ async def _generate_stream_response(
             if chunk_data.get("transport_error"):
                 raise RuntimeError(chunk_data["transport_error"])
             if memory_turn is not None:
-                memory_turn.commit()
+                event = memory_turn.commit()
+                if event is not None:
+                    yield f"data: {json.dumps({'type': 'timeline_event', 'event': event}, ensure_ascii=False)}\n\n"
 
             chunk = ChatCompletionChunk(
                 id=response_id,
@@ -1551,7 +1555,9 @@ async def _generate_stream_response(
         )
     else:
         if memory_turn is not None:
-            memory_turn.commit()
+            event = memory_turn.commit()
+            if event is not None:
+                yield f"data: {json.dumps({'type': 'timeline_event', 'event': event}, ensure_ascii=False)}\n\n"
         terminal = "data: [DONE]\n\n"
 
     # 发送结束信号
@@ -1970,26 +1976,17 @@ async def process_image(request: ImageProcessRequest):
 
         # 使用 Pillow 处理图片
         _t_pil_start = _time.perf_counter()
-        img = Image.open(io.BytesIO(image_bytes))
+        with Image.open(io.BytesIO(image_bytes)) as source:
+            img = orient_image(source)
+            if img is source:
+                img = source.copy()
 
         # 获取原始尺寸
         original_width, original_height = img.size
 
         # 计算缩放后的尺寸（保持宽高比）
-        max_dim = request.max_dimension
-        if original_width > max_dim or original_height > max_dim:
-            if original_width > original_height:
-                new_width = max_dim
-                new_height = int(original_height * max_dim / original_width)
-            else:
-                new_height = max_dim
-                new_width = int(original_width * max_dim / original_height)
-
-            # 使用高质量插值进行缩放
-            img = img.resize((new_width, new_height), Image.Resampling.LANCZOS)
-        else:
-            new_width = original_width
-            new_height = original_height
+        img = resize_to_max_dimension(img, request.max_dimension)
+        new_width, new_height = img.size
         _t_pil = _time.perf_counter() - _t_pil_start
 
         debug.api(
@@ -2070,260 +2067,92 @@ async def process_image_binary(
         default="auto", description="输出格式: auto, webp, jpeg, png (auto=智能选择)"
     ),
 ):
-    """
-    处理图片（二进制上传版 v2）—— 针对 VLM TTFT 全链路优化。
-
-    优化点：
-    1. 跳过前端 Base64 编解码（直接接收原始字节）
-    2. 智能缩放：根据 config.ini [model] max_image_dimension 缩放（默认 1280px）
-       → 减少 Qwen3-VL visual token 数 → TTFT 从 100s 降到 ~25s
-    3. 智能格式选择（auto 模式）：
-       - JPEG 输入 → 直接透传原始字节，跳过 PIL 重编码（省 1.4s+）
-       - PNG/其他 → 转 JPEG（最快编码速度）
-    4. 全链路 debug timing 输出
-
-    支持: multipart/form-data，字段名 "file"
-    """
-    from PIL import Image
-    import base64
-    import io as _io
-    import time as _time
-
-    TAG = "[process-image-binary]"
-    _t0 = _time.perf_counter()
-
-    # 从配置读取最大边长（0 或空 = 不缩放）
-    max_dim = config.model.max_image_dimension or 0
-
-    debug.api(
-        f"{TAG} 收到请求: filename={file.filename}, "
-        f"content_type={file.content_type}, format={format}, max_dim={max_dim}"
-    )
-
+    """Process one validated multipart image without a client-side Base64 round trip."""
+    model = get_config().model
+    max_bytes = model.max_image_size or 0
     try:
-        # ── 阶段 1: 读取原始字节 ──
-        _t_read_start = _time.perf_counter()
-        image_bytes = await file.read()
-        original_size = len(image_bytes)
-        _t_read = _time.perf_counter() - _t_read_start
-
-        debug.api(
-            f"{TAG} 读取原始字节: {original_size} bytes ({original_size / 1024:.1f} KB), "
-            f"耗时: {_t_read * 1000:.1f}ms (无 Base64 解码)"
+        image_bytes = await file.read(max_bytes + 1 if max_bytes > 0 else -1)
+        return await asyncio.to_thread(
+            _process_uploaded_image,
+            image_bytes,
+            format,
+            model.max_image_dimension or 0,
+            max_bytes,
+            supported_image_formats(model.supported_formats),
         )
+    except VisionRequestValidationError as error:
+        status = 413 if error.status_code == 413 else 400
+        raise HTTPException(status_code=status, detail=str(error)) from error
+    except (OSError, ValueError, SyntaxError) as error:
+        logger.warning("[process-image-binary] 上传图片转换失败: %s", error)
+        raise HTTPException(status_code=400, detail="图片转换失败") from error
 
-        # ── 阶段 2: PIL 解码 + 获取原始尺寸 ──
-        _t_decode_start = _time.perf_counter()
-        img = Image.open(_io.BytesIO(image_bytes))
-        original_width, original_height = img.size
-        original_format = (img.format or "").lower()  # "jpeg", "png", "webp", ...
-        _t_decode = _time.perf_counter() - _t_decode_start
 
-        debug.api(
-            f"{TAG} PIL 图片解码: {original_width}x{original_height}, "
-            f"mode={img.mode}, format={original_format}, 耗时: {_t_decode * 1000:.1f}ms "
-            f"(lazy decode, 未 load 像素)"
-        )
+def _process_uploaded_image(
+    image_bytes: bytes,
+    requested_format: str,
+    max_dimension: int,
+    max_bytes: int,
+    supported_formats: set[str],
+) -> ImageProcessResponse:
+    import base64
+    import io
 
-        # ── 阶段 3: 判断是否需要缩放 ──
-        need_resize = max_dim > 0 and (
-            original_width > max_dim or original_height > max_dim
-        )
-
-        if need_resize:
-            _t_resize_start = _time.perf_counter()
-            img.load()  # 现在才解码像素
-            # 保持宽高比缩放
-            if original_width > original_height:
-                new_width = max_dim
-                new_height = int(original_height * max_dim / original_width)
-            else:
-                new_height = max_dim
-                new_width = int(original_width * max_dim / original_height)
-            img = img.resize((new_width, new_height), Image.Resampling.LANCZOS)
-            _t_resize = _time.perf_counter() - _t_resize_start
-            resized = True
-
-            debug.api(
-                f"{TAG} 缩放: {original_width}x{original_height} → {new_width}x{new_height} "
-                f"(max_dim={max_dim}), 耗时: {_t_resize * 1000:.1f}ms, "
-                f"像素数: {original_width * original_height} → {new_width * new_height} "
-                f"(减少 {(1 - new_width * new_height / (original_width * original_height)) * 100:.0f}%)"
-            )
+    started = time.perf_counter()
+    with decode_image_bytes(
+        image_bytes, supported_formats=supported_formats, max_image_size=max_bytes
+    ) as source:
+        source_format = source.format
+        original_size = source.size
+        oriented = orient_image(source)
+        requested = requested_format.upper()
+        if requested == "AUTO":
+            output = resize_to_max_dimension(flatten_transparency(oriented), max_dimension)
+            output_format = source_format
+            if output is not source and "JPEG" in supported_formats:
+                output_format = "JPEG"
         else:
-            new_width, new_height = original_width, original_height
-            _t_resize = 0.0
-            resized = False
-            debug.api(
-                f"{TAG} 无需缩放: {original_width}x{original_height} "
-                f"(max_dim={max_dim}, 已在范围内)"
-            )
+            output_format = requested if requested in {"PNG", "WEBP"} else "JPEG"
+            if output_format == "JPEG":
+                oriented = flatten_transparency(oriented)
+            output = resize_to_max_dimension(oriented, max_dimension)
 
-        # ── 阶段 4: 智能格式选择 + 编码 ──
-        _t_encode_start = _time.perf_counter()
-        format_lower = format.lower()
-
-        # auto 模式：选择最快的方案
-        if format_lower == "auto":
-            # RGBA/P 等含透明通道的模式需要特殊处理：SGLang/Qwen3-VL 对 RGBA PNG 将透明区域
-            # 合成为黑色背景，导致模型只看到前景 Logo 而丢失背景内容。必须先合成白色背景再输出。
-            _needs_rgb_convert = img.mode in ("RGBA", "P", "PA", "LA")
-            if not resized and not _needs_rgb_convert:
-                # 无需缩放且格式兼容 → 直接透传原始字节, 零重编码!
-                processed_bytes = image_bytes
-                # 保留原始 MIME 类型
-                _fmt_map = {
-                    "jpeg": "jpeg",
-                    "jpg": "jpeg",
-                    "webp": "webp",
-                    "png": "png",
-                    "gif": "gif",
-                    "bmp": "jpeg",
-                }
-                output_format = _fmt_map.get(original_format, "jpeg")
-                _t_encode = _time.perf_counter() - _t_encode_start
-                debug.api(
-                    f"{TAG} ⚡ 原格式透传 ({original_format}): 跳过 PIL 重编码, 直接使用原始字节 "
-                    f"({original_size} bytes), 耗时: {_t_encode * 1000:.1f}ms (几乎为零!)"
-                )
-            else:
-                # 需要缩放 或 含透明通道 → 转 RGB 后编码为 JPEG
-                img.load()
-                if img.mode == "RGBA":
-                    background = Image.new("RGB", img.size, (255, 255, 255))
-                    background.paste(img, mask=img.split()[3])  # alpha 合成到白色背景
-                    img = background
-                elif img.mode == "LA":
-                    rgba_tmp = img.convert("RGBA")
-                    background = Image.new("RGB", img.size, (255, 255, 255))
-                    background.paste(rgba_tmp, mask=rgba_tmp.split()[3])
-                    img = background
-                elif img.mode in ("P", "PA"):
-                    img = img.convert("RGBA")
-                    background = Image.new("RGB", img.size, (255, 255, 255))
-                    background.paste(img, mask=img.split()[3])
-                    img = background
-                elif img.mode != "RGB":
-                    img = img.convert("RGB")
-                output_buffer = _io.BytesIO()
-                img.save(output_buffer, format="JPEG", quality=85, optimize=False)
-                processed_bytes = output_buffer.getvalue()
-                output_format = "jpeg"
-                _t_encode = _time.perf_counter() - _t_encode_start
-                reason = "含透明通道,已合成白色背景" if _needs_rgb_convert else "缩放后"
-                debug.api(
-                    f"{TAG} JPEG 编码 (auto, {reason}): {len(processed_bytes)} bytes, "
-                    f"耗时: {_t_encode * 1000:.1f}ms"
-                )
-        elif format_lower in ("jpeg", "jpg"):
-            if not resized and original_format in ("jpeg", "jpg"):
-                processed_bytes = image_bytes
-                output_format = "jpeg"
-                _t_encode = _time.perf_counter() - _t_encode_start
-                debug.api(
-                    f"{TAG} ⚡ JPEG 透传: 直接使用原始字节, "
-                    f"耗时: {_t_encode * 1000:.1f}ms"
-                )
-            else:
-                if img.mode in ("RGBA", "P"):
-                    img = img.convert("RGB")
-                output_buffer = _io.BytesIO()
-                img.save(output_buffer, format="JPEG", quality=90, optimize=False)
-                processed_bytes = output_buffer.getvalue()
-                output_format = "jpeg"
-                _t_encode = _time.perf_counter() - _t_encode_start
-                debug.api(
-                    f"{TAG} JPEG 编码: {len(processed_bytes)} bytes, "
-                    f"耗时: {_t_encode * 1000:.1f}ms"
-                )
-        elif format_lower == "webp":
-            if not resized:
-                img.load()
-            output_buffer = _io.BytesIO()
-            img.save(output_buffer, format="WEBP", quality=90, method=4)
-            processed_bytes = output_buffer.getvalue()
-            output_format = "webp"
-            _t_encode = _time.perf_counter() - _t_encode_start
-            debug.api(
-                f"{TAG} WebP 编码: {len(processed_bytes)} bytes, "
-                f"耗时: {_t_encode * 1000:.1f}ms (注意: WebP 编码远慢于 JPEG)"
-            )
-        elif format_lower == "png":
-            if not resized:
-                img.load()
-            output_buffer = _io.BytesIO()
-            img.save(output_buffer, format="PNG", optimize=False)
-            processed_bytes = output_buffer.getvalue()
-            output_format = "png"
-            _t_encode = _time.perf_counter() - _t_encode_start
-            debug.api(
-                f"{TAG} PNG 编码: {len(processed_bytes)} bytes, "
-                f"耗时: {_t_encode * 1000:.1f}ms"
-            )
+        if (
+            output_format == source_format
+            and output is source
+            and (requested == "AUTO" or output_format == "JPEG")
+        ):
+            processed = image_bytes
         else:
-            # 未知格式 fallback 到 JPEG
-            if img.mode in ("RGBA", "P"):
-                img = img.convert("RGB")
-            output_buffer = _io.BytesIO()
-            img.save(output_buffer, format="JPEG", quality=90, optimize=False)
-            processed_bytes = output_buffer.getvalue()
-            output_format = "jpeg"
-            _t_encode = _time.perf_counter() - _t_encode_start
-            debug.api(
-                f"{TAG} JPEG fallback 编码: {len(processed_bytes)} bytes, "
-                f"耗时: {_t_encode * 1000:.1f}ms"
-            )
+            buffer = io.BytesIO()
+            if output_format == "JPEG":
+                if output.mode not in {"RGB", "L", "CMYK"}:
+                    output = output.convert("RGB")
+                output.save(buffer, format=output_format, quality=85 if requested == "AUTO" else 90)
+            elif output_format == "WEBP":
+                output.save(buffer, format=output_format, quality=90, method=4)
+            else:
+                output.save(buffer, format=output_format)
+            processed = buffer.getvalue()
+        width, height = output.size
 
-        # ── 阶段 5: Base64 编码（唯一一次，为 SGLang data URL 服务）──
-        _t_b64_start = _time.perf_counter()
-        processed_b64 = base64.b64encode(processed_bytes).decode("utf-8")
-        mime_type = f"image/{output_format}"
-        processed_image = f"data:{mime_type};base64,{processed_b64}"
-        _t_b64 = _time.perf_counter() - _t_b64_start
-
-        _t_total = _time.perf_counter() - _t0
-
-        debug.api(
-            f"{TAG} Base64 编码(唯一一次): "
-            f"{len(processed_b64)} chars ({len(processed_b64) / 1024:.1f} KB), "
-            f"耗时: {_t_b64 * 1000:.1f}ms"
+    if max_bytes > 0 and len(processed) > max_bytes:
+        raise VisionRequestValidationError(
+            "processed image exceeds per-image size limit", status_code=413
         )
 
-        # ── 总结 ──
-        pixel_reduction = (
-            f", 像素缩减 {(1 - new_width * new_height / (original_width * original_height)) * 100:.0f}%"
-            if resized
-            else ""
-        )
-        debug.api(
-            f"{TAG} ✅ 完成: {original_width}x{original_height} → "
-            f"{new_width}x{new_height} {output_format}, "
-            f"原始 {original_size / 1024:.1f}KB → 处理后 {len(processed_bytes) / 1024:.1f}KB "
-            f"(压缩比 {len(processed_bytes) / original_size * 100:.1f}%{pixel_reduction}), "
-            f"总耗时: {_t_total * 1000:.1f}ms "
-            f"[读取={_t_read * 1000:.1f} + 解码={_t_decode * 1000:.1f} + "
-            f"缩放={_t_resize * 1000:.1f} + 编码={_t_encode * 1000:.1f} + b64={_t_b64 * 1000:.1f}]"
-        )
-
-        return ImageProcessResponse(
-            image=processed_image,
-            width=new_width,
-            height=new_height,
-            original_size=original_size,
-            processed_size=len(processed_bytes),
-            format=output_format,
-        )
-
-    except Exception as e:
-        _t_total = _time.perf_counter() - _t0
-        logger.error(
-            f"{TAG} ❌ 失败: filename={file.filename}, "
-            f"耗时: {_t_total * 1000:.1f}ms, 错误: {type(e).__name__}: {e}",
-            exc_info=True,
-        )
-        debug.api(
-            f"{TAG} ❌ 失败: {type(e).__name__}: {e}, "
-            f"耗时: {_t_total * 1000:.1f}ms — "
-            f"请检查图片文件是否损坏或格式不受支持"
-        )
-        raise HTTPException(status_code=400, detail=f"图片处理失败: {str(e)}")
+    output_format = output_format.lower()
+    payload = base64.b64encode(processed).decode("ascii")
+    debug.api(
+        f"[process-image-binary] {original_size} → {width}x{height} {output_format}, "
+        f"{len(image_bytes)} → {len(processed)} bytes, "
+        f"{(time.perf_counter() - started) * 1000:.1f}ms"
+    )
+    return ImageProcessResponse(
+        image=f"data:image/{output_format};base64,{payload}",
+        width=width,
+        height=height,
+        original_size=len(image_bytes),
+        processed_size=len(processed),
+        format=output_format,
+    )

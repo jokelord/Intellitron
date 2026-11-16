@@ -34,7 +34,7 @@ export function useConversationRecovery(options: ConversationRecoveryOptions) {
       && !s.abortControllerRef.current.signal.aborted;
     // A provisional bookmark is already durable before ordinary POST acceptance.
     // Restore must not replace that owner or an existing recovery subscriber.
-    if (s.isLoadingRef.current || ordinaryTransportActive) return;
+    if (s.manualCompactRef.current || s.isLoadingRef.current || ordinaryTransportActive) return;
     s.setRecoveryError(null);
     s.setAttachedRecoverySessionId(bookmark.sessionId);
     const recoveryRunRef: TextAgentSessionRunRef = {

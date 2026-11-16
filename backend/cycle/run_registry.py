@@ -12,10 +12,14 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 from backend.agent.session_hub import SessionEventRecord
 from backend.session_hub_runtime import SessionHubEntry, subscribe_session_hub
+
+if TYPE_CHECKING:
+    from backend.cycle.camera import CameraIdentity
+    from backend.llm_service import Message
 
 
 class CycleRunConflict(ValueError):
@@ -143,6 +147,8 @@ class CycleRunRecord:
     scheduler_task: asyncio.Task | None = None
     agent_session_ids: set[str] = field(default_factory=set)
     active_agent_session_id: str | None = None
+    chat_history: list[Message] = field(default_factory=list, repr=False)
+    camera_bindings: dict[int, CameraIdentity | None] | None = field(default=None, repr=False)
     schedule: object | None = None
     request: object | None = None
     agent_identity_seed: str = ''

@@ -30,6 +30,201 @@ function fakeStream(id: string) {
   };
 }
 
+function cameraWithControls(
+  capabilities: Record<string, string[]>,
+  baseConstraints: MediaTrackConstraints = {},
+  apply: (constraints: MediaTrackConstraints) => Promise<void> = async () => undefined,
+) {
+  const stream = fakeStream("controlled-camera");
+  const requests: MediaTrackConstraints[] = [];
+  Object.assign(stream.track, {
+    readyState: "live",
+    getCapabilities: () => capabilities,
+    getConstraints: () => baseConstraints,
+    async applyConstraints(constraints: MediaTrackConstraints) {
+      requests.push(constraints);
+      await apply(constraints);
+    },
+  });
+  return { ...stream, requests, getVideoTracks: () => [stream.track] };
+}
+
+test("manual and automation owners share one configured camera and keep its capture constraints", async () => {
+  const base = { deviceId: { exact: "a" }, width: { max: 1920 }, height: { max: 1080 } };
+  const stream = cameraWithControls({
+    focusMode: ["manual", "single-shot", "continuous"],
+    exposureMode: ["manual", "continuous"],
+    whiteBalanceMode: ["manual", "continuous"],
+  }, base);
+  const registry = new MediaSourceRegistry({ getUserMedia: async () => stream as unknown as MediaStream });
+  const options = { deviceId: "a", width: 1920, height: 1080 };
+  const [manual, automation] = await Promise.all([
+    registry.acquireCamera({ ...options, ownerId: "manual" }),
+    registry.acquireCamera({ ...options, ownerId: "automation" }),
+  ]);
+  assert.equal(manual.stream, automation.stream);
+  assert.deepEqual(stream.requests, [
+    { ...base, advanced: [{ focusMode: "continuous" }] },
+    { ...base, advanced: [{ focusMode: "continuous", exposureMode: "continuous" }] },
+    { ...base, advanced: [{ focusMode: "continuous", exposureMode: "continuous", whiteBalanceMode: "continuous" }] },
+  ]);
+  manual.release();
+  automation.release();
+});
+
+test("unsupported and rejected camera modes do not block usable automatic controls", async () => {
+  const stream = cameraWithControls({
+    focusMode: ["none", "manual"],
+    exposureMode: ["manual", "continuous"],
+    whiteBalanceMode: ["manual", "single-shot"],
+  }, {}, async (constraints) => {
+    if (constraints.advanced?.some((part) => "exposureMode" in part)) {
+      throw new DOMException("Exposure mode rejected", "OverconstrainedError");
+    }
+  });
+  const registry = new MediaSourceRegistry({ getUserMedia: async () => stream as unknown as MediaStream });
+  const lease = await registry.acquireCamera({ ownerId: "automation", deviceId: "a" });
+  assert.deepEqual(stream.requests, [
+    { advanced: [{ exposureMode: "continuous" }] },
+    { advanced: [{ whiteBalanceMode: "single-shot" }] },
+  ]);
+  lease.release();
+});
+
+test("camera setup falls back to single-shot when continuous mode does not take effect", async () => {
+  let focusMode = "manual";
+  const stream = cameraWithControls({
+    focusMode: ["manual", "continuous", "single-shot"],
+    exposureMode: ["continuous"],
+  }, {}, async (constraints) => {
+    const requested = constraints.advanced?.[0] as { focusMode?: string };
+    if (requested.focusMode === "single-shot") focusMode = requested.focusMode;
+  });
+  Object.assign(stream.track, { getSettings: () => ({ focusMode }) });
+  const registry = new MediaSourceRegistry({ getUserMedia: async () => stream as unknown as MediaStream });
+  const lease = await registry.acquireCamera({ ownerId: "manual", deviceId: "a" });
+  assert.deepEqual(stream.requests, [
+    { advanced: [{ focusMode: "continuous" }] },
+    { advanced: [{ focusMode: "single-shot" }] },
+    { advanced: [{ focusMode: "single-shot", exposureMode: "continuous" }] },
+  ]);
+  assert.equal(focusMode, "single-shot");
+  lease.release();
+});
+
+test("Chromium's mixed constraints rejection falls back to applying image controls on the opened track", async () => {
+  const base = { deviceId: { exact: "a" }, width: { max: 1280 } };
+  const stream = cameraWithControls({
+    exposureMode: ["continuous"],
+    whiteBalanceMode: ["continuous"],
+  }, base, async (constraints) => {
+    if (constraints.deviceId) {
+      // Older Chromium exposed OverconstrainedError without DOMException inheritance.
+      throw { name: "OverconstrainedError", message: "Mixing ImageCapture and non-ImageCapture constraints is not currently supported" };
+    }
+  });
+  const registry = new MediaSourceRegistry({ getUserMedia: async () => stream as unknown as MediaStream });
+  const lease = await registry.acquireCamera({ ownerId: "manual", deviceId: "a", width: 1280 });
+  assert.deepEqual(stream.requests, [
+    { ...base, advanced: [{ exposureMode: "continuous" }] },
+    { advanced: [{ exposureMode: "continuous" }] },
+    { advanced: [{ exposureMode: "continuous", whiteBalanceMode: "continuous" }] },
+  ]);
+  lease.release();
+});
+
+test("destroying the registry stops a camera while its automatic controls are still settling", async () => {
+  let started!: () => void;
+  const commandStarted = new Promise<void>((resolve) => { started = resolve; });
+  let completeApply!: () => void;
+  const pendingApply = new Promise<void>((resolve) => { completeApply = resolve; });
+  const stream = cameraWithControls({
+    focusMode: ["continuous"],
+    exposureMode: ["continuous"],
+  }, {}, async () => {
+    started();
+    await pendingApply;
+  });
+  const registry = new MediaSourceRegistry({ getUserMedia: async () => stream as unknown as MediaStream });
+  const acquisition = registry.acquireCamera({ ownerId: "manual", deviceId: "a" });
+  const rejected = assert.rejects(acquisition, /generation/);
+  await commandStarted;
+  registry.destroy();
+  assert.equal(stream.track.stopCount, 1);
+  await rejected;
+  completeApply();
+  await Promise.resolve();
+  assert.equal(stream.requests.length, 1);
+});
+
+test("closing the manual preview during camera setup preserves the automation owner", async () => {
+  let started!: () => void;
+  const commandStarted = new Promise<void>((resolve) => { started = resolve; });
+  let completeApply!: () => void;
+  const pendingApply = new Promise<void>((resolve) => { completeApply = resolve; });
+  const stream = cameraWithControls({ focusMode: ["continuous"] }, {}, async () => {
+    started();
+    await pendingApply;
+  });
+  const registry = new MediaSourceRegistry({ getUserMedia: async () => stream as unknown as MediaStream });
+  const manualSignal = new AbortController();
+  const manual = registry.acquireCamera({ ownerId: "manual", deviceId: "a", signal: manualSignal.signal });
+  const cancelled = assert.rejects(manual, /preview closed/);
+  const automation = registry.acquireCamera({ ownerId: "automation", deviceId: "a" });
+  await commandStarted;
+  manualSignal.abort(new DOMException("preview closed", "AbortError"));
+  assert.equal(stream.track.stopCount, 0);
+  completeApply();
+  await cancelled;
+  const automationLease = await automation;
+  assert.equal(registry.getLeasedStream("camera:a", "manual"), null);
+  assert.equal(automationLease.stream, stream);
+  automationLease.release();
+  assert.equal(stream.track.stopCount, 1);
+});
+
+test("camera acquisition prefers the configured resolution within its caps", async () => {
+  const requests: MediaStreamConstraints[] = [];
+  const registry = new MediaSourceRegistry({
+    getUserMedia: async (constraints) => {
+      requests.push(constraints);
+      return fakeStream("camera-1") as unknown as MediaStream;
+    },
+  });
+
+  const lease = await registry.acquireCamera({
+    ownerId: "automation",
+    deviceId: "camera-1",
+    width: 1920,
+    height: 1080,
+  });
+  assert.deepEqual(requests, [{
+    video: {
+      deviceId: { exact: "camera-1" },
+      width: { ideal: 1920, max: 1920 },
+      height: { ideal: 1080, max: 1080 },
+    },
+    audio: false,
+  }]);
+  lease.release();
+});
+
+test("camera acquisition retries the same device when it cannot meet the size caps", async () => {
+  const requests: MediaStreamConstraints[] = [];
+  const stream = fakeStream("camera-a");
+  const registry = new MediaSourceRegistry({
+    getUserMedia: async (constraints) => {
+      requests.push(constraints);
+      if (requests.length === 1) throw new DOMException("unsupported resolution", "OverconstrainedError");
+      return stream as unknown as MediaStream;
+    },
+  });
+  const lease = await registry.acquireCamera({ ownerId: "manual", deviceId: "camera-a", width: 640, height: 640 });
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[1], {video: {deviceId: {exact: "camera-a"}}, audio: false});
+  lease.release();
+});
+
 test("two owners share one camera and only the final release stops its tracks", async () => {
   const stream = fakeStream("camera-1");
   let starts = 0;
@@ -237,6 +432,29 @@ test("a camera refresh quarantines stale enumeration results", async () => {
     deviceId: "fresh",
     label: "Fresh Camera",
   }]);
+});
+
+test('a stale manual lease cannot release the reacquired owner on a shared stream', async () => {
+  const stream = fakeStream('shared');
+  const registry = new MediaSourceRegistry({getUserMedia: async () => stream as unknown as MediaStream});
+  const automation = await registry.acquireCamera({ownerId: 'automation', deviceId: 'shared'});
+  const stale = await registry.acquireCamera({ownerId: 'manual', deviceId: 'shared'});
+  registry.releaseOwner('manual');
+  const fresh = await registry.acquireCamera({ownerId: 'manual', deviceId: 'shared'});
+  stale.release();
+  assert.equal(registry.getLeasedStream('camera:shared', 'manual'), fresh.stream);
+  fresh.release();
+  assert.equal(stream.track.stopCount, 0);
+  automation.release();
+  assert.equal(stream.track.stopCount, 1);
+});
+
+test('discovery lists known cameras even if the default device cannot warm up', async () => {
+  const registry = new MediaSourceRegistry({
+    getUserMedia: async () => { throw new DOMException('default device unavailable', 'NotSupportedError'); },
+    enumerateDevices: async () => [{kind: 'videoinput', deviceId: 'known', label: 'Known camera'} as MediaDeviceInfo],
+  });
+  assert.deepEqual(await registry.enumerateCameraDevices(), [{deviceId: 'known', label: 'Known camera'}]);
 });
 
 test("10,000 display Start and Abort attempts retain no owner attempt metadata", () => {

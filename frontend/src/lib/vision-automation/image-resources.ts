@@ -14,14 +14,21 @@ function defaultObjectUrlApi(): ObjectUrlApi {
 
 export class OwnedImageResource implements ImageResource {
   uploadBlob: Blob | null;
+  readonly uploadJpeg?: ImageResource["uploadJpeg"];
   thumbnailBlob: Blob | null;
   disposed = false;
 
   private readonly objectUrls = new Set<string>();
   private readonly objectUrlApi: ObjectUrlApi;
 
-  constructor(uploadBlob: Blob, thumbnailBlob: Blob | null = null, objectUrlApi?: ObjectUrlApi) {
+  constructor(
+    uploadBlob: Blob,
+    thumbnailBlob: Blob | null = null,
+    objectUrlApi?: ObjectUrlApi,
+    uploadJpeg?: ImageResource["uploadJpeg"],
+  ) {
     this.uploadBlob = uploadBlob;
+    this.uploadJpeg = uploadJpeg;
     this.thumbnailBlob = thumbnailBlob;
     this.objectUrlApi = objectUrlApi ?? defaultObjectUrlApi();
   }

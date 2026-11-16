@@ -74,7 +74,7 @@ test('user display images, historical omission summaries, replay and retrieved m
   const opened: string[] = [];
   const r = createRenderer(h(Component, {...listProps([message('u', 'User text', {role: 'user', images: ['data:image/png;base64,AA'], historicalImageSummaries: [{count: 2, sources: ['manual'], relativeRange: {startSeconds: 1, endSeconds: 2}}], voiceReplay: {url: 'blob:replay', mimeType: 'audio/wav', utteranceId: 'v1'}, localMemories: [{text: 'Retrieved excerpt'}]})]), onOpenImage: (src: string) => opened.push(src)}));
   try {
-    r.click(r.findOne((n: any) => n.type === 'img' && n.props.src === 'data:image/png;base64,AA'));
+    r.click(r.findOne((n: any) => n.type === 'button' && n.props['aria-label'] === '查看图片 1'));
     assert.deepEqual(opened, ['data:image/png;base64,AA']);
     assert.match(text(r), /1\.00\.\.2\.00s/);
     assert.equal(r.findOne((n: any) => n.type === 'audio').props.src, 'blob:replay');
@@ -313,6 +313,33 @@ test('common non-media Cycle editor forwards validated no-photo programs and con
     assert.match(text(r), /Cycle timeline/);
     r.click(button(r, 'Stop'));
     assert.equal(stopped, 1);
+  } finally { r.unmount(); }
+});
+
+test('Cycle progress retains a camera error after the step and run finish', () => {
+  const CycleProgress = require('../CycleProgress.tsx').default;
+  const r = createRenderer(h(CycleProgress, {status: 'completed', events: [
+    {type: 'photo_captured', camera_index: 0, error: 'Device busy'},
+    {type: 'llm_done', content: 'Text answer'},
+    {type: 'cycle_completed'},
+  ]}));
+  try { assert.match(text(r), /摄像头 0：Device busy/); }
+  finally { r.unmount(); }
+});
+
+test('Cycle progress excludes a failed scheduled photo from the sent count', () => {
+  const CycleProgress = require('../CycleProgress.tsx').default;
+  const occurrence = {track: 'scheduled', schedule_id: 'photo', occurrence_index: 1};
+  const r = createRenderer(h(CycleProgress, {status: 'completed', events: [
+    {type: 'scheduled_message_queued', ...occurrence},
+    {type: 'photo_captured', camera_index: 0, error: 'Device busy', ...occurrence},
+    {type: 'scheduled_message_failed', error: 'No available photo', ...occurrence},
+    {type: 'step_end', ...occurrence},
+    {type: 'cycle_completed'},
+  ]}));
+  try {
+    assert.match(text(r), /已排队 1，已发送 0/);
+    assert.match(text(r), /失败：1/);
   } finally { r.unmount(); }
 });
 

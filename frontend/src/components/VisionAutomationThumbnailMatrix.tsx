@@ -1,8 +1,9 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ImageResource, SourceDescriptor, TickBundle } from '@/lib/vision-automation/types';
-import { createImagePreviewURLLease } from '@/lib/vision-automation/ui-contracts';
+import { createImagePreviewURLLease, type ImagePreviewURLLease } from '@/lib/vision-automation/ui-contracts';
+import ImageLightbox from './ImageLightbox';
 
 export interface VisionAutomationThumbnailMatrixProps {
   sources: readonly SourceDescriptor[];
@@ -37,35 +38,10 @@ function Thumbnail({
 }
 
 interface PreviewSelection {
-  resource: ImageResource;
-  source: SourceDescriptor;
-  bundle: TickBundle;
-}
-
-function WorkingImagePreview({ selection, onClose }: { selection: PreviewSelection; onClose: () => void }) {
-  const [url, setUrl] = useState<string | null>(null);
-  useEffect(() => {
-    let lease: ReturnType<typeof createImagePreviewURLLease> | null = null;
-    try {
-      lease = createImagePreviewURLLease(selection.resource);
-      setUrl(lease.url);
-    } catch {
-      setUrl(null);
-    }
-    return () => lease?.release();
-  }, [selection]);
-
-  return (
-    <div role="dialog" aria-modal="true" aria-label="视觉自动化图片预览" className="fixed inset-0 z-[100] flex items-center justify-center bg-black/80 p-4" onClick={onClose}>
-      <div className="max-h-full max-w-full rounded-xl bg-gray-950 p-3" onClick={(event) => event.stopPropagation()}>
-        <div className="mb-2 flex items-center justify-between gap-4 text-xs text-gray-300">
-          <span>{selection.source.stableAlias} · tick {selection.bundle.tickIndex} · {selection.bundle.relativeTimeSeconds.toFixed(2)}s</span>
-          <button type="button" onClick={onClose} className="rounded bg-gray-800 px-2 py-1 text-gray-100">关闭</button>
-        </div>
-        {url ? <img src={url} alt={`${selection.source.stableAlias} 上传图片预览`} className="max-h-[calc(100dvh-6rem)] max-w-[calc(100vw-2rem)] object-contain" /> : <p className="text-sm text-gray-400">预览不可用</p>}
-      </div>
-    </div>
-  );
+  url: string | null;
+  sourceAlias: SourceDescriptor['stableAlias'];
+  tickIndex: number;
+  relativeTimeSeconds: number;
 }
 
 export default function VisionAutomationThumbnailMatrix({
@@ -74,8 +50,29 @@ export default function VisionAutomationThumbnailMatrix({
   onOpenImage,
 }: VisionAutomationThumbnailMatrixProps) {
   const scrollerRef = useRef<HTMLDivElement>(null);
+  const previewLeaseRef = useRef<ImagePreviewURLLease | null>(null);
   const [followLatest, setFollowLatest] = useState(true);
   const [preview, setPreview] = useState<PreviewSelection | null>(null);
+
+  const releasePreview = useCallback(() => {
+    previewLeaseRef.current?.release();
+    previewLeaseRef.current = null;
+  }, []);
+  useEffect(() => releasePreview, [releasePreview]);
+
+  const openPreview = (resource: ImageResource, source: SourceDescriptor, bundle: TickBundle) => {
+    releasePreview();
+    let url: string | null = null;
+    try {
+      const lease = createImagePreviewURLLease(resource);
+      previewLeaseRef.current = lease;
+      url = lease.url;
+    } catch {
+      // The frame may have been disposed between rendering and clicking.
+    }
+    setPreview({ url, sourceAlias: source.stableAlias, tickIndex: bundle.tickIndex, relativeTimeSeconds: bundle.relativeTimeSeconds });
+    onOpenImage?.(resource, source, bundle);
+  };
 
   useEffect(() => {
     const scroller = scrollerRef.current;
@@ -84,48 +81,61 @@ export default function VisionAutomationThumbnailMatrix({
   }, [bundles.length, followLatest]);
 
   return (
-    <div className="space-y-2">
-      {!followLatest && (
-        <button type="button" onClick={() => setFollowLatest(true)} className="text-xs text-blue-300 hover:text-blue-200">
-          回到最新
-        </button>
-      )}
-      <div
-        ref={scrollerRef}
-        className="overflow-x-auto pb-2 touch-pan-x"
-        onScroll={(event) => {
-          const target = event.currentTarget;
-          setFollowLatest(target.scrollWidth - target.clientWidth - target.scrollLeft < 8);
-        }}
-      >
-        <div
-          className="grid min-w-max gap-2"
-          style={{ gridTemplateColumns: `minmax(7rem, auto) repeat(${bundles.length}, 2.5rem)` }}
-        >
-          {sources.map((source) => (
-            <div key={source.sourceId} className="contents">
-              <div className="sticky left-0 z-10 flex items-center bg-gray-950/95 pr-2 text-xs text-gray-300">
-                {source.stableAlias === 'desktop' ? 'Desktop' : `Camera ${source.stableAlias.slice(7)}`}
-              </div>
-              {bundles.map((bundle) => {
-                const frame = bundle.frames.find((item) => item.source.stableAlias === source.stableAlias);
-                return frame ? (
-                  <Thumbnail
-                    key={`${source.sourceId}-${bundle.tickIndex}`}
-                    resource={frame.resource}
-                    label={`${source.stableAlias} ${bundle.relativeTimeSeconds.toFixed(2)}s`}
-                    onOpen={() => {
-                      setPreview({ resource: frame.resource, source, bundle });
-                      onOpenImage?.(frame.resource, source, bundle);
-                    }}
-                  />
-                ) : <div key={`${source.sourceId}-${bundle.tickIndex}`} className="h-10 w-10 rounded-md bg-red-950/40" />;
-              })}
+    <>
+      {bundles.length > 0 && (
+        <div className="space-y-2">
+          {!followLatest && (
+            <button type="button" onClick={() => setFollowLatest(true)} className="text-xs text-blue-300 hover:text-blue-200">
+              回到最新
+            </button>
+          )}
+          <div
+            ref={scrollerRef}
+            className="overflow-x-auto pb-2 touch-pan-x"
+            onScroll={(event) => {
+              const target = event.currentTarget;
+              setFollowLatest(target.scrollWidth - target.clientWidth - target.scrollLeft < 8);
+            }}
+          >
+            <div
+              className="grid min-w-max gap-2"
+              style={{ gridTemplateColumns: `minmax(7rem, auto) repeat(${bundles.length}, 2.5rem)` }}
+            >
+              {sources.map((source) => (
+                <div key={source.sourceId} className="contents">
+                  <div className="sticky left-0 z-10 flex items-center bg-gray-950/95 pr-2 text-xs text-gray-300">
+                    {source.stableAlias === 'desktop' ? 'Desktop' : `Camera ${source.stableAlias.slice(7)}`}
+                  </div>
+                  {bundles.map((bundle) => {
+                    const frame = bundle.frames.find((item) => item.source.stableAlias === source.stableAlias);
+                    return frame ? (
+                      <Thumbnail
+                        key={`${source.sourceId}-${bundle.tickIndex}`}
+                        resource={frame.resource}
+                        label={`${source.stableAlias} ${bundle.relativeTimeSeconds.toFixed(2)}s`}
+                        onOpen={() => openPreview(frame.resource, source, bundle)}
+                      />
+                    ) : <div key={`${source.sourceId}-${bundle.tickIndex}`} className="h-10 w-10 rounded-md bg-red-950/40" />;
+                  })}
+                </div>
+              ))}
             </div>
-          ))}
+          </div>
         </div>
-      </div>
-      {preview && <WorkingImagePreview selection={preview} onClose={() => setPreview(null)} />}
-    </div>
+      )}
+      {preview && (
+        <ImageLightbox
+          open
+          src={preview.url}
+          dialogLabel="视觉自动化图片预览"
+          alt={`${preview.sourceAlias} 上传图片预览`}
+          caption={`${preview.sourceAlias} · tick ${preview.tickIndex} · ${preview.relativeTimeSeconds.toFixed(2)}s`}
+          onClose={() => {
+            releasePreview();
+            setPreview(null);
+          }}
+        />
+      )}
+    </>
   );
 }

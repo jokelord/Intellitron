@@ -560,3 +560,91 @@ async def test_cache_first_invalid_output_fails_without_reliable_fallback():
     assert len(llm.calls) == 1
     assert events[-1].kind == CompactEventKind.FAILED
     assert events[-1].metadata["reason"] == "too_short"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fallback_enabled", [False, True])
+async def test_successful_cache_first_does_not_count_the_reliable_source(monkeypatch, fallback_enabled):
+    from backend.compact.source_budget import TokenCounter
+
+    class UnavailableCounter:
+        def count_messages(self, messages):
+            raise RuntimeError("Reliable source counter unavailable")
+
+    monkeypatch.setattr(TokenCounter, "get", staticmethod(UnavailableCounter))
+    config = cfg()
+    config.reliable_fallback_enabled = fallback_enabled
+    llm = SequencedLLM([VALID])
+    source = [Message(role="system", content="ACTIVE"), Message(role="user", content="history")]
+    request = CompactRequest(mode="chat", body_messages=source, cache_first_body_messages=source)
+
+    events = await collect(CompactOrchestrator(llm, config, prompts()).run_compact(request))
+
+    assert len(llm.calls) == 1
+    assert events[-1].kind == CompactEventKind.COMPLETED
+    assert events[-1].metadata["prompt_shape"] == "cache_first_tail"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["cache_first_tail_with_fallback", "reliable_position1"])
+@pytest.mark.parametrize("terminal", ["transport_error", "aborted"])
+async def test_compact_cannot_apply_a_summary_from_an_interrupted_stream(shape, terminal):
+    class InterruptedLLM:
+        def __init__(self):
+            self.calls = 0
+
+        async def chat_stream_async(self, **kwargs):
+            self.calls += 1
+            yield {"content": VALID}
+            if terminal == "transport_error":
+                yield {"content": "[stream-error] Connection reset", "transport_error": "Connection reset"}
+            else:
+                yield {"content": None, "aborted": True}
+
+    llm = InterruptedLLM()
+    applied = []
+    config = cfg(shape)
+    config.reliable_fallback_enabled = terminal == "aborted"
+    source = [Message(role="system", content="ACTIVE"), Message(role="user", content="history")]
+    request = CompactRequest(mode="chat", body_messages=source, cache_first_body_messages=source)
+    orchestrator = CompactOrchestrator(llm, config, prompts(), apply_compaction=lambda *args: applied.append(args))
+
+    events = await collect(orchestrator.run_compact(request))
+
+    assert len(applied) == 0
+    assert llm.calls == 1
+    assert events[-1].kind == CompactEventKind.FAILED
+    assert events[-1].metadata["reason"] == ("aborted" if terminal == "aborted" else "llm_unreachable")
+    assert all("[stream-error]" not in (event.text or "") for event in events)
+
+
+@pytest.mark.asyncio
+async def test_transport_error_from_cache_first_builds_the_enabled_fallback_after_first_attempt(monkeypatch):
+    from backend.compact.source_budget import TokenCounter
+
+    order = []
+
+    class CountingReliableSource(CharCounter):
+        def count_messages(self, messages):
+            order.append("count-reliable-source")
+            return super().count_messages(messages)
+
+    class ErrorThenValidLLM:
+        async def chat_stream_async(self, **kwargs):
+            if kwargs["preserve_prompt_shape"]:
+                order.append("cache-first")
+                yield {"content": "[stream-error] Connection reset", "transport_error": "Connection reset"}
+            else:
+                order.append("reliable")
+                yield {"content": VALID}
+
+    monkeypatch.setattr(TokenCounter, "get", staticmethod(CountingReliableSource))
+    source = [Message(role="system", content="ACTIVE"), Message(role="user", content="history")]
+    request = CompactRequest(mode="chat", body_messages=source, cache_first_body_messages=source)
+
+    events = await collect(CompactOrchestrator(ErrorThenValidLLM(), cfg(), prompts()).run_compact(request))
+
+    assert order == ["cache-first", "count-reliable-source", "reliable"]
+    assert events[-1].kind == CompactEventKind.COMPLETED
+    assert events[-1].metadata["fallback_used"] is True
+    assert all("[stream-error]" not in (event.text or "") for event in events)

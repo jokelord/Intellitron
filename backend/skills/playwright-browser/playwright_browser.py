@@ -6,9 +6,9 @@ The Agent calls the sibling ``scripts/playwright-browser`` launcher through
 interpreter and keeps one headed persistent Playwright context per Agent
 session in a local daemon.  No npm package or global playwright-cli is used.
 
-The daemon protocol is private to this skill: one JSON command per Unix-domain
-socket connection.  Socket and profile paths are derived from a validated
-session-id hash, so two Agent sessions cannot share browser state by accident.
+The private daemon protocol negotiates caller cancellation on a Unix-domain
+socket and then sends one JSON command on that connection. Socket and profile
+paths are derived from a validated session-id hash.
 """
 
 from __future__ import annotations
@@ -17,12 +17,16 @@ import argparse
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
+import select
 import shlex
+import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from urllib.parse import urlparse
@@ -38,6 +42,10 @@ _SOCKET_ROOT = _STATE_ROOT / "sockets"
 _PROFILE_ROOT = _STATE_ROOT / "profiles"
 _LOG_ROOT = _STATE_ROOT / "logs"
 _MAX_REQUEST_BYTES = 256 * 1024
+_COMMAND_TIMEOUT_SECONDS = 35.0
+_DAEMON_START_TIMEOUT_SECONDS = 10.0
+_PROTOCOL_COMMAND = "__caller_cancellation__"
+_PROTOCOL_RESPONSE = "caller_cancellation_v1"
 _MAX_SNAPSHOT_ELEMENTS = 80
 _MAX_SNAPSHOT_SCAN_ELEMENTS = 500
 _ACTION_TIMEOUT_MS = 5_000
@@ -849,29 +857,87 @@ HELP_TEXT = """Supported browser skill commands:
 """
 
 
-def _handle_connection(conn: socket.socket, runtime: BrowserRuntime) -> bool:
-    conn.settimeout(35.0)
-    chunks: list[bytes] = []
-    total = 0
-    while b"\n" not in b"".join(chunks):
-        data = conn.recv(8192)
-        if not data:
-            break
-        chunks.append(data)
-        total += len(data)
-        if total > _MAX_REQUEST_BYTES:
+def _read_message(conn: socket.socket, max_bytes: int | None = None) -> dict | None:
+    buffer = bytearray()
+    while b"\n" not in buffer:
+        chunk = conn.recv(8192)
+        if not chunk:
+            return None
+        buffer.extend(chunk)
+        if max_bytes is not None and len(buffer) > max_bytes:
             raise BrowserSkillError("browser command is too large")
-    raw = b"".join(chunks).split(b"\n", 1)[0]
-    if not raw:
+    return json.loads(buffer.split(b"\n", 1)[0])
+
+
+class _CommandCaller:
+    """Watch one CLI connection only while its synchronous work is active."""
+
+    def __init__(self, conn: socket.socket):
+        self._poll = select.poll()
+        self._poll.register(conn, select.POLLRDHUP | select.POLLHUP | select.POLLERR)
+        self._completed = threading.Event()
+        self._lock = threading.Lock()
+        self._thread = threading.Thread(target=self._watch, daemon=True)
+
+    def disconnected(self) -> bool:
+        return bool(self._poll.poll(0))
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def _watch(self) -> None:
+        while not self._completed.is_set():
+            if self._poll.poll(20):
+                with self._lock:
+                    if not self._completed.is_set():
+                        _retire_interrupted_runtime()
+                return
+
+    def finish(self) -> None:
+        with self._lock:
+            self._completed.set()
+        self._thread.join()
+
+
+def _retire_interrupted_runtime() -> None:
+    # Sync Playwright has no cross-thread operation cancellation. The owning
+    # supervisor reaps this runtime and the separately grouped Chromium.
+    pid = os.getpid()
+    if os.getpgrp() == pid:
+        os.killpg(pid, signal.SIGKILL)
+    else:
+        os.kill(pid, signal.SIGKILL)
+
+
+def _handle_connection(
+    conn: socket.socket, runtime: BrowserRuntime, *, supervised: bool = False
+) -> bool:
+    conn.settimeout(_COMMAND_TIMEOUT_SECONDS)
+    request = _read_message(conn, _MAX_REQUEST_BYTES)
+    if request is None:
         return False
-    request = json.loads(raw.decode("utf-8"))
+    if supervised and request.get("command") == _PROTOCOL_COMMAND:
+        if not _send_response(conn, {"ok": True, "result": _PROTOCOL_RESPONSE}):
+            return False
+        request = _read_message(conn, _MAX_REQUEST_BYTES)
+        if request is None:
+            return False
     command = request.get("command")
+    caller = _CommandCaller(conn) if supervised else None
+    if caller is not None and caller.disconnected():
+        return False
     if command == "__shutdown__":
         result = "Browser skill daemon stopped."
         should_stop = True
     else:
+        if caller is not None:
+            caller.start()
         try:
-            result = runtime.execute(command)
+            try:
+                result = runtime.execute(command)
+            finally:
+                if caller is not None:
+                    caller.finish()
             should_stop = command == "close-all"
             payload = {"ok": True, "result": result}
         except BrowserSkillError as exc:
@@ -900,7 +966,7 @@ def _send_response(conn: socket.socket, payload: dict[str, object]) -> bool:
     return True
 
 
-def _run_daemon(session_id: str, *, headless: bool) -> int:
+def _run_daemon(session_id: str, *, headless: bool, supervised: bool = False) -> int:
     path = _socket_path(session_id)
     _ensure_state_dirs()
     _reject_symlink_components(path)
@@ -921,7 +987,7 @@ def _run_daemon(session_id: str, *, headless: bool) -> int:
             conn, _ = server.accept()
             with conn:
                 try:
-                    stop = _handle_connection(conn, runtime)
+                    stop = _handle_connection(conn, runtime, supervised=supervised)
                 except Exception as exc:
                     payload = {
                         "ok": False,
@@ -945,6 +1011,51 @@ def _run_daemon(session_id: str, *, headless: bool) -> int:
     return 0
 
 
+def _supervise_daemon(session_id: str, *, headless: bool, startup_deadline: float) -> int:
+    from backend.security.environment_builder import ArgvExecutionPlan
+    from backend.security.process_supervisor import ProcessSupervisor
+
+    _ensure_state_dirs()
+    lease_path = _SOCKET_ROOT / f"{_session_key(session_id)}.runtime-lock"
+    lease_fd = os.open(lease_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(lease_fd, "a+") as lease:
+        # A replacement must wait until the prior browser releases this
+        # profile, including descendants that started a new process group.
+        while time.monotonic() < startup_deadline:
+            try:
+                fcntl.flock(lease.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                time.sleep(0.05)
+        else:
+            raise BrowserSkillError("previous browser runtime is still shutting down")
+        argv = (sys.executable, str(Path(__file__).resolve()), "--daemon-runtime",
+                "--session-id", session_id) + (("--headless",) if headless else ())
+        supervisor = ProcessSupervisor(max_output_bytes=8192, termination_grace_seconds=0)
+        child = supervisor.start_stdio(
+            ArgvExecutionPlan(argv=argv, env=dict(os.environ), cwd=os.getcwd()),
+            owner_session_id=session_id,
+            max_stderr_bytes=8192,
+        )
+        try:
+            pidfd = os.pidfd_open(child.process.pid)
+            try:
+                select.select([pidfd], [], [])
+            finally:
+                os.close(pidfd)
+        finally:
+            if not child.close(time.monotonic() + 2):
+                print("Waiting for interrupted browser process cleanup", file=sys.stderr, flush=True)
+                while not child.close(time.monotonic() + 2):
+                    time.sleep(0.1)
+        if child.stderr:
+            sys.stderr.write(child.stderr.decode(errors="replace"))
+        if child.process.returncode == -signal.SIGKILL:
+            print("Browser command interrupted; the action may have already taken effect.",
+                  file=sys.stderr, flush=True)
+        return 0 if child.process.returncode == 0 else 1
+
+
 def _connect(path: Path, timeout: float = 0.4) -> socket.socket | None:
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.settimeout(timeout)
@@ -956,7 +1067,37 @@ def _connect(path: Path, timeout: float = 0.4) -> socket.socket | None:
     return sock
 
 
-def _start_daemon(session_id: str, *, headless: bool) -> None:
+def _send_request(conn: socket.socket, command: str) -> None:
+    conn.sendall((json.dumps({"command": command}, ensure_ascii=False) + "\n").encode("utf-8"))
+
+
+def _negotiate(conn: socket.socket) -> bool:
+    conn.settimeout(_COMMAND_TIMEOUT_SECONDS)
+    _send_request(conn, _PROTOCOL_COMMAND)
+    response = _read_message(conn)
+    if response == {"ok": True, "result": _PROTOCOL_RESPONSE}:
+        return True
+    if response and response.get("error") == f"unsupported browser subcommand: {_PROTOCOL_COMMAND}":
+        return False
+    raise BrowserSkillError("browser skill daemon could not negotiate caller cancellation")
+
+
+def _retire_legacy_daemon(path: Path) -> None:
+    conn = _connect(path, timeout=_COMMAND_TIMEOUT_SECONDS)
+    if conn is not None:
+        with conn:
+            _send_request(conn, "__shutdown__")
+            response = _read_message(conn)
+            if not response or not response.get("ok"):
+                raise BrowserSkillError("legacy browser skill daemon could not shut down")
+    deadline = time.monotonic() + _COMMAND_TIMEOUT_SECONDS
+    while path.exists():
+        if time.monotonic() >= deadline:
+            raise BrowserSkillError("legacy browser skill daemon is still shutting down")
+        time.sleep(0.05)
+
+
+def _start_daemon(session_id: str, *, headless: bool) -> socket.socket:
     _ensure_state_dirs()
     path = _socket_path(session_id)
     lock_path = _SOCKET_ROOT / f"{_session_key(session_id)}.lock"
@@ -966,20 +1107,23 @@ def _start_daemon(session_id: str, *, headless: bool) -> None:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         existing = _connect(path)
         if existing is not None:
-            existing.close()
-            return
-        if path.exists():
             try:
-                path.unlink()
-            except OSError:
-                pass
+                if _negotiate(existing):
+                    return existing
+            except BaseException:
+                existing.close()
+                raise
+            existing.close()
+            _retire_legacy_daemon(path)
         log_path = _LOG_ROOT / f"{_session_key(session_id)}.log"
         log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         os.fchmod(log_fd, 0o600)
         log = os.fdopen(log_fd, "ab", buffering=0)
+        deadline = time.monotonic() + _DAEMON_START_TIMEOUT_SECONDS
         try:
             subprocess.Popen(
-                [sys.executable, str(Path(__file__).resolve()), "--daemon", "--session-id", session_id]
+                [sys.executable, str(Path(__file__).resolve()), "--daemon",
+                 "--startup-deadline", str(deadline), "--session-id", session_id]
                 + (["--headless"] if headless else []),
                 stdin=subprocess.DEVNULL,
                 stdout=log,
@@ -989,34 +1133,32 @@ def _start_daemon(session_id: str, *, headless: bool) -> None:
             )
         finally:
             log.close()
-        deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
             sock = _connect(path)
             if sock is not None:
-                sock.close()
-                return
+                try:
+                    if _negotiate(sock):
+                        return sock
+                    raise BrowserSkillError("new browser skill daemon lacks caller cancellation")
+                except BaseException:
+                    sock.close()
+                    raise
             time.sleep(0.05)
         raise BrowserSkillError(f"browser skill daemon did not start; inspect {log_path}")
 
 
 def _send_command(session_id: str, command: str, *, headless: bool) -> str:
-    path = _socket_path(session_id)
-    _start_daemon(session_id, headless=headless)
-    sock = _connect(path, timeout=35.0)
-    if sock is None:
-        raise BrowserSkillError("browser skill daemon is unavailable")
-    with sock:
-        sock.sendall((json.dumps({"command": command}, ensure_ascii=False) + "\n").encode("utf-8"))
-        chunks: list[bytes] = []
-        while b"\n" not in b"".join(chunks):
-            data = sock.recv(8192)
-            if not data:
-                break
-            chunks.append(data)
-        raw = b"".join(chunks).split(b"\n", 1)[0]
-    if not raw:
-        raise BrowserSkillError("browser skill daemon returned no response")
-    payload = json.loads(raw.decode("utf-8"))
+    with _start_daemon(session_id, headless=headless) as sock:
+        try:
+            _send_request(sock, command)
+            payload = _read_message(sock)
+            if payload is None:
+                raise EOFError("browser skill daemon returned no response")
+        except (EOFError, OSError) as exc:
+            raise BrowserSkillError(
+                "Browser command interrupted; the action may have already taken effect.",
+                code="browser_command_outcome_unknown",
+            ) from exc
     if not payload.get("ok"):
         code = str(payload.get("code") or "browser_command_failed")
         raise BrowserSkillError(
@@ -1049,17 +1191,34 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:
             print(f"playwright-browser: .sglang Playwright import failed: {exc}", file=sys.stderr)
             return 1
-    parser = argparse.ArgumentParser(description="session-scoped Playwright browser skill")
+    parser = argparse.ArgumentParser(description="session-scoped Playwright browser skill", allow_abbrev=False)
     parser.add_argument("--session-id", required=True)
     parser.add_argument("--headless", action="store_true")
     parser.add_argument("--daemon", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--daemon-runtime", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--startup-deadline", type=float, help=argparse.SUPPRESS)
+    parser.add_argument("--public-launch", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args(raw_argv)
     try:
         session_id = _validate_session_id(args.session_id)
         command = shlex.join(args.command).strip()
+        if args.daemon or args.daemon_runtime:
+            if args.public_launch:
+                raise BrowserSkillError("browser daemon flags are internal")
+            # The executable's directory is on sys.path when launched directly.
+            sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+        if args.daemon_runtime:
+            from backend.security.process_ownership import OWNER_ENV
+
+            if not os.environ.get(OWNER_ENV) or os.getpgrp() != os.getpid():
+                raise BrowserSkillError("browser runtime requires its process supervisor")
+            return _run_daemon(session_id, headless=args.headless, supervised=True)
         if args.daemon:
-            return _run_daemon(session_id, headless=args.headless)
+            deadline = args.startup_deadline
+            if deadline is None or not math.isfinite(deadline):
+                raise BrowserSkillError("browser daemon requires a startup deadline")
+            return _supervise_daemon(session_id, headless=args.headless, startup_deadline=deadline)
         if command == "help":
             print(HELP_TEXT)
             return 0

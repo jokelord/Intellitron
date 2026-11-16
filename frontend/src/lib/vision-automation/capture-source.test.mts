@@ -195,13 +195,68 @@ test("browser capture uses one canvas snapshot for upload and thumbnail", async 
       stream: { getTracks: () => [] } as unknown as MediaStream,
       descriptor,
       signal: new AbortController().signal,
-    }, { maxDimensionPx: 640, thumbnailSizePx: 48, jpegQuality: 80 });
+    }, { maxDimensionPx: 1280, thumbnailSizePx: 48, jpegQuality: 80 });
     const image = await capture;
     assert.equal(await image.uploadBlob?.text(), "available-frame");
     assert.equal(await image.thumbnailBlob?.text(), "available-frame");
+    assert.deepEqual(image.uploadJpeg, { quality: 80, longestEdgePx: 640 });
     image.dispose();
   } finally {
     globalThis.document = originalDocument;
+  }
+});
+
+test("browser capture rotates the resized JPEG counterclockwise and derives the thumbnail from it", async () => {
+  const previousDocument = globalThis.document;
+  const video = {
+    videoWidth: 1280,
+    videoHeight: 720,
+    play: async () => undefined,
+    pause: () => undefined,
+  };
+  globalThis.document = {
+    createElement(tag: string) {
+      if (tag === "video") return video;
+      let angle = 0;
+      let input: unknown;
+      return {
+        width: 0,
+        height: 0,
+        getContext: () => ({
+          translate() {},
+          rotate(radians: number) { angle = radians * 180 / Math.PI; },
+          drawImage(source: unknown) { input = source; },
+        }),
+        describe(): unknown {
+          return [this.width, this.height, angle, input === video ? "frame" : (input as { describe(): unknown }).describe()];
+        },
+        toBlob(callback: (blob: Blob) => void) {
+          callback(new Blob([JSON.stringify(this.describe())], { type: "image/jpeg" }));
+        },
+      };
+    },
+  } as unknown as Document;
+  try {
+    for (const [rotationDegrees, maxDimensionPx, width, height] of [
+      [0, 640, 640, 360],
+      [90, 640, 360, 640],
+      [180, 640, 640, 360],
+      [270, 640, 360, 640],
+      [90, 0, 720, 1280],
+    ] as const) {
+      const image = await captureBrowserFrame({
+        stream: {} as MediaStream,
+        descriptor: { ...descriptor, rotationDegrees } as SourceDescriptor,
+        signal: new AbortController().signal,
+      }, { maxDimensionPx, thumbnailSizePx: 48, jpegQuality: 80 });
+      const expectedUpload = [width, height, -rotationDegrees || 0, "frame"];
+      assert.deepEqual(JSON.parse(await image.uploadBlob!.text()), expectedUpload);
+      assert.deepEqual(JSON.parse(await image.thumbnailBlob!.text())[3], expectedUpload);
+      assert.equal(image.uploadJpeg?.longestEdgePx, Math.max(width, height));
+      image.dispose();
+    }
+  } finally {
+    globalThis.document = previousDocument;
   }
 });
 

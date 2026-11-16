@@ -16,6 +16,7 @@ export interface VisionAutomationServerConfig {
   initialJpegQuality: number;
   minimumJpegQuality: number;
   minimumImageDimensionPx: number;
+  /** Zero keeps the source resolution until compression is required. */
   maxImageDimensionPx: number;
   base64EncodeConcurrency: number;
   maxRequestBodyBytes: number;
@@ -63,6 +64,12 @@ function assertIntegerRange(name: string, value: number, minimum: number, maximu
   if (!Number.isInteger(value)) throw new RangeError(`${name} must be an integer`);
 }
 
+export function resolveVisionAutomationImageLimit(cameraLimit?: number, modelLimit?: number): number {
+  const limits = [cameraLimit, modelLimit].filter((limit): limit is number => typeof limit === "number" && limit > 0);
+  if (limits.length > 0) return Math.min(...limits);
+  return cameraLimit === 0 || modelLimit === 0 ? 0 : 1024;
+}
+
 export function validateVisionAutomationServerConfig(
   config: VisionAutomationServerConfig,
 ): VisionAutomationServerConfig {
@@ -80,7 +87,7 @@ export function validateVisionAutomationServerConfig(
   assertIntegerRange("initialJpegQuality", config.initialJpegQuality, 40, 95);
   assertIntegerRange("minimumJpegQuality", config.minimumJpegQuality, 1, config.initialJpegQuality);
   assertIntegerRange("minimumImageDimensionPx", config.minimumImageDimensionPx, 64);
-  assertIntegerRange("maxImageDimensionPx", config.maxImageDimensionPx, 1);
+  assertIntegerRange("maxImageDimensionPx", config.maxImageDimensionPx, 0);
   assertIntegerRange("base64EncodeConcurrency", config.base64EncodeConcurrency, 1, 8);
   assertIntegerRange("maxRequestBodyBytes", config.maxRequestBodyBytes, 1, MAX_VISION_AUTOMATION_REQUEST_BODY_BYTES);
   if (config.maxRequestBodyBytes <= config.maxEncodedPayloadBytes) {

@@ -1,14 +1,22 @@
 from pathlib import Path
+import fcntl
 import importlib.util
 import json
 import os
 import shutil
+import signal
+import socket
 import subprocess
+import sys
+import threading
+import time
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 from backend.config import get_config
 from backend.security.capabilities import build_session_capability
+from backend.security.process_supervisor import ProcessSupervisor
 from backend.tools.sys_ops import exec_command
 
 
@@ -587,6 +595,260 @@ def test_daemon_survives_disconnected_response_and_honors_later_stop(
     assert server.closed is True
     payload = json.loads(stopper.outgoing[0].decode("utf-8"))
     assert payload["ok"] is True
+
+
+def _wait_until(predicate, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while not predicate() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return predicate()
+
+
+@pytest.fixture
+def local_browser_daemon(tmp_path):
+    # Exercise the real CLI and daemon with an inert substitute for Chromium.
+    playwright = tmp_path / "playwright"
+    playwright.mkdir()
+    (playwright / "__init__.py").touch()
+    (playwright / "sync_api.py").write_text(
+        """
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+from types import SimpleNamespace
+
+root = Path(os.environ["BROWSER_TEST_STATE"])
+
+class Page:
+    def evaluate(self, expression):
+        if expression in {"active", "hold"}:
+            if expression == "active":
+                child = subprocess.Popen(
+                    [sys.executable, "-c", "import time; time.sleep(12)"],
+                    start_new_session=True,
+                )
+                (root / "detached-pid").write_text(str(child.pid))
+            (root / expression).write_text(str(os.getpid()))
+            deadline = time.monotonic() + 8
+            while not (root / "release").exists() and time.monotonic() < deadline:
+                time.sleep(.01)
+            (root / (expression + "-applied")).touch()
+        elif expression == "queued":
+            (root / "queued-applied").touch()
+        return os.getpid()
+
+def sync_playwright():
+    context = SimpleNamespace(pages=[Page()], close=lambda: None)
+    driver = SimpleNamespace(
+        chromium=SimpleNamespace(launch_persistent_context=lambda **kwargs: context),
+        stop=lambda: None,
+    )
+    return SimpleNamespace(start=lambda: driver)
+""",
+        encoding="utf-8",
+    )
+    skill = _load_browser_skill_module()
+    env = {**os.environ, "PYTHONPATH": str(tmp_path), "BROWSER_TEST_STATE": str(tmp_path)}
+    script = Path(skill.__file__).resolve()
+    session_ids = [f"browser-stop-test-{uuid4().hex}" for _ in range(2)]
+
+    def cli(session_id, *args):
+        return [sys.executable, str(script), "--session-id", session_id, "--headless", *args]
+
+    def evaluate(session_id, expression="pid"):
+        result = subprocess.run(cli(session_id, "eval", expression), env=env,
+                                capture_output=True, text=True, timeout=12)
+        assert result.returncode == 0, result.stderr
+        return int(result.stdout)
+
+    try:
+        yield SimpleNamespace(cli=cli, evaluate=evaluate, env=env, sessions=session_ids,
+                              skill=skill, state=tmp_path, script=script)
+    finally:
+        (tmp_path / "release").touch()
+        for session_id in session_ids:
+            path = skill._socket_path(session_id)
+            if path.exists():
+                try:
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+                        conn.settimeout(2)
+                        conn.connect(str(path))
+                        conn.sendall(b'{"command":"__shutdown__"}\n')
+                        conn.recv(1024)
+                except (ConnectionRefusedError, FileNotFoundError):
+                    path.unlink(missing_ok=True)
+            _wait_until(lambda: not path.exists())
+            for artifact in path.parent.glob(f"{path.stem}.*"):
+                artifact.unlink(missing_ok=True)
+            shutil.rmtree(skill._profile_path(session_id), ignore_errors=True)
+            (skill._LOG_ROOT / f"{path.stem}.log").unlink(missing_ok=True)
+        detached = tmp_path / "detached-pid"
+        if detached.exists():
+            try:
+                fd = os.pidfd_open(int(detached.read_text()))
+                try:
+                    signal.pidfd_send_signal(fd, signal.SIGKILL)
+                finally:
+                    os.close(fd)
+            except ProcessLookupError:
+                pass
+
+
+def _process_has_exited(pid):
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z"
+    except FileNotFoundError:
+        return True
+
+
+def test_stop_retires_active_browser_command_and_its_detached_browser(local_browser_daemon):
+    browser = local_browser_daemon
+    session_id, sibling = browser.sessions
+    sibling_pid = browser.evaluate(sibling)
+    abort = threading.Event()
+    results = []
+    supervisor = ProcessSupervisor(max_output_bytes=4096, termination_grace_seconds=0.1)
+    worker = threading.Thread(target=lambda: results.append(supervisor.run_argv(
+        browser.cli(session_id, "eval", "active"), cwd=None, env=browser.env,
+        timeout=12, check_abort=abort.is_set,
+    )))
+    worker.start()
+    try:
+        started = browser.state / "active"
+        assert _wait_until(started.exists)
+        daemon_pid = int(started.read_text())
+        detached_pid = int((browser.state / "detached-pid").read_text())
+        abort.set()
+        worker.join(timeout=3)
+        assert results and results[0].aborted
+        assert _wait_until(lambda: _process_has_exited(daemon_pid), timeout=1)
+        assert _wait_until(lambda: _process_has_exited(detached_pid), timeout=1)
+        (browser.state / "release").touch()
+        replacement_pid = browser.evaluate(session_id)
+        assert replacement_pid != daemon_pid
+        assert browser.evaluate(session_id) == replacement_pid
+        assert browser.evaluate(sibling) == sibling_pid
+        assert not (browser.state / "active-applied").exists()
+    finally:
+        abort.set()
+        worker.join(timeout=3)
+
+
+@pytest.mark.parametrize("queued_command", ["eval queued", "__shutdown__"])
+def test_disconnected_queued_browser_command_is_dropped_without_reset(
+    local_browser_daemon, queued_command,
+):
+    browser = local_browser_daemon
+    session_id = browser.sessions[0]
+    daemon_pid = browser.evaluate(session_id)
+    path = str(browser.skill._socket_path(session_id))
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as current:
+        current.settimeout(5)
+        current.connect(path)
+        current.sendall(b'{"command":"eval hold"}\n')
+        assert _wait_until((browser.state / "hold").exists)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as queued:
+            queued.connect(path)
+            queued.sendall((json.dumps({"command": queued_command}) + "\n").encode())
+        (browser.state / "release").touch()
+        assert json.loads(current.recv(1024)) == {"ok": True, "result": str(daemon_pid)}
+    assert browser.evaluate(session_id) == daemon_pid
+    assert not (browser.state / "queued-applied").exists()
+
+
+def test_browser_cli_retires_legacy_daemon_before_executing(local_browser_daemon):
+    browser = local_browser_daemon
+    session_id = browser.sessions[0]
+    # A previously launched daemon still accepts the one-command wire format.
+    # The new CLI must retire it before sending any browser action through it.
+    legacy = subprocess.Popen(
+        [sys.executable, "-c",
+         'import runpy, sys; sys.exit(runpy.run_path(sys.argv[1])["_run_daemon"](sys.argv[2], headless=True))',
+         str(browser.script), session_id],
+        env=browser.env, start_new_session=True,
+    )
+    try:
+        assert _wait_until(browser.skill._socket_path(session_id).exists)
+        assert browser.evaluate(session_id) != legacy.pid
+        assert legacy.wait(timeout=3) == 0
+    finally:
+        if legacy.poll() is None:
+            legacy.kill()
+            legacy.wait(timeout=3)
+
+
+def test_browser_cli_sends_no_action_if_legacy_shutdown_fails(local_browser_daemon):
+    browser = local_browser_daemon
+    session_id = browser.sessions[0]
+    path = browser.skill._socket_path(session_id)
+    browser.skill._ensure_state_dirs()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.settimeout(3)
+        listener.bind(str(path))
+        listener.listen()
+        client = subprocess.Popen(browser.cli(session_id, "eval", "queued"), env=browser.env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        commands = []
+        try:
+            for response in (
+                {"ok": False, "error": "unsupported browser subcommand: __caller_cancellation__"},
+                {"ok": False, "error": "shutdown denied"},
+            ):
+                conn, _ = listener.accept()
+                with conn, conn.makefile("r") as request:
+                    commands.append(json.loads(request.readline())["command"])
+                    conn.sendall((json.dumps(response) + "\n").encode())
+            _, stderr = client.communicate(timeout=3)
+            assert client.returncode != 0
+            assert "legacy browser skill daemon could not shut down" in stderr
+            assert commands == ["__caller_cancellation__", "__shutdown__"]
+            listener.setblocking(False)
+            with pytest.raises(BlockingIOError):
+                listener.accept()
+        finally:
+            if client.poll() is None:
+                client.kill()
+                client.communicate(timeout=3)
+            path.unlink(missing_ok=True)
+
+
+def test_supervisor_does_not_wait_past_cli_startup_deadline(local_browser_daemon):
+    browser = local_browser_daemon
+    session_id = browser.sessions[0]
+    path = browser.skill._socket_path(session_id)
+    browser.skill._ensure_state_dirs()
+    with path.with_suffix(".runtime-lock").open("w") as lease:
+        fcntl.flock(lease, fcntl.LOCK_EX)
+        process = subprocess.run(
+            [sys.executable, str(browser.script), "--daemon", "--session-id", session_id,
+             "--startup-deadline", str(time.monotonic() + 0.2)],
+            env=browser.env, capture_output=True, text=True, timeout=3,
+        )
+    assert process.returncode != 0
+    assert "previous browser runtime is still shutting down" in process.stderr
+    assert not path.exists()
+    assert browser.evaluate(session_id) > 0
+
+
+def test_allowlisted_launcher_cannot_start_a_daemon_runtime(local_browser_daemon):
+    browser = local_browser_daemon
+    session_id = browser.sessions[0]
+    process = subprocess.Popen(
+        [str(LAUNCHER), "--daemon-runtime", "--session-id", session_id],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        assert _wait_until(lambda: process.poll() is not None, timeout=1)
+        _, stderr = process.communicate(timeout=2)
+        assert process.returncode != 0
+        assert "browser daemon flags are internal" in stderr
+        assert not browser.skill._socket_path(session_id).exists()
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.communicate(timeout=2)
 
 
 def test_fill_rejects_visible_submit_as_non_editable_without_calling_playwright_fill():

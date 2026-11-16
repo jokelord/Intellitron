@@ -1,6 +1,7 @@
 "use client";
 
-import React, { useState, useEffect, useCallback } from "react";
+import React from "react";
+import CycleCameraInput from "./CycleCameraInput";
 import {
   CycleStep,
   CycleWaitStep,
@@ -18,6 +19,8 @@ interface CycleStepEditorProps {
   depth: number;
   maxDepth: number;
   isVisionMode: boolean;
+  disabled?: boolean;
+  onCameraValidityChange(id: string, valid: boolean): void;
 }
 
 export default function CycleStepEditor({
@@ -27,6 +30,8 @@ export default function CycleStepEditor({
   depth,
   maxDepth,
   isVisionMode,
+  disabled,
+  onCameraValidityChange,
 }: CycleStepEditorProps) {
   const depthFills = [
     "bg-blue-500/[0.07]",
@@ -75,6 +80,8 @@ export default function CycleStepEditor({
           step={step}
           onChange={(s) => onChange(s)}
           isVisionMode={isVisionMode}
+          disabled={disabled}
+          onCameraValidityChange={onCameraValidityChange}
         />
       )}
       {step.type === "cycle" && (
@@ -84,6 +91,8 @@ export default function CycleStepEditor({
           depth={depth}
           maxDepth={maxDepth}
           isVisionMode={isVisionMode}
+          disabled={disabled}
+          onCameraValidityChange={onCameraValidityChange}
         />
       )}
     </div>
@@ -118,40 +127,15 @@ function MessageEditor({
   step,
   onChange,
   isVisionMode,
+  disabled,
+  onCameraValidityChange,
 }: {
   step: CycleMessageStep;
   onChange: (s: CycleMessageStep) => void;
   isVisionMode: boolean;
+  disabled?: boolean;
+  onCameraValidityChange(id: string, valid: boolean): void;
 }) {
-  // Local text state avoids the controlled-input problem where typing a
-  // comma immediately re-renders and eats it (e.g. "0," → parsed as [0] →
-  // displayed as "0").  We commit on blur / Enter instead.
-  const [cameraText, setCameraText] = useState(step.photo?.join(", ") ?? "");
-
-  // Sync when step.photo changes externally (reset, type switch, etc.)
-  useEffect(() => {
-    setCameraText(step.photo?.join(", ") ?? "");
-  }, [JSON.stringify(step.photo)]);
-
-  const commitCameras = useCallback(() => {
-    const val = cameraText.trim();
-    if (!val) {
-      const { photo, ...rest } = step;
-      onChange({ ...rest, type: "message" });
-      return;
-    }
-    const indices = val
-      .split(",")
-      .map((s) => parseInt(s.trim()))
-      .filter((n) => !isNaN(n));
-    if (indices.length > 0) {
-      onChange({ ...step, photo: indices });
-    } else {
-      const { photo, ...rest } = step;
-      onChange({ ...rest, type: "message" });
-    }
-  }, [cameraText, step, onChange]);
-
   return (
     <div className="space-y-2">
       <textarea
@@ -162,23 +146,12 @@ function MessageEditor({
         className="cycle-input w-full resize-y"
       />
       {isVisionMode && (
-        <div className="flex items-center gap-2">
-          <label className="cycle-muted text-sm">Cameras:</label>
-          <input
-            type="text"
-            value={cameraText}
-            onChange={(e) => setCameraText(e.target.value)}
-            onBlur={commitCameras}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                e.preventDefault();
-                commitCameras();
-              }
-            }}
-            placeholder="e.g. 0, 1"
-            className="cycle-input w-32"
-          />
-        </div>
+        <CycleCameraInput
+          photo={step.photo}
+          disabled={disabled}
+          onChange={photo => onChange({ ...step, photo })}
+          onValidityChange={onCameraValidityChange}
+        />
       )}
     </div>
   );
@@ -190,12 +163,16 @@ function CycleNestedEditor({
   depth,
   maxDepth,
   isVisionMode,
+  disabled,
+  onCameraValidityChange,
 }: {
   step: CycleCycleStep;
   onChange: (s: CycleCycleStep) => void;
   depth: number;
   maxDepth: number;
   isVisionMode: boolean;
+  disabled?: boolean;
+  onCameraValidityChange(id: string, valid: boolean): void;
 }) {
   const addStep = (type: CycleStep["type"]) => {
     let newStep: CycleStep;
@@ -248,6 +225,8 @@ function CycleNestedEditor({
             depth={depth + 1}
             maxDepth={maxDepth}
             isVisionMode={isVisionMode}
+            disabled={disabled}
+            onCameraValidityChange={onCameraValidityChange}
           />
         ))}
       </div>

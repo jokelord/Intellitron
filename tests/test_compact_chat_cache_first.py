@@ -126,6 +126,7 @@ def test_chat_auto_compact_uses_service_config_and_exact_prepared_source(monkeyp
     with Image.open(io.BytesIO(base64.b64decode(source_url.split(",", 1)[1]))) as prepared:
         assert prepared.size == (8, 8)
     assert captured["provider"] == [
+        Message(role="system", content="SYSTEM"),
         Message(role="user", content="[cleaned]"),
         Message(role="user", content="current"),
     ]

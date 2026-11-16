@@ -891,6 +891,42 @@ test("the first accepted armed send consumes inherited same-context cleanup", as
   await controller.dispose();
 });
 
+test("Start cannot arm an invalidated page while awaiting the previous Agent cleanup", async (t) => {
+  const cancellingCleanup = deferred<void>();
+  const finishCleanup = deferred<void>();
+  const lifecycle = new pageIntegration.VisionPageLifecycle(() => "page-chat-context");
+  const acquiredTaskIds: string[] = [];
+  const controller = createVisionAutomationController(createOptions({
+    acquireSources: async ({ binding: requestedBinding }) => {
+      acquiredTaskIds.push(requestedBinding.automationTaskId);
+      return [source({ count: 0 })];
+    },
+    cancelAgentAbort: () => {
+      cancellingCleanup.resolve();
+      return finishCleanup.promise;
+    },
+  }));
+  t.after(() => controller.dispose());
+
+  const previous = { ...binding, mode: "agent" as const, pageGeneration: lifecycle.generation };
+  assert.equal(await controller.start(previous), true);
+  assert.equal(await controller.send("image turn before Abort"), true);
+  await controller.abort({ registerAgentCleanup: false });
+  assert.ok(controller.getState().cleanupPending);
+
+  const stale = { ...previous, contextId: "new-agent", automationTaskId: "task-00000000002" };
+  const starting = controller.start(stale, () => stale.pageGeneration === lifecycle.generation);
+  await cancellingCleanup.promise;
+  assert.equal(controller.getState().armed, false);
+
+  lifecycle.invalidate();
+  finishCleanup.resolve();
+  assert.equal(await starting, false);
+  assert.equal(controller.getState().phase, "idle");
+  assert.equal(controller.getActiveConfig(), null);
+  assert.deepEqual(acquiredTaskIds, [previous.automationTaskId]);
+});
+
 test("retrySources uses a new source-attempt identity and starts only its acquisition", async () => {
   const owners: string[] = [];
   let attempts = 0;
@@ -1761,6 +1797,57 @@ test("Agent Abort registers exact accepted binding and retries registration befo
   assert.equal(controller.hasPendingCleanupRegistration(), false);
   assert.equal(cleanup.visionAutomation.binding.cleanup_token, "cleanup-0000000000000006");
   await controller.dispose();
+});
+
+test("a replacement sampling task survives earlier Abort registration", async () => {
+  const agentBinding: AutomationBinding = {
+    ...binding,
+    mode: "agent",
+    contextId: "agent-session-0001",
+  };
+  const registrationStarted = deferred<void>();
+  const allowRegistration = deferred<void>();
+  const submittedCleanupTokens: Array<string | undefined> = [];
+  const controller = createVisionAutomationController(createOptions({
+    registerAgentAbort: async () => {
+      registrationStarted.resolve();
+      await allowRegistration.promise;
+    },
+    submit: async ({ lifecycle, requestId, visionAutomation }) => {
+      submittedCleanupTokens.push(visionAutomation.binding.cleanup_token);
+      await lifecycle.onRequestAccepted({ type: "request_accepted", requestId });
+      await lifecycle.onStableTerminal({ requestId, status: "terminal" });
+    },
+  }));
+  await controller.start(agentBinding);
+  await controller.send("accepted image before Abort");
+  const aborting = controller.abort();
+
+  try {
+    await registrationStarted.promise;
+    const cleanup = controller.getState().cleanupPending;
+    assert.ok(cleanup);
+    const replacement = { ...agentBinding, automationTaskId: "task-00000000002" };
+    assert.equal(await controller.start(replacement), true);
+    const activeConfig = controller.getActiveConfig();
+    assert.ok(activeConfig);
+    assert.equal(controller.getBundles().length, 1);
+
+    allowRegistration.resolve();
+    await aborting;
+
+    assert.equal(controller.getActiveConfig(), activeConfig);
+    assert.equal(controller.getState().binding, replacement);
+    assert.equal(controller.getBundles().length, 1);
+    assert.equal(controller.getState().cleanupPending, cleanup);
+    assert.equal(await controller.send("image from replacement task"), true);
+    assert.deepEqual(submittedCleanupTokens, [undefined, cleanup.cleanupAttemptId]);
+    assert.equal(controller.getState().cleanupPending, null);
+  } finally {
+    allowRegistration.resolve();
+    await aborting;
+    await controller.dispose();
+  }
 });
 
 test("same-context Stop and ASR re-arm use semantic inherited cleanup identity", async () => {

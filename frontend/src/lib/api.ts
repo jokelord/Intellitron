@@ -676,6 +676,13 @@ export interface ImageProcessResponse {
   format: string;
 }
 
+export class ImageProcessingError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+    this.name = 'ImageProcessingError';
+  }
+}
+
 /**
  * 聊天流式选项
  */
@@ -1569,7 +1576,7 @@ export class LLMClient {
     return response.json();
   }
 
-  async processImageBinary(file: File, format: string = 'auto'): Promise<ImageProcessResponse> {
+  async processImageBinary(file: File, format: string = 'auto', signal?: AbortSignal): Promise<ImageProcessResponse> {
     const formData = new FormData();
     formData.append('file', file);
     formData.append('format', format);
@@ -1577,13 +1584,20 @@ export class LLMClient {
     const response = await authenticatedFetch(`${this.baseUrl}/v1/process-image-binary`, {
       method: 'POST',
       body: formData,
+      signal,
     });
 
     if (!response.ok) {
-      throw new Error(`Image processing failed: ${response.statusText}`);
+      const body = await response.json().catch(() => null);
+      const detail = typeof body?.detail === 'string' ? body.detail : `图片处理失败（HTTP ${response.status}）`;
+      throw new ImageProcessingError(response.status, detail);
     }
 
-    return response.json();
+    const result = await response.json() as ImageProcessResponse;
+    if (typeof result?.image !== 'string' || !/^data:image\/[^;,]+;base64,./i.test(result.image)) {
+      throw new Error('图片处理返回了无效的图片');
+    }
+    return result;
   }
 
   async stopChat(requestId: string): Promise<any> {

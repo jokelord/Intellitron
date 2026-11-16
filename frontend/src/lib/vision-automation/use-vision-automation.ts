@@ -457,7 +457,8 @@ export class VisionAutomationController {
     this.emit();
   }
 
-  async start(binding: AutomationBinding): Promise<boolean> {
+  async start(binding: AutomationBinding, isCurrent: () => boolean = () => true): Promise<boolean> {
+    if (!isCurrent()) return false;
     if (this.disposed) throw new Error("Vision automation controller is disposed");
     if (!this.options.config.enabled) throw new Error("Vision automation is disabled");
     if (this.state.phase !== "idle") {
@@ -466,11 +467,20 @@ export class VisionAutomationController {
     if (this.hasCleanupSendInFlight()) {
       throw new Error("Vision automation cannot re-arm while a cleanup send is in flight");
     }
+    const activeConfig = freezeVisionAutomationConfig(this.options.config);
+    if (this.cleanupTransportState !== null
+      && !sameContext(this.cleanupTransportState.binding, binding)) {
+      const cleanup = this.state.cleanupPending;
+      if (cleanup !== null) {
+        await this.cancelCleanup(cleanup, { destroyContext: true });
+        if (!isCurrent() || this.disposed || this.state.phase !== "idle" || this.hasCleanupSendInFlight()) return false;
+      }
+    }
     if (this.historicalImageOmissionStickyBinding !== null
       && !sameContext(this.historicalImageOmissionStickyBinding, binding)) {
       this.historicalImageOmissionStickyBinding = null;
     }
-    this.activeConfig = freezeVisionAutomationConfig(this.options.config);
+    this.activeConfig = activeConfig;
     this.stats = {
       attemptedTicks: 0,
       successfulTicks: 0,
@@ -482,13 +492,6 @@ export class VisionAutomationController {
     this.activeCaptureAttempt = null;
     this.recoveryError = null;
     this.retrySubmitConfirmedUnknown = false;
-    if (this.cleanupTransportState !== null
-      && !sameContext(this.cleanupTransportState.binding, binding)) {
-      const cleanup = this.state.cleanupPending;
-      if (cleanup !== null) {
-        await this.cancelCleanup(cleanup, { destroyContext: true });
-      }
-    }
     this.captureSuspended = false;
     const sourceAttemptId = this.id("source");
     this.dispatch({
@@ -819,19 +822,20 @@ export class VisionAutomationController {
     await this.coordinator?.abort();
     this.coordinator = null;
     this.sources = [];
+    this.activeConfig = null;
+    this.activeCaptureAttempt = null;
+    this.refreshCurrentGauges();
+    const cleanup = this.cleanupTransportState;
     this.dispatch({ type: "abort_complete", binding, cleanupAttemptId });
     if (options.registerAgentCleanup !== false
-      && this.cleanupTransportState?.registration === "pending") {
+      && this.cleanupTransportState === cleanup
+      && cleanup?.registration === "pending") {
       try {
         await this.ensureCleanupRegistration();
       } catch {
         // Registration remains pending; local media teardown is already complete.
       }
     }
-    this.activeConfig = null;
-    this.activeCaptureAttempt = null;
-    this.refreshCurrentGauges();
-    this.emit();
   }
 
   stageCleanupSend(
@@ -1976,7 +1980,7 @@ export interface UseVisionAutomationResult {
   controller: VisionAutomationController;
   stats: VisionAutomationCumulativeStats;
   activeConfig: Readonly<VisionAutomationServerConfig> | null;
-  start(binding: AutomationBinding): Promise<boolean>;
+  start(binding: AutomationBinding, isCurrent?: () => boolean): Promise<boolean>;
   retrySources(): Promise<boolean>;
   retryFailedSource(failedSource: FailedSourceIdentity): Promise<boolean>;
   setManualImageCount(manualImageCount: number): void;
@@ -2026,7 +2030,7 @@ export function useVisionAutomation(
     controller,
     stats: controller.getStats(),
     activeConfig: controller.getActiveConfig(),
-    start: (binding) => controller.start(binding),
+    start: (binding, isCurrent) => controller.start(binding, isCurrent),
     retrySources: () => controller.retrySources(),
     retryFailedSource: (failedSource) => controller.retryFailedSource(failedSource),
     setManualImageCount: (manualImageCount) => controller.setManualImageCount(manualImageCount),

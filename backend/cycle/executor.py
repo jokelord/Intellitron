@@ -4,6 +4,8 @@ Cycle 执行器
 解释和执行 Cycle 步骤序列，通过 SSE 事件流报告进度。
 """
 
+from __future__ import annotations
+
 import asyncio
 import hashlib
 import inspect
@@ -12,13 +14,19 @@ import logging
 import math
 import time
 import uuid
+from contextlib import aclosing
 from datetime import UTC, datetime, timedelta
-from typing import AsyncGenerator
+from typing import TYPE_CHECKING, AsyncGenerator, Callable
 
 from backend.cycle.models import CycleStartRequest, CycleStepRequest, ScheduledMessageRequest
 from backend.cycle.run_registry import CycleRunRegistry, CycleRunConflict, CycleRunNotFound
 from backend.cycle.scheduler import ScheduledTrack, validate_timezone
 from backend.agent.tool_configuration import AgentToolConfigurationRequest
+from backend.llm_service import LLMService, Message, prepare_multimodal_messages
+from backend.vision.validation import redact_data_urls
+
+if TYPE_CHECKING:
+    from backend.cycle.camera import CameraIdentity
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +50,8 @@ class CycleExecutor:
         max_depth: int = 5,
         max_duration: int = 3600,
         *,
+        llm_service: LLMService | None = None,
+        bind_camera_indices: Callable[[set[int]], dict[int, CameraIdentity | None]] | None = None,
         timeout_policy: str = "exempt_cycle_run",
         scheduled_track_max_duration_seconds: int = 2592000,
         max_scheduled_message_days: int = 30,
@@ -52,6 +62,8 @@ class CycleExecutor:
     ):
         self._agent_runner = agent_runner
         self._camera_service = camera_service
+        self._llm_service = llm_service
+        self._bind_camera_indices = bind_camera_indices
         self._max_depth = max_depth
         self._max_duration = max_duration
         if timeout_policy not in ("exempt_cycle_run", "legacy_bounded"):
@@ -297,7 +309,7 @@ class CycleExecutor:
             if record.cancel_event.is_set():
                 raise _CycleCancelled() from exc
             yield self._sse_event("scheduled_message_failed" if metadata["track"] == "scheduled" else "step_failed", {
-                **metadata, "path": path, "error": str(exc), "error_category": type(exc).__name__,
+                **metadata, "path": path, "error": redact_data_urls(exc), "error_category": type(exc).__name__,
                 "scope": "dispatch", "continuing": True,
             })
         finally:
@@ -343,6 +355,19 @@ class CycleExecutor:
                 "total_steps": len(request.steps), "timezone": request.timezone,
                 "request_fingerprint": record.request_fingerprint,
                 "show_agent_steps": request.show_agent_steps})
+            if self._bind_camera_indices is not None:
+                indices = {index for step in request.scheduled_messages for index in (step.photo or ())}
+                pending = list(request.steps)
+                while pending:
+                    step = pending.pop()
+                    if step.type == "message":
+                        indices.update(step.photo or ())
+                    elif step.type == "cycle":
+                        pending.extend(step.cycle_steps or ())
+                if indices:
+                    record.camera_bindings = await asyncio.to_thread(self._bind_camera_indices, indices)
+                if cancel_event.is_set():
+                    raise _CycleCancelled()
             record.scheduler_task = asyncio.create_task(self._scheduler_clock(record), name=f"cycle-clock:{session_id}")
             async for event in self._execute_steps(
                 session_id=session_id,
@@ -385,6 +410,8 @@ class CycleExecutor:
             self._agent_session_ids.pop(session_id, None)
             self._message_step_counter.pop(session_id, None)
             self._last_compact_cycle_step.pop(session_id, None)
+            record.chat_history.clear()
+            record.camera_bindings = None
             record.finish(terminal, {"type": f"cycle_{terminal}", "total_duration": round(time.monotonic() - start_time, 2), **terminal_data})
 
     async def _execute_steps(
@@ -421,6 +448,7 @@ class CycleExecutor:
             if (
                 i > 0
                 and step.type == "message"
+                and agent_mode
                 and share_context
                 and self._agent_runner is not None
                 and getattr(self._agent_runner, "compact_orchestrator", None) is not None
@@ -540,10 +568,13 @@ class CycleExecutor:
 
         # 拍照
         if step.photo:
+            if self._camera_service is None:
+                raise RuntimeError("Cycle 摄像头服务未启用")
             logger.info("Cycle 步骤 %s: 准备从摄像头 %s 拍照", path, step.photo)
             # OpenCV warm-up/read is synchronous; do not stall the single
             # scheduler clock or SSE heartbeats while the arbiter captures.
-            results = await asyncio.to_thread(self._camera_service.capture, step.photo)
+            capture_kwargs = {"bindings": record.camera_bindings} if record.camera_bindings is not None else {}
+            results = await asyncio.to_thread(self._camera_service.capture, step.photo, **capture_kwargs)
             if record.cancel_event.is_set():
                 raise _CycleCancelled()
             for r in results:
@@ -591,13 +622,19 @@ class CycleExecutor:
             num_photos,
         )
         message = step.message or ""
-        llm_session_id = self._derive_agent_session_id(
-            record.agent_identity_seed,
-            share_context=share_context,
-        )
+        if not message.strip() and not images:
+            raise ValueError("Cycle 未取得可用图片，且消息没有文字" if step.photo else "Cycle 消息为空")
         full_content = ""
 
-        if agent_mode and self._agent_runner:
+        if agent_mode:
+            if self._agent_runner is None:
+                raise RuntimeError("Cycle Agent 服务未启用")
+            if images and not message.strip():
+                message = "(图片已附加，请分析)"
+            llm_session_id = self._derive_agent_session_id(
+                record.agent_identity_seed,
+                share_context=share_context,
+            )
             record.agent_session_ids.add(llm_session_id)
             store = getattr(self._agent_runner, "sessions", None)
             if hasattr(store, "pin_cycle_session"):
@@ -692,15 +729,9 @@ class CycleExecutor:
                 if cancelled:
                     raise asyncio.CancelledError()
         else:
-            # 非 agent 模式暂未实现
-            yield self._sse_event(
-                "llm_chunk",
-                {
-                    "content": f"[非 Agent 模式暂未实现: {message}]",
-                    "role": "assistant",
-                },
-            )
-            full_content = f"[非 Agent 模式暂未实现: {message}]"
+            async for content in self._stream_chat(record, message, images, share_context, enable_thinking):
+                full_content += content
+                yield self._sse_event("llm_chunk", {"content": content, "role": "assistant"})
 
         yield self._sse_event(
             "llm_done",
@@ -709,6 +740,47 @@ class CycleExecutor:
                 "path": path,
             },
         )
+
+    async def _stream_chat(self, record, message, images, share_context, enable_thinking):
+        service = self._llm_service
+        if service is None:
+            raise RuntimeError("Cycle Chat 推理服务未启用")
+
+        user = Message(role="user", content=message)
+        if images:
+            parts = [{"type": "text", "text": message}] if message else []
+            parts.extend({"type": "image_url", "image_url": {"url": image}} for image in images)
+            model_config = getattr(getattr(service, "config", None), "model", None)
+            [user] = prepare_multimodal_messages(
+                [Message(role="user", content=parts)],
+                max_image_dimension=getattr(model_config, "max_image_dimension", None),
+            )
+
+        history = record.chat_history if share_context else []
+        stream = service.chat_stream_async(
+            messages=[*history, user],
+            request_id=str(uuid.uuid4()),
+            extra_body={"chat_template_kwargs": {"enable_thinking": enable_thinking}},
+            preserve_prompt_shape=True,
+        )
+        controlled_stream = self._stream_until_stopped(stream, record.cancel_event)
+        answer = []
+        async with aclosing(stream), aclosing(controlled_stream):
+            async for chunk in controlled_stream:
+                if chunk.get("transport_error"):
+                    raise RuntimeError(chunk["transport_error"])
+                if chunk.get("aborted"):
+                    raise _CycleCancelled()
+                content = chunk.get("content")
+                if isinstance(content, str) and content:
+                    answer.append(content)
+                    yield content
+        if record.cancel_event.is_set():
+            raise _CycleCancelled()
+        if not answer:
+            raise RuntimeError("Cycle Chat 未收到模型回复")
+        if share_context:
+            history.extend((user, Message(role="assistant", content="".join(answer))))
 
     async def _finish_agent_dispatch(self, record, admission, scopes, controlled_stream, stream):
         capture = getattr(self._agent_runner, "capture_agent_request_run_scopes", None)

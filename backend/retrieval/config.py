@@ -6,6 +6,7 @@ import math
 import yaml
 from .decoding import normalize_encoding
 from .state import require_source_path
+from .zvec_store import MAX_QUERY_TOPK
 
 
 def resolve_local_memory_path(project_root: str | Path, value: str | Path) -> Path:
@@ -107,6 +108,8 @@ class LocalMemoryConfig:
             raise ValueError('local memory requires CPU, 384 dimensions and local_files_only=true')
         if self.retrieval.candidate_k < self.retrieval.top_k:
             raise ValueError('candidate_k must be >= top_k')
+        if self.retrieval.candidate_k > MAX_QUERY_TOPK:
+            raise ValueError(f'candidate_k must be <= {MAX_QUERY_TOPK}')
         if self.chunking.overlap_chars >= self.chunking.max_chars or not 16 <= self.chunking.max_tokens <= 512:
             raise ValueError('invalid chunking overlap or token limit')
         root = Path(project_root).expanduser().absolute()

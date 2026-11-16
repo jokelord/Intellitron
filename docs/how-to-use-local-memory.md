@@ -73,11 +73,11 @@ Vision 使用本轮文本查询；没有文本的纯图片消息跳过检索。�
 | `decoding.encoding` | auto | 全局解码策略：自动识别或显式受支持编码 |
 | `decoding.overrides` | {} | 相对源目录的精确文件路径到显式编码映射 |
 | `chunking.max_chars` | 200 | 每块 Unicode 字符数上限；代码默认 1000 |
-| `chunking.overlap_chars` | 16 | 相邻片段字符重叠上限；代码默认 120 |
+| `chunking.overlap_chars` | 8 | 相邻片段字符重叠上限；代码默认 120 |
 | `chunking.max_tokens` | 320 | embedding 输入安全 token 上限，包含前缀和 special tokens |
 | `retrieval.min_similarity` | 0.82 | 直接命中种子的余弦相似度下限，代码默认 0.80 |
-| `retrieval.candidate_k` | 16 | zvec 在相似度过滤和种子选择前返回的最近向量候选数 |
-| `retrieval.top_k` | 4 | 邻接扩展前的直接命中种子数上限 |
+| `retrieval.candidate_k` | 25 | zvec 在相似度过滤和种子选择前返回的最近向量候选数，上限为 100000 |
+| `retrieval.top_k` | 5 | 邻接扩展前的直接命中种子数上限 |
 | `retrieval.adjacent_distance` | 2 | 同文件同版本中向种子两侧各扩展的块数；非负整数，0 仅保留种子 |
 | `retrieval.max_injected_chars` | 6000 | 整个引用尾部字符上限 |
 | `retrieval.timeout_ms` | 4000 | 包含排队、编码、验证和组装的等待预算；代码默认 1500ms |
@@ -96,6 +96,8 @@ max_chars 和 max_tokens 同时生效，中文与英文的实际 chunk 长度可
 
 源目录缺失/不可读、扫描不完整或超过资源上限不会被解释为所有文件删除。符号链接、越界路径、解码失败和读取中变化的文件会跳过。多 backend worker 不能共享可写 zvec collection；保持单 worker。
 
-变更 encoder artifact、切分参数或解码策略会建立新的 collection generation；普通文件增删改只局部更新。损坏 manifest/collection 会降级并保留数据供诊断，不自动删除源文件。
+`manifest.json` 的读写上限为 64 MiB，每条恢复 journal 的读写上限为 16 MiB。超过上限的写入会保留上次已提交的记录，服务状态报告 `state_size_limit`。后端打开 zvec collection 前检查其目录和已有文件，拒绝符号链接和特殊文件。zvec SDK 按路径打开索引，运行期间请避免外部程序改动派生索引目录。
+
+变更 encoder artifact、切分参数或解码策略会建立新的 collection generation；普通文件增删改只局部更新。`embedding.batch_size` 只调整编码批量，旧版使用默认批大小 8 的索引可直接复用，旧版使用自定义批大小生成的索引升级时需重建一次。损坏 manifest/collection 会降级并保留数据供诊断，不自动删除源文件。
 
 自动化开发与验证只使用临时目录中的合成 Markdown/纯文本和独立测试索引，不读取、列出或遍历仓库实际 `memory/agent-local/` 及真实索引目录。需要用私人记忆校准相似度与切分参数时，由用户本人执行和观察结果。

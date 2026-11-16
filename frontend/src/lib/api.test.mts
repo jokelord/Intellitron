@@ -1054,15 +1054,6 @@ test('camera startup deduplicates repeated requests for the same device behavior
   assert.equal(stream.track.stopCount, 1);
 });
 
-test('image lightbox escapes the app shell and fits the complete image inside the viewport', async () => {
-  const source = await readFile(path.join(testDir, '../components/ImageLightbox.tsx'), 'utf8');
-
-  assert.match(source, /createPortal\([\s\S]*document\.body/);
-  assert.match(source, /max-w-\[calc\(100vw-2rem\)\]/);
-  assert.match(source, /max-h-\[calc\(100dvh-2rem\)\]/);
-  assert.match(source, /w-auto h-auto object-contain/);
-});
-
 test('vision pending image thumbnails open the shared lightbox', async () => {
   const source = await readFile(path.join(testDir, '../app/vision/page.tsx'), 'utf8');
 

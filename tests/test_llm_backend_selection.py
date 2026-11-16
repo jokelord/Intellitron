@@ -1,6 +1,8 @@
 """Tests for backend/provider selection overrides."""
 
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import sys
 import types
 import json
@@ -25,6 +27,7 @@ from backend.llm_service import (
     VLLMProvider,
     abort_request_by_id,
     abort_request,
+    abort_sglang_request,
     active_upstream_request_ids,
     is_request_aborted,
     resolve_backend_context_length,
@@ -134,7 +137,20 @@ def test_sglang_provider_accepts_request_id_for_abortable_streams():
         )
 
     request_data = stream_generate.call_args.args[0]
-    assert request_data["request_id"] == "req-123"
+    assert request_data["rid"] == "req-123"
+    assert "request_id" not in request_data
+    unregister_request("req-123")
+
+
+def test_sglang_targeted_abort_uses_the_provider_rid():
+    client = MagicMock()
+    client.__enter__.return_value = client
+    client.post.return_value.status_code = 200
+
+    with patch("httpx.Client", return_value=client):
+        assert abort_sglang_request("http://sglang", "req-123")
+
+    client.post.assert_called_once_with("http://sglang/abort_request", json={"rid": "req-123"})
 
 
 def test_sglang_provider_preserves_zero_temperature_and_merges_extra_body():
@@ -630,6 +646,202 @@ def test_vllm_abort_closes_upstream_without_sglang_abort():
         unregister_request(request_id)
 
 
+@pytest.fixture
+def stalled_openai_server():
+    request_received = threading.Event()
+    disconnected = threading.Event()
+    bodies = []
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):
+            bodies.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            if self.path.endswith("/with-headers/chat/completions"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+            request_received.set()
+            self.connection.settimeout(4)
+            try:
+                if self.connection.recv(1) == b"":
+                    disconnected.set()
+            except OSError:
+                pass
+            self.close_connection = True
+
+        def log_message(self, *_args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}", request_received, disconnected, bodies
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@pytest.mark.parametrize("provider_class", [VLLMProvider, OpenAICompatibleProxyProvider])
+@pytest.mark.parametrize("phase", ["before-headers", "with-headers"])
+def test_openai_provider_stop_interrupts_stalled_http_and_emits_abort(
+    provider_class, phase, stalled_openai_server,
+):
+    url, received, disconnected, bodies = stalled_openai_server
+    provider = provider_class(get_config())
+    provider._api_url = f"{url}/{phase}"
+    provider._timeout = 4
+    request_id = f"test-{provider_class.__name__}-{phase}"
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(lambda: list(provider.generate(
+            messages=[Message(role="user", content="hi")], request_id=request_id, stream=True,
+        )))
+        assert received.wait(2)
+        assert abort_request_by_id(request_id)
+        assert disconnected.wait(1.5), "Stop did not disconnect the upstream promptly"
+        assert future.result(timeout=1.5) == [{"content": None, "reasoning": None, "aborted": True}]
+    assert len(bodies) == 1
+    assert request_id not in active_upstream_request_ids()
+    assert not is_request_aborted(request_id)
+
+
+def test_agent_stop_does_not_retry_an_empty_cancelled_vllm_stream(stalled_openai_server):
+    from smolagents.models import ChatMessage, MessageRole
+    from backend.agent.local_llm_model import LocalLLMModel
+
+    url, received, disconnected, bodies = stalled_openai_server
+    service = LLMService(config=get_config())
+    provider = VLLMProvider(service.config)
+    provider._loaded = True
+    provider._api_url = f"{url}/with-headers"
+    provider._timeout = 0.8
+    service._provider = provider
+    service._active_backend = "vllm"
+    model = LocalLLMModel(service)
+    request_id = "test-stopped-before-any-delta"
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(lambda: list(model.generate_stream(
+            [ChatMessage(role=MessageRole.USER, content="hi")], request_id=request_id,
+        )))
+        assert received.wait(2)
+        assert abort_request_by_id(request_id)
+        assert future.result(timeout=3) == []
+
+    assert model.was_stream_aborted(request_id)
+    assert len(bodies) == 1
+    assert disconnected.is_set()
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_close_after_abort_does_not_repeat_stop(stalled_openai_server):
+    url, received, _, _ = stalled_openai_server
+    service = LLMService(config=get_config())
+    provider = VLLMProvider(service.config)
+    provider._loaded = True
+    provider._api_url = f"{url}/with-headers"
+    provider._timeout = 1
+    service._provider = provider
+    service._active_backend = "vllm"
+    request_id = "test-close-after-chat-abort"
+    stream = service.chat_stream_async([Message(role="user", content="hi")], request_id=request_id)
+    first = asyncio.create_task(anext(stream))
+
+    assert await asyncio.to_thread(received.wait, 2)
+    assert abort_request_by_id(request_id)
+    assert (await asyncio.wait_for(first, 2))["aborted"]
+    await stream.aclose()
+
+    assert not is_request_aborted(request_id)
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_close_after_transport_error_does_not_issue_stop(stalled_openai_server):
+    url, _, _, _ = stalled_openai_server
+    service = LLMService(config=get_config())
+    provider = VLLMProvider(service.config)
+    provider._loaded = True
+    provider._api_url = f"{url}/with-headers"
+    provider._timeout = 0.2
+    service._provider = provider
+    service._active_backend = "vllm"
+    request_id = "test-close-after-chat-transport-error"
+    stream = service.chat_stream_async([Message(role="user", content="hi")], request_id=request_id)
+
+    assert (await asyncio.wait_for(anext(stream), 2))["transport_error"].startswith("ReadTimeout")
+    await stream.aclose()
+
+    assert not is_request_aborted(request_id)
+
+
+def test_stop_success_does_not_depend_on_worker_still_being_registered():
+    request_id = "test-provider-finished-while-stopping"
+    registration = register_request(request_id)
+    register_upstream_stream(request_id, "vllm", lambda: unregister_request(request_id, registration))
+
+    assert abort_request_by_id(request_id)
+    assert not is_request_aborted(request_id)
+
+
+@pytest.mark.parametrize("provider_class", [SGLangProvider, VLLMProvider, OpenAICompatibleProxyProvider])
+def test_superseded_provider_stream_never_starts_http_request(provider_class):
+    provider = provider_class(get_config())
+    request_id = f"test-superseded-{provider_class.__name__}"
+    messages = [Message(role="user", content="hi")]
+    old_stream = provider.generate(messages, request_id=request_id, stream=True)
+    new_registration = register_request(request_id)
+
+    try:
+        with patch("httpx.Client") as client:
+            chunks = list(old_stream)
+        assert chunks == [{"content": None, "reasoning": None, "aborted": True}]
+        client.assert_not_called()
+        assert not is_request_aborted(request_id)
+    finally:
+        unregister_request(request_id, new_registration)
+
+
+@pytest.mark.parametrize("provider_class", [SGLangProvider, VLLMProvider, OpenAICompatibleProxyProvider])
+def test_provider_finish_reason_abort_ends_stream_without_a_local_stop(provider_class):
+    provider = provider_class(get_config())
+    response = MagicMock(status_code=200)
+    response.iter_text.return_value = iter([
+        'data: {"choices":[{"delta":{},"finish_reason":"abort"}]}\n\n',
+        'data: [DONE]\n\n',
+    ])
+    client = MagicMock()
+    client.__enter__.return_value = client
+    client.stream.return_value.__enter__.return_value = response
+
+    with patch("httpx.Client", return_value=client):
+        chunks = list(provider.generate(messages=[Message(role="user", content="hi")], stream=True))
+
+    assert chunks == [{"content": None, "reasoning": None, "aborted": True}]
+
+
+def test_sglang_stream_eof_after_stop_is_aborted():
+    provider = SGLangProvider(get_config())
+    request_id = "test-sglang-eof-after-stop"
+    response = MagicMock(status_code=200)
+
+    def cancelled_eof():
+        abort_request(request_id)
+        return iter(())
+
+    response.iter_text.side_effect = cancelled_eof
+    client = MagicMock()
+    client.__enter__.return_value = client
+    client.stream.return_value.__enter__.return_value = response
+
+    with patch("httpx.Client", return_value=client):
+        chunks = list(provider.generate(
+            messages=[Message(role="user", content="hi")], request_id=request_id, stream=True,
+        ))
+
+    assert chunks == [{"content": None, "reasoning": None, "aborted": True}]
+
+
 def test_sglang_abort_closes_upstream_and_calls_targeted_abort():
     request_id = "req-sglang-abort"
     closer = MagicMock()
@@ -652,6 +864,22 @@ def test_sglang_abort_closes_upstream_and_calls_targeted_abort():
     finally:
         unregister_upstream_stream(request_id, registration)
         unregister_request(request_id)
+
+
+def test_sglang_stop_does_not_leave_pending_abort_if_provider_finishes_during_rpc():
+    request_id = "test-sglang-finished-during-stop"
+    registration = register_request(request_id)
+    upstream_registration = register_upstream_stream(request_id, "sglang", MagicMock())
+
+    def provider_abort(_url, _rid):
+        unregister_upstream_stream(request_id, upstream_registration)
+        unregister_request(request_id, registration)
+        return True
+
+    with patch("backend.llm_service.abort_sglang_request", side_effect=provider_abort):
+        assert abort_request_by_id(request_id, "http://sglang", require_provider_abort=True)
+
+    assert not is_request_aborted(request_id)
 
 
 def test_strict_vllm_stop_closes_upstream_without_sglang_probe():

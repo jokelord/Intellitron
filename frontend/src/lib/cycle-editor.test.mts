@@ -88,3 +88,39 @@ test('unavailable optional storage falls back to configured editable defaults', 
   try { h.start(); assert.equal(h.calls.length, 1); await Promise.resolve(); }
   finally { h.close(); }
 });
+
+for (const kind of ['ordinary', 'nested', 'scheduled'] as const) {
+  test(`Vision ${kind} camera inputs keep malformed entries visible and block Start`, async () => {
+    const step = { type: 'message', message: 'inspect', photo: [2] };
+    const schedule = { id: 'a', time: '09:00:00', recurrence: 'once', day_count: 1, message: 'inspect', photo: [2] };
+    const steps = kind === 'ordinary' ? [step] : kind === 'nested'
+      ? [{ type: 'cycle', cycle_count: 1, cycle_steps: [step] }]
+      : [];
+    const h = renderEditor({ vision: true, saved: { steps, scheduledMessages: kind === 'scheduled' ? [schedule] : [] } });
+    const field = () => h.renderer.findOne((node: any) => node.type === 'input' && node.props.placeholder === 'e.g. 0, 1');
+    const change = (value: string) => h.renderer.act(() => field().props.onChange({ target: { value } }));
+    try {
+      for (const input of ['1x, 2', '1.5', '0,', '0, -1', '9007199254740992', '0, 0']) {
+        change(input);
+        assert.equal(field().props.value, input);
+        assert.equal(field().props['aria-invalid'], true);
+        h.start();
+        assert.equal(h.calls.length, 0);
+        assert.equal(h.writes(), 0);
+      }
+
+      h.renderer.click(h.renderer.findOne((node: any) => node.props['aria-label'] === '折叠编程循环'));
+      h.start();
+      assert.equal(h.calls.length, 0);
+      h.renderer.click(h.renderer.findOne((node: any) => node.props['aria-label'] === '展开编程循环'));
+      change('0, 1');
+      h.start();
+      assert.equal(h.calls.length, 1);
+      const [submittedSteps, submittedSchedules] = h.calls[0] as [any[], any[]];
+      const submitted = kind === 'scheduled' ? submittedSchedules[0] : kind === 'nested' ? submittedSteps[0].cycle_steps[0] : submittedSteps[0];
+      assert.deepEqual(submitted.photo, [0, 1]);
+      assert.deepEqual(Object.keys(submitted).sort(), [...Object.keys(kind === 'scheduled' ? schedule : step)].sort());
+      await Promise.resolve();
+    } finally { h.close(); }
+  });
+}

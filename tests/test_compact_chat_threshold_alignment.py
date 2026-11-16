@@ -294,19 +294,11 @@ def test_get_stream_usage_falls_back_when_tokencounter_missing(monkeypatch):
     `len // 4` heuristic is the documented fallback. Pin that the
     function does NOT raise and returns a dict.
     """
-    from backend.llm_service import LLMService as LLMServiceCls
-
     svc = _make_service_with_scoped_request(
         messages=[{"role": "user", "content": "hello world"}],
     )
     # Force TokenCounter import to fail by stubbing the module.
     import sys
-
-    real_modules = {
-        name: mod
-        for name, mod in sys.modules.items()
-        if name.startswith("backend.compact.tokenizer")
-    }
 
     class _BoomTokenizer:
         @classmethod
@@ -315,17 +307,10 @@ def test_get_stream_usage_falls_back_when_tokencounter_missing(monkeypatch):
 
     fake = MagicMock()
     fake.TokenCounter = _BoomTokenizer
-    sys.modules["backend.compact.tokenizer"] = fake
+    monkeypatch.setitem(sys.modules, "backend.compact.tokenizer", fake)
 
-    try:
-        usage = svc.get_stream_usage("hi", request_id="usage-test")
-        # Fallback: legacy heuristic. Just confirm it returns a dict with
-        # the right shape; the values are deliberately the rough estimate.
-        assert usage is not None
-        assert "prompt_tokens" in usage
-        assert "completion_tokens" in usage
-        assert "total_tokens" in usage
-    finally:
-        for name, mod in real_modules.items():
-            sys.modules[name] = mod
-        sys.modules.pop("backend.compact.tokenizer", None)
+    usage = svc.get_stream_usage("hi", request_id="usage-test")
+    assert usage is not None
+    assert "prompt_tokens" in usage
+    assert "completion_tokens" in usage
+    assert "total_tokens" in usage

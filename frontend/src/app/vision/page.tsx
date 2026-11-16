@@ -20,7 +20,7 @@ import { useConversationVoice } from '@/lib/conversation/use-conversation-voice'
 import { useConversationCommands } from '@/lib/conversation/use-conversation-commands';
 import { clearConversation, confirmConversationSettings, finalizeConversationStop, stopOrdinaryConversation } from '@/lib/conversation/conversation-actions';
 import { hasVisionConversationCapability } from '@/lib/vision-automation/use-vision-conversation-adapter';
-import { useConversationSend, createConversationTurnMessages } from '@/lib/conversation/use-conversation-send';
+import { useConversationSend, createConversationTurnMessages, type ConversationDraft } from '@/lib/conversation/use-conversation-send';
 import { rejectConversationToolAdmission } from '@/lib/conversation/conversation-tool-admission';
 import React, { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo, useReducer } from 'react';
 import { flushSync } from 'react-dom';
@@ -128,6 +128,9 @@ import ManagerParallelDispatchCard from '@/components/ManagerParallelDispatchCar
 import GlassJellySurface from '@/components/GlassJellySurface';
 import { HoverHint } from '@/components/HoverHint';
 import ImageUploader from '@/components/ImageUploader';
+import VisionDraftImageStrip from '@/components/VisionDraftImageStrip';
+import { useManualMediaAdmission } from '@/lib/use-manual-media-admission';
+import { rotateDraftCameraPhoto, type VisionDraftImage } from '@/lib/vision-draft-image';
 import MessageTemplateMenu from '@/components/MessageTemplateMenu';
 import ImagePreview from '@/components/ImagePreview';
 import AgentStepDisplay from '@/components/AgentStepDisplay';
@@ -159,6 +162,7 @@ import VisionAutomationStatusRing from '@/components/VisionAutomationStatusRing'
 import HistoricalImageSummaryCard from '@/components/HistoricalImageSummaryCard';
 import {
   loadVisionAutomationConfig,
+  resolveVisionAutomationImageLimit,
   saveVisionAutomationPreferences,
   validateVisionAutomationServerConfig,
   type VisionAutomationServerConfig,
@@ -166,6 +170,7 @@ import {
 import {
   acquireCameraCaptureSource,
   acquireDisplayCaptureSource,
+  raceWithAbort,
   requestBrowserDisplayMedia,
 } from '@/lib/vision-automation/capture-source';
 import { browserMediaSourceRegistry } from '@/lib/vision-automation/media-source-registry';
@@ -173,8 +178,8 @@ import {
   useVisionAutomation,
   type VisionAutomationSubmitInput,
 } from '@/lib/vision-automation/use-vision-automation';
-import type { AutomationBinding, SourceDescriptor } from '@/lib/vision-automation/types';
-import type { VisionAutomationSourceHealth } from '@/lib/vision-automation/ui-contracts';
+import type { AutomationBinding, FrameRotationDegrees, SourceDescriptor } from '@/lib/vision-automation/types';
+import { MANUAL_IMAGE_HARD_LIMIT, type VisionAutomationSourceHealth } from '@/lib/vision-automation/ui-contracts';
 import type { RequestStatusResult } from '@/lib/vision-automation/send-contract';
 import {
   AcceptanceMutationRegistry,
@@ -262,9 +267,10 @@ function toAutomationConfig(response: ConfigResponse): VisionAutomationServerCon
     initialJpegQuality: automation.initial_jpeg_quality,
     minimumJpegQuality: automation.minimum_jpeg_quality,
     minimumImageDimensionPx: automation.minimum_image_dimension_px,
-    maxImageDimensionPx: response.vision?.max_image_dimension
-      ?? response.vision?.camera_max_dimension
-      ?? 1024,
+    maxImageDimensionPx: resolveVisionAutomationImageLimit(
+      response.vision?.camera_max_dimension,
+      response.vision?.max_image_dimension,
+    ),
     base64EncodeConcurrency: automation.base64_encode_concurrency,
     maxRequestBodyBytes: automation.max_request_body_bytes,
     requestStatusTtlSeconds: automation.request_status_ttl_seconds,
@@ -313,10 +319,49 @@ import {
  */
 export default function VisionChat() {
   const conversationState = useConversationState();
+  const {isManualCompacting, manualCompactRef} = conversationState;
   const { messages, setMessages, input, setInput, isLoading, setIsLoading, stoppedMessageId, setStoppedMessageId, stoppedTrackedMessageIds, setStoppedTrackedMessageIds, showSettings, setShowSettings, settingsTab, setSettingsTab, pendingSettings, setPendingSettings, agentSessionId, setAgentSessionId, agentToolState, dispatchAgentToolState, agentToolCatalog, setAgentToolCatalog, agentToolNotice, setAgentToolNotice, unknownAgentToolNoticeShownRef, chatSessionId, setChatSessionId, recoveryCandidate, setRecoveryCandidate, attachedRecoverySessionId, setAttachedRecoverySessionId, recoveryError, setRecoveryError, currentRequestId, setCurrentRequestId, settings, setSettings, settingsRef, localMemoryRequestsRef, chatHistoryRequestsRef, connectionStatus, setConnectionStatus, modelName, setModelName, maxContextLength, setMaxContextLength, serverDefaults, setServerDefaults, runtimeContextConfig, setRuntimeContextConfig, webUIConfig, setWebUIConfig, yamlMessageTemplates, setYamlMessageTemplates, messageTemplates, setMessageTemplates, messageTemplateImmediateSend, setMessageTemplateImmediateSend, messageTemplateStorageError, setMessageTemplateStorageError, voiceConfig, setVoiceConfig, dictationMagicSendSettings, setDictationMagicSendSettings, showDictationMagicSendSettings, setShowDictationMagicSendSettings, inputMode, setInputMode, inputModeRef, selectedSkinId, setSelectedSkinId, pendingSkinId, setPendingSkinId, showInputActions, setShowInputActions, runtimeTimeContext, setRuntimeTimeContext, agentEntryAgentName, setAgentEntryAgentName, isLoadingRef, inputRef, abortControllerRef, recoveryCoordinatorRef, bookmarkTransactionsRef, liveChatAttachmentsRef, liveAgentAttachmentsRef, currentRequestIdRef, hasLoadedSettingsRef, pendingKeyboardVoiceReplayRef, releaseVoiceReplayRef, voiceModeTransitionRef, isHydratedRef, skippedInitialSettingsPersistRef, manuallyToggledReasoningIdsRef, stopWasClickedRef, activeAgentRunRef, messagesRef, lightboxSrc, setLightboxSrc, slashMenu, setSlashMenu, collapsedCompact, setCollapsedCompact, newlyCompactMarkedRef } = conversationState;
 
-  const [images, setImages] = useState<string[]>([]);
+  const [draftImages, setDraftImages] = useState<VisionDraftImage[]>([]);
+  const images = useMemo(() => draftImages.map((image) => image.dataUrl), [draftImages]);
+  const queuedDraftImages = useRef(new WeakMap<ConversationDraft, VisionDraftImage[]>());
   const [imagesKey, setImagesKey] = useState(0);
+  const draftImageRotations = useRef(new Map<string, AbortController>());
+  const [rotatingDraftImageIds, setRotatingDraftImageIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [draftRotationError, setDraftRotationError] = useState<string | null>(null);
+  const [manualMediaDraftRevision, setManualMediaDraftRevision] = useState(0);
+  const manualMediaDraftRef = useRef<AbortController | null>(null);
+  const pendingManualMediaRef = useRef(0);
+  const [hasPendingManualMedia, setHasPendingManualMedia] = useState(false);
+  const getManualMediaDraftSignal = useCallback(() => {
+    manualMediaDraftRef.current ??= new AbortController();
+    return manualMediaDraftRef.current.signal;
+  }, []);
+  const invalidateManualMediaDraft = useCallback(() => {
+    manualMediaDraftRef.current?.abort();
+    manualMediaDraftRef.current = null;
+    setDraftRotationError(null);
+    setManualMediaDraftRevision(previous => previous + 1);
+  }, []);
+  const beginDraftRotation = useManualMediaAdmission(getManualMediaDraftSignal);
+  const replaceDraftImages = useCallback((dataUrls: string[]) => {
+    setDraftImages(dataUrls.map((dataUrl) => ({ id: generateId(), dataUrl })));
+  }, []);
+  const trackManualMediaProcessing = useCallback((signal?: AbortSignal) => {
+    if (signal?.aborted) return () => undefined;
+    pendingManualMediaRef.current++;
+    setHasPendingManualMedia(true);
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      signal?.removeEventListener('abort', finish);
+      pendingManualMediaRef.current--;
+      setHasPendingManualMedia(pendingManualMediaRef.current > 0);
+    };
+    signal?.addEventListener('abort', finish, {once: true});
+    return finish;
+  }, []);
 
   const [isAnswerNowLoading, setIsAnswerNowLoading] = useState(false);
 
@@ -324,6 +369,7 @@ export default function VisionChat() {
 
   const [visionCapabilityConfirmed, setVisionCapabilityConfirmed] = useState(false);
   const [hasPendingAcceptance, setHasPendingAcceptance] = useState(false);
+  const compactBlockingSendPreparationsRef = useRef(0);
 
   // Cycle state
 
@@ -352,7 +398,15 @@ export default function VisionChat() {
   const [selectedAutomationSourceIds, setSelectedAutomationSourceIds] = useState<Set<string>>(
     () => new Set(['desktop']),
   );
-  const [activeAutomationSources, setActiveAutomationSources] = useState<SourceDescriptor[]>([]);
+  const [automationSourceRotations, setAutomationSourceRotations] = useState<ReadonlyMap<string, FrameRotationDegrees>>(
+    () => new Map(),
+  );
+  const [activeAutomationSources, setActiveAutomationSources] = useState<readonly SourceDescriptor[]>([]);
+  const automationStartGuardRef = useRef<string | null>(null);
+  const automationSourceSnapshotRef = useRef<{
+    automationTaskId: string;
+    sources: readonly SourceDescriptor[];
+  } | null>(null);
   const [automationPanelCollapsed, setAutomationPanelCollapsed] = useState(false);
   const [automationPageError, setAutomationPageError] = useState<string | null>(null);
   const [automationTerminalRevision, setAutomationTerminalRevision] = useState(0);
@@ -412,13 +466,14 @@ export default function VisionChat() {
     pollTerminal(): Promise<boolean>;
   }>());
   const isVisionRequestBusyNow = useCallback(() => isVisionRequestBusy(
-    isLoadingRef.current,
+    isLoadingRef.current || manualCompactRef.current !== null,
     automationTerminalEntriesRef.current.values(),
   ), []);
   const visionRequestBusy = isVisionRequestBusy(
     isLoading,
     automationTerminalEntriesRef.current.values(),
   );
+  const conversationBusy = visionRequestBusy || isManualCompacting;
 
   const { messageScrollContainerRef, messageContentRef, messageFooterRef } = useChatScrollFollow(messages, visionRequestBusy);
 
@@ -476,10 +531,12 @@ export default function VisionChat() {
   const visionAutomation = useVisionAutomation({
     disposeOnUnmount: false,
     config: automationConfig ?? DISABLED_AUTOMATION_CONFIG,
-    acquireSources: async ({ ownerId, signal, config: activeConfig }) => {
-      const selected = availableAutomationSources.filter((source) => (
-        selectedAutomationSourceIds.has(source.sourceId)
-      ));
+    acquireSources: async ({ binding, ownerId, signal, config: activeConfig }) => {
+      const snapshot = automationSourceSnapshotRef.current;
+      if(snapshot?.automationTaskId !== binding.automationTaskId) throw new Error('Vision automation source selection is stale');
+      // The controller is armed before acquisition, so it now guards against a duplicate Start.
+      if(automationStartGuardRef.current === binding.automationTaskId) automationStartGuardRef.current = null;
+      const selected = snapshot.sources;
       if(selected.length === 0) throw new Error('Select at least one Vision automation source');
       setActiveAutomationSources(selected);
       const frame = {
@@ -617,7 +674,13 @@ export default function VisionChat() {
     pageMode: 'vision', state: conversationState, setCycleConfig, onConfig: (configResponse) => {
       const capable = hasVisionConversationCapability(configResponse);
       setVisionCapabilityConfirmed(capable);
-      if(!capable) { setVisionConfig(null); setAutomationConfig(null); return; }
+      if(!capable) {
+        if (manualMediaDraftRef.current) invalidateManualMediaDraft();
+        replaceDraftImages([]);
+        setVisionConfig(null);
+        setAutomationConfig(null);
+        return;
+      }
       if(configResponse.vision) setVisionConfig({ maxImageSize: configResponse.vision.max_image_size, supportedFormats: configResponse.vision.supported_formats.split(','), maxImageTokens: configResponse.vision.max_image_tokens, cameraDimension: configResponse.vision.camera_max_dimension ?? 1024, captureDimension: configResponse.vision.capture_dimension ?? 1280 });
       const serverAutomationConfig = toAutomationConfig(configResponse);
       setAutomationConfig(serverAutomationConfig ? loadVisionAutomationConfig(serverAutomationConfig, window.localStorage).config : null);
@@ -686,15 +749,26 @@ export default function VisionChat() {
   /**
    * 发送消息
    */
-  const { messageQueue, setMessageQueue, enqueueIfBusy } = useConversationSend({ state: conversationState, busy: visionRequestBusy, isBusyNow: isVisionRequestBusyNow, sendQueued: draft => handleSend(draft.text, undefined, undefined, undefined, draft.images), restoreImages: images => { imagesRef.current = images; setImages(images); }, });
+  const { messageQueue, setMessageQueue, enqueueIfBusy } = useConversationSend({
+    state: conversationState, busy: conversationBusy, isBusyNow: isVisionRequestBusyNow,
+    sendQueued: draft => handleSend(draft.text, undefined, undefined, undefined, draft),
+    restoreImages: (dataUrls, draft) => {
+      imagesRef.current = dataUrls;
+      const attachments = draft && queuedDraftImages.current.get(draft);
+      if (attachments) setDraftImages(attachments);
+      else replaceDraftImages(dataUrls);
+    },
+  });
   const handleSend = useCallback(async (
     explicitText?: string,
     replay?: Message['voiceReplay'],
     automationInput?: VisionAutomationSubmitInput,
     magicSendSourceInput?: string,
-    queuedImages?: string[],
+    queuedDraft?: ConversationDraft,
   ) => {
-    const turnImages = queuedImages ?? images;
+    if (manualCompactRef.current) return;
+    if (!automationInput && !queuedDraft && pendingManualMediaRef.current > 0) return;
+    const turnImages = queuedDraft?.images ?? images;
     if(!visionCapabilityConfirmed && (automationInput || turnImages.length > 0)) { setAutomationPageError('Vision input requires an enabled Vision model.'); return; }
     const trimmedInput = (automationInput?.userText ?? explicitText ?? input).trim();
     const pending = pendingKeyboardVoiceReplayRef.current;
@@ -732,7 +806,13 @@ export default function VisionChat() {
     }
 
     // If currently loading, queue the message for later with its attached images.
-    if(!automationInput && enqueueIfBusy(trimmedInput, turnImages)) return;
+    if(!automationInput && enqueueIfBusy(trimmedInput, turnImages, (nextDraft) => {
+      const attachments = queuedDraft ? queuedDraftImages.current.get(queuedDraft) : draftImages;
+      if (attachments?.length === nextDraft.images.length
+        && attachments.every((image, index) => image.dataUrl === nextDraft.images[index])) {
+        queuedDraftImages.current.set(nextDraft, attachments);
+      }
+    })) return;
     // Generate a unique request ID for this chat request
     let requestId = automationInput?.requestId
       ?? `req_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
@@ -751,6 +831,7 @@ export default function VisionChat() {
     };
     let cleanupStage: Awaited<ReturnType<typeof visionAutomation.stageCleanupSend>> = null;
     if(!automationInput) {
+      compactBlockingSendPreparationsRef.current++;
       try {
         cleanupStage = await visionAutomation.stageCleanupSend(cleanupBinding, requestId);
         if(cleanupStage) {
@@ -760,6 +841,8 @@ export default function VisionChat() {
       } catch(error) {
         setAutomationPageError(error instanceof Error ? error.message : String(error));
         return;
+      } finally {
+        compactBlockingSendPreparationsRef.current--;
       }
     }
     const acceptanceBound = Boolean(automationInput || cleanupStage);
@@ -886,9 +969,9 @@ export default function VisionChat() {
         setInput((current) => pageMutation.magicSendSourceInput
           ? clearDictationMagicSendSourceIfUnchanged(current, pageMutation.magicSendSourceInput)
           : current.trim() === pageMutation.draftText ? '' : current);
-        setImages((current) => {
+        setDraftImages((current) => {
           const sent = pageMutation.manualImages;
-          return sent.every((image, index) => current[index] === image)
+          return sent.every((image, index) => current[index]?.dataUrl === image)
             ? current.slice(sent.length)
             : current;
         });
@@ -1342,6 +1425,7 @@ turn: { pageMode: 'vision', requestId, controller, interactionMode: 'chat', sess
   }, [
     input,
     images,
+    draftImages,
     messages,
     settings,
     connectionStatus,
@@ -1369,8 +1453,12 @@ turn: { pageMode: 'vision', requestId, controller, interactionMode: 'chat', sess
   }, [handleSend]);
 
   const sendConversationInput = (text?: string, replay?: Message['voiceReplay'], source?: string) => handleSend(text, replay, undefined, source);
-  const { voiceController, dictationMagicSendPending, handleVoiceModeChange, insertDictationTextAtCursor } = useConversationVoice({ state: conversationState, send: sendConversationInput, busy: visionRequestBusy, pendingAcceptance: hasPendingAcceptance, cycleRunning: cycleStatus === 'running' });
-  const { handleMessageTemplatesChange, handleRestoreMessageTemplates, handleMessageTemplateImmediateSendChange, handleInsertMessageTemplate, handleSendMessageTemplate, filteredSlashCommands, disabledCommandMap, handleSelectSlashCommand, handleSubmit, handleKeyDown, onInputChange } = useConversationCommands({ state: conversationState, pageMode: 'vision', busy: visionRequestBusy, cycleStatus, send: sendConversationInput, voiceController, buildRuntimeTimeContext });
+  const { voiceController, dictationMagicSendPending, handleVoiceModeChange, insertDictationTextAtCursor } = useConversationVoice({ state: conversationState, send: sendConversationInput, busy: conversationBusy, pendingAcceptance: hasPendingAcceptance, cycleRunning: cycleStatus === 'running' });
+  const { handleMessageTemplatesChange, handleRestoreMessageTemplates, handleMessageTemplateImmediateSendChange, handleInsertMessageTemplate, handleSendMessageTemplate, filteredSlashCommands, disabledCommandMap, handleSelectSlashCommand, handleSubmit, handleKeyDown, onInputChange } = useConversationCommands({ state: conversationState, pageMode: 'vision', busy: conversationBusy,
+    isBusyNow: () => isVisionRequestBusyNow() || pendingAcceptanceRequestRef.current !== null
+      || compactBlockingSendPreparationsRef.current > 0 || cycleStartGuardRef.current.active
+      || visionAutomation.controller.getState().phase === 'freezing',
+    cycleStatus, send: sendConversationInput, voiceController, buildRuntimeTimeContext });
 
   // 听写：把最终转写插入输入框光标处（未聚焦则追加到末尾）
 
@@ -1427,16 +1515,15 @@ turn: { pageMode: 'vision', requestId, controller, interactionMode: 'chat', sess
     if(!pageGenerationReady || visionAutomation.controller.hasCleanupSendInFlight() || !canStartVisionAutomation({
       enabled: Boolean(automationConfig?.enabled),
       cycleRunning: cycleStatus === 'running',
-      startGuardActive: cycleStartGuardRef.current.active,
-      armed: visionAutomation.state.armed,
+      startGuardActive: cycleStartGuardRef.current.active || automationStartGuardRef.current !== null,
+      armed: visionAutomation.controller.getState().armed,
       modelBusy: isVisionRequestBusyNow(),
       pendingAcceptance: pendingAcceptanceRequestRef.current !== null,
     })) return;
     const effectiveAgentSessionId = settings.agentMode ? ensureAgentSessionId() : undefined;
-    const selected = availableAutomationSources.filter((source) => (
-      selectedAutomationSourceIds.has(source.sourceId)
-    ));
-    setActiveAutomationSources(selected);
+    const selected = availableAutomationSources
+      .filter((source) => selectedAutomationSourceIds.has(source.sourceId))
+      .map((source) => ({ ...source, rotationDegrees: automationSourceRotations.get(source.sourceId) ?? 0 }));
     const automationBinding: AutomationBinding = {
       pageInstanceId: pageInstanceIdRef.current,
       pageGeneration: pageLifecycle.generation,
@@ -1446,14 +1533,19 @@ turn: { pageMode: 'vision', requestId, controller, interactionMode: 'chat', sess
         : chatSessionId ?? pageLifecycle.contextId,
       automationTaskId: createAutomationLifecycleId('automation-task'),
     };
+    automationStartGuardRef.current = automationBinding.automationTaskId;
+    automationSourceSnapshotRef.current = { automationTaskId: automationBinding.automationTaskId, sources: selected };
     setAutomationPageError(null);
     try {
-      await visionAutomation.start(automationBinding);
+      await visionAutomation.start(automationBinding, () => automationBinding.pageGeneration === pageLifecycle.generation);
     } catch(error) {
       setAutomationPageError(error instanceof Error ? error.message : String(error));
+    } finally {
+      if(automationStartGuardRef.current === automationBinding.automationTaskId) automationStartGuardRef.current = null;
     }
   }, [
     automationConfig?.enabled,
+    automationSourceRotations,
     availableAutomationSources,
     cycleStatus,
     ensureAgentSessionId,
@@ -1466,9 +1558,9 @@ turn: { pageMode: 'vision', requestId, controller, interactionMode: 'chat', sess
   ]);
 
   const handleAutomationAbort = useCallback(async () => {
-    await visionAutomation.abort();
     setActiveAutomationSources([]);
-    setAutomationPageError(visionAutomation.controller.getRecoveryError());
+    setAutomationPageError(null);
+    await visionAutomation.abort();
   }, [visionAutomation]);
 
   const handleAutomationRetryFailedSource = useCallback(async () => {
@@ -1479,6 +1571,7 @@ turn: { pageMode: 'vision', requestId, controller, interactionMode: 'chat', sess
   }, [visionAutomation]);
 
   const abortAutomationAndInvalidate = useCallback(async () => {
+    invalidateManualMediaDraft();
     pageLifecycle.invalidate();
     disposeAutomationTerminalEntries(automationTerminalEntriesRef.current);
     setActiveAutomationSources([]);
@@ -1489,7 +1582,7 @@ turn: { pageMode: 'vision', requestId, controller, interactionMode: 'chat', sess
     if(cleanup) {
       await visionAutomation.controller.cancelCleanup(cleanup, { destroyContext: true });
     }
-  }, [visionAutomation]);
+  }, [visionAutomation, invalidateManualMediaDraft]);
 
   useEffect(() => {
     const controller = visionAutomation.controller;
@@ -1510,6 +1603,7 @@ turn: { pageMode: 'vision', requestId, controller, interactionMode: 'chat', sess
       if(cleanup) await controller.cancelCleanup(cleanup, { destroyContext: true });
     };
     const handlePageHide = () => {
+      invalidateManualMediaDraft();
       cancelTransientWork();
       void pageLifecycle.pageHide({ abort: abortContext, dispose: () => controller.dispose() });
     };
@@ -1522,12 +1616,12 @@ turn: { pageMode: 'vision', requestId, controller, interactionMode: 'chat', sess
         void pageLifecycle.unmount({ abort: abortContext, dispose: () => controller.dispose() });
       }, 0);
     };
-  }, [visionAutomation.controller]);
+  }, [visionAutomation.controller, invalidateManualMediaDraft]);
 
   /**
    * 清空对话
    */
-  const handleClear = () => clearConversation({ pageMode: 'vision', state: conversationState, voice: voiceController, cancelPendingCycleStart: cancelCycleStart, resetDraft: () => { setMessageQueue([]); setImages([]); }, detachSession: () => { const detached = agentSessionOwnershipRef.current.detach()?.sessionId ?? agentSessionIdRef.current; agentSessionIdRef.current = undefined; return detached; }, detachLocal: abortAutomationAndInvalidate, afterClear: () => { acceptanceMutationsRef.current.clear(); pendingAcceptanceRequestRef.current = null; setHasPendingAcceptance(false); }, });
+  const handleClear = () => clearConversation({ pageMode: 'vision', state: conversationState, voice: voiceController, cancelPendingCycleStart: cancelCycleStart, resetDraft: () => { setMessageQueue([]); replaceDraftImages([]); }, detachSession: () => { const detached = agentSessionOwnershipRef.current.detach()?.sessionId ?? agentSessionIdRef.current; agentSessionIdRef.current = undefined; return detached; }, detachLocal: abortAutomationAndInvalidate, afterClear: () => { acceptanceMutationsRef.current.clear(); pendingAcceptanceRequestRef.current = null; setHasPendingAcceptance(false); }, });
 
   /**
    * 停止当前聊天（普通模式）
@@ -1792,12 +1886,64 @@ turn: { pageMode: 'vision', requestId, controller, interactionMode: 'chat', sess
     }
   }, [agentSessionId, isAnswerNowLoading, resetStreamingState, stopStreamingMessage, visionAutomation.controller]);
 
-  /**
-   * 处理图片变化（支持函数式更新，透传给 React setState 以保证拿到最新 state）
-   */
+  // File uploads append to the current draft and preserve any camera entries.
   const handleImagesChange = useCallback((newImages: string[] | ((prev: string[]) => string[])) => {
-    setImages(newImages);
+    const id = generateId();
+    setDraftImages((current) => {
+      const previous = current.map((image) => image.dataUrl);
+      const next = typeof newImages === 'function' ? newImages(previous) : newImages;
+      if (next === previous) return current;
+      return next.map((dataUrl, index) => current[index]?.dataUrl === dataUrl
+        ? current[index]
+        : { id: `${id}-${index}`, dataUrl });
+    });
   }, []);
+
+  const handleDraftCameraCapture = useCallback((dataUrl: string) => {
+    const image: VisionDraftImage = { id: generateId(), dataUrl, camera: { originalDataUrl: dataUrl, quarterTurns: 0 } };
+    setDraftImages((current) => current.length < MANUAL_IMAGE_HARD_LIMIT ? [...current, image] : current);
+  }, []);
+
+  const removeDraftImage = useCallback((id: string) => {
+    draftImageRotations.current.get(id)?.abort();
+    setDraftImages((current) => current.filter((image) => image.id !== id));
+    setDraftRotationError(null);
+  }, []);
+
+  const rotateDraftImage = async (image: VisionDraftImage) => {
+    const camera = image.camera;
+    if (!camera || draftImageRotations.current.has(image.id)
+      || pendingAcceptanceRequestRef.current !== null || compactBlockingSendPreparationsRef.current > 0
+      || visionAutomation.controller.getState().phase === 'freezing') return;
+    const { isCurrent, signal } = beginDraftRotation();
+    if (!isCurrent()) return;
+    const controller = new AbortController();
+    const requestSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+    const quarterTurns = (camera.quarterTurns + 1) % 4;
+    draftImageRotations.current.set(image.id, controller);
+    setRotatingDraftImageIds(new Set(draftImageRotations.current.keys()));
+    setDraftRotationError(null);
+    const finish = trackManualMediaProcessing(requestSignal);
+    try {
+      const dataUrl = await raceWithAbort(rotateDraftCameraPhoto(
+        camera.originalDataUrl, quarterTurns, visionConfig?.maxImageSize || 10 * 1024 * 1024, requestSignal,
+      ), requestSignal);
+      setDraftImages((current) => {
+        if (!isCurrent() || requestSignal.aborted) return current;
+        return current.map((candidate) => candidate === image
+          ? { ...candidate, dataUrl, camera: { ...camera, quarterTurns } }
+          : candidate);
+      });
+    } catch (error) {
+      if (isCurrent() && !requestSignal.aborted) {
+        setDraftRotationError(error instanceof Error ? error.message : '无法旋转拍照图片');
+      }
+    } finally {
+      draftImageRotations.current.delete(image.id);
+      setRotatingDraftImageIds(new Set(draftImageRotations.current.keys()));
+      finish();
+    }
+  };
 
   /**
    * 启动 Cycle 执行
@@ -1845,7 +1991,7 @@ turn: { pageMode: 'vision', requestId, controller, interactionMode: 'chat', sess
       ? 'Voice input requires a backend connection.'
       : cycleStatus === 'running'
         ? 'Voice input is unavailable while a cycle is running.'
-        : visionRequestBusy && !voiceController.isVoiceMode
+        : conversationBusy && !voiceController.isVoiceMode
           ? 'Wait for the current response before starting voice input.'
           : undefined;
   const voiceDisabledReason = voiceAvailabilityDisabledReason ?? voiceController.state.error?.message;
@@ -1876,7 +2022,7 @@ turn: { pageMode: 'vision', requestId, controller, interactionMode: 'chat', sess
       immediateSend={messageTemplateImmediateSend}
       onImmediateSendChange={handleMessageTemplateImmediateSendChange}
       sendDisabled={
-        visionRequestBusy
+        hasPendingManualMedia || conversationBusy
         || hasPendingAcceptance
         || connectionStatus === 'error'
         || cycleStatus === 'running'
@@ -1894,6 +2040,7 @@ turn: { pageMode: 'vision', requestId, controller, interactionMode: 'chat', sess
       config={visionAutomation.activeConfig ?? automationConfig}
       availableSources={availableAutomationSources}
       selectedSourceIds={selectedAutomationSourceIds}
+      sourceRotations={automationSourceRotations}
       activeSources={activeAutomationSources}
       bundles={visionAutomation.bundles}
       sourceHealth={automationSourceHealth}
@@ -1913,6 +2060,10 @@ turn: { pageMode: 'vision', requestId, controller, interactionMode: 'chat', sess
           else next.delete(sourceId);
           return next;
         });
+      }}
+      onSourceRotationChange={(sourceId, rotation) => {
+        if(visionAutomation.controller.getState().armed) return;
+        setAutomationSourceRotations((current) => new Map(current).set(sourceId, rotation));
       }}
       onConfigChange={handleAutomationConfigChange}
       startDisabled={!pageGenerationReady}
@@ -2009,16 +2160,20 @@ turn: { pageMode: 'vision', requestId, controller, interactionMode: 'chat', sess
       <ConversationComposer footerRef={messageFooterRef} webUIConfig={webUIConfig} busy={visionRequestBusy} cycleRunning={cycleStatus === 'running'} connectionError={connectionStatus === 'error'} sendDisabled={(voiceController.isVoiceMode && inputMode === 'voice'
         ? !voiceController.state.pendingTranscript.trim()
         : !input.trim() && images.length === 0) ||
-        visionRequestBusy ||
-        connectionStatus === 'error'} input={input} inputRef={inputRef} inputMode={inputMode} voiceController={voiceController} showInputActions={showInputActions} onToggleInputActions={() => setShowInputActions(current => !current)} onInputChange={onInputChange} onKeyDown={handleKeyDown} onSubmit={handleSubmit} onStop={() => { if(settings.agentMode) void handleStopAgent(); else void handleStopChat(); }} onSwitchToKeyboard={() => void handleVoiceModeChange('keyboard')} onOpenDictationSettings={dictationMagicSendSettings ? () => setShowDictationMagicSendSettings(true) : undefined} slashMenu={slashMenu} filteredSlashCommands={filteredSlashCommands} disabledCommandMap={disabledCommandMap} onSelectSlashCommand={handleSelectSlashCommand} onCloseSlashMenu={() => setSlashMenu({ visible: false, query: '', selectedIndex: 0 })} notices={<>{cycleValidationError ? <p role="alert" className="text-sm text-red-600">{cycleValidationError}</p> : null}{cycleRecoveryNotice ? <p role="status" className="text-sm text-amber-700">{cycleRecoveryNotice} </p> : null}</>} actions={visionCapabilityConfirmed ? <ImageUploader
+        hasPendingManualMedia || conversationBusy ||
+        connectionStatus === 'error'} input={input} inputRef={inputRef} inputMode={inputMode} voiceController={voiceController} showInputActions={showInputActions} onToggleInputActions={() => setShowInputActions(current => !current)} onInputChange={onInputChange} onKeyDown={handleKeyDown} onSubmit={handleSubmit} onStop={() => { if(settings.agentMode) void handleStopAgent(); else void handleStopChat(); }} onSwitchToKeyboard={() => void handleVoiceModeChange('keyboard')} onOpenDictationSettings={dictationMagicSendSettings ? () => setShowDictationMagicSendSettings(true) : undefined} slashMenu={slashMenu} filteredSlashCommands={filteredSlashCommands} disabledCommandMap={disabledCommandMap} onSelectSlashCommand={handleSelectSlashCommand} onCloseSlashMenu={() => setSlashMenu({ visible: false, query: '', selectedIndex: 0 })} notices={<>{hasPendingManualMedia ? <p role="status" className="text-sm text-gray-500">正在处理图片…</p> : null}{draftRotationError && <p role="alert" className="text-sm text-red-600">{draftRotationError}</p>}{cycleValidationError ? <p role="alert" className="text-sm text-red-600">{cycleValidationError}</p> : null}{cycleRecoveryNotice ? <p role="status" className="text-sm text-amber-700">{cycleRecoveryNotice} </p> : null}</>} actions={visionCapabilityConfirmed ? <ImageUploader
           key={`uploader-${imagesKey}`}
           images={images}
           onImagesChange={handleImagesChange}
-          maxImages={9}
+          onCameraCapture={handleDraftCameraCapture}
+          getDraftSignal={getManualMediaDraftSignal}
+          trackProcessing={trackManualMediaProcessing}
+          draftRevision={manualMediaDraftRevision}
+          maxImages={MANUAL_IMAGE_HARD_LIMIT}
           maxFileSize={visionConfig?.maxImageSize || 10 * 1024 * 1024}
           acceptedFormats={visionConfig?.supportedFormats || ['png', 'jpg', 'jpeg', 'gif', 'webp']}
-          cameraDimension={visionConfig?.cameraDimension || 1024}
-          captureDimension={visionConfig?.captureDimension || 1280}
+          cameraDimension={visionConfig?.cameraDimension ?? 1024}
+          captureDimension={visionConfig?.captureDimension ?? 1280}
           cycleEnabled={cycleConfig.enabled}
           cycleMaxDepth={cycleConfig.max_depth}
           cycleDefaultSteps={cycleConfig.default_sequence}
@@ -2043,27 +2198,15 @@ turn: { pageMode: 'vision', requestId, controller, interactionMode: 'chat', sess
           onCycleStart={handleCycleStart}
           onCycleStop={handleCycleStop}
           messageTemplateMenu={messageTemplateMenu}
-        />} attachments={images.length > 0 && (
-          <div key={`preview-${imagesKey}`} className="flex gap-2 overflow-x-auto pb-2">
-            {images.map((img, idx) => (
-              <div key={idx} className="relative group flex-shrink-0">
-                <img
-                  src={img}
-                  alt={`待发送图片 ${idx + 1}`}
-                  className="w-16 h-16 object-cover rounded-lg border border-gray-300 dark:border-gray-600 cursor-pointer hover:opacity-80 transition-opacity"
-                  onClick={() => setLightboxSrc(img)}
-                />
-                {/* 删除按钮 */}
-                <button
-                  onClick={() => setImages(imgs => imgs.filter((_, i) => i !== idx))}
-                  className="absolute -top-2 -right-2 w-5 h-5 bg-red-500 text-white rounded-full 
-                      flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity"
-                >
-                  ×
-                </button>
-              </div>
-            ))}
-          </div>
+        />} attachments={draftImages.length > 0 && (
+          <VisionDraftImageStrip
+            images={draftImages}
+            rotatingIds={rotatingDraftImageIds}
+            rotationDisabled={hasPendingAcceptance || visionAutomation.state.phase === 'freezing'}
+            onPreview={setLightboxSrc}
+            onRotate={(image) => { void rotateDraftImage(image); }}
+            onRemove={removeDraftImage}
+          />
         )} actionIndicator={<VisionAutomationStatusRing
           phase={visionAutomation.state.phase}
           armed={visionAutomation.state.armed}

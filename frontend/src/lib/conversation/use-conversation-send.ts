@@ -74,7 +74,7 @@ export function useConversationSend(options: {
   busy: boolean;
   isBusyNow(): boolean;
   sendQueued(draft: ConversationDraft): void | Promise<void>;
-  restoreImages?(images: string[]): void;
+  restoreImages?(images: string[], draft?: ConversationDraft): void;
 }) {
   const latest = useRef(options);
   latest.current = options;
@@ -89,15 +89,17 @@ export function useConversationSend(options: {
         return;
       setMessageQueue(previous => previous[0] === draft ? previous.slice(1) : previous);
       current.state.setInput(draft.text);
-      current.restoreImages?.([...draft.images]);
+      current.restoreImages?.([...draft.images], draft);
       void current.sendQueued(draft);
     }, 0);
     return () => window.clearTimeout(timer);
   }, [options.busy, messageQueue]);
-  const enqueueIfBusy = (text: string, images: readonly string[] = []) => {
+  const enqueueIfBusy = (text: string, images: readonly string[] = [], onQueued?: (draft: ConversationDraft) => void) => {
     const current = latest.current;
     const queued = deferImperativeAgentSend(current.isBusyNow, () => {
-      setMessageQueue(previous => [...previous, snapshotConversationDraft(text, images)]);
+      const draft = snapshotConversationDraft(text, images);
+      onQueued?.(draft);
+      setMessageQueue(previous => [...previous, draft]);
       current.state.setInput('');
       current.restoreImages?.([]);
     });

@@ -9,7 +9,6 @@
 
 import React, { useRef, useState, useCallback, useEffect } from 'react';
 import { Upload, Image as ImageIcon, Camera, X, AlertCircle, RefreshCw, ScanEye } from 'lucide-react';
-import ImagePreview from './ImagePreview';
 import CameraCapture, { destroyAllCameraStreams, stopAllCameraStreams } from './CameraCapture';
 import CycleEditor from './CycleEditor';
 import CycleProgress from './CycleProgress';
@@ -30,6 +29,10 @@ import {
 
 interface ImageUploaderProps {
   onImagesChange: (images: string[] | ((prev: string[]) => string[])) => void;
+  onCameraCapture?: (imageData: string) => void;
+  getDraftSignal?: () => AbortSignal;
+  trackProcessing?: (signal?: AbortSignal) => () => void;
+  draftRevision?: number;
   images?: string[];
   maxImages?: number;
   maxFileSize?: number;
@@ -68,6 +71,10 @@ interface UploadError {
  */
 export default function ImageUploader({
   onImagesChange,
+  onCameraCapture,
+  getDraftSignal,
+  trackProcessing,
+  draftRevision,
   images: externalImages,
   maxImages = 9,
   maxFileSize = 10 * 1024 * 1024,
@@ -90,7 +97,7 @@ export default function ImageUploader({
   messageTemplateMenu,
 }: ImageUploaderProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const beginMediaOperation = useManualMediaAdmission();
+  const beginMediaOperation = useManualMediaAdmission(getDraftSignal);
   // 使用外部传入的图片列表，如果没有则使用内部状态
   const [internalImages, setInternalImages] = useState<string[]>([]);
   const images = externalImages !== undefined ? externalImages : internalImages;
@@ -142,6 +149,11 @@ export default function ImageUploader({
     setShowCamera(false);
   }, [showActionButtons, showCamera]);
 
+  useEffect(() => {
+    setShowCamera(false);
+    setError(null);
+  }, [draftRevision]);
+
   /**
    * 验证文件
    */
@@ -170,83 +182,50 @@ export default function ImageUploader({
    * 处理文件选择
    */
   const handleFileSelect = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const isCurrent = beginMediaOperation();
+    const {isCurrent, signal} = beginMediaOperation();
     if (!isCurrent()) return;
-    const files = e.target.files;
-    if (!files || files.length === 0) return;
+    const files = Array.from(e.target.files ?? []);
+    if (fileInputRef.current) fileInputRef.current.value = '';
+    if (files.length === 0) return;
 
-    setError(null);
-    const newImages: string[] = [];
-    const errors: UploadError[] = [];
-    // MAX_DIMENSION 已不再用于缩放（保持全分辨率），仅保留注释供参考
-    // const MAX_DIMENSION = 768;
-
-    for (const file of Array.from(files)) {
-      if (!isCurrent()) return;
-      // 检查数量限制
-      if (images.length + newImages.length >= manualImageLimit) {
-        errors.push({
-          message: `最多只能上传 ${manualImageLimit} 张图片`,
-          type: 'count',
-        });
-        break;
-      }
-
-      // 验证文件
-      const validationError = validateFile(file);
-      if (validationError) {
-        errors.push(validationError);
-        continue;
-      }
-
-      // 优化 v2：直接发送原始二进制字节至后端，后端智能缩放 + 智能格式选择
-      // 旧流程：fileToBase64(canvas resize) → Base64 HTTP → 后端 decode → WebP 编码(1.4s!) → encode → 返回
-      // 新流程：FormData 原始字节 → HTTP → 后端智能缩放(1280px) + JPEG透传/快速编码 → 唯一一次 b64 → 返回
-      // 效果：JPEG 输入无需重编码, 图片缩放减少 visual token 数 → TTFT 从 100s 降到 ~25s
-      try {
-        const processed = await llmClient.processImageBinary(file, 'auto');
+    const finish = trackProcessing?.(signal);
+    try {
+      setError(null);
+      const newImages: string[] = [];
+      const errors: UploadError[] = [];
+      for (const file of files) {
         if (!isCurrent()) return;
-        newImages.push(processed.image);
-      } catch (processErr) {
-        if (!isCurrent()) return;
-        // 降级处理：后端二进制接口失败时，直接用 FileReader 读取 data URL（无 canvas 缩放）
-        console.warn('二进制上传失败，降级到直接读取:', processErr);
+        if (images.length + newImages.length >= manualImageLimit) {
+          errors.push({message: `最多只能上传 ${manualImageLimit} 张图片`, type: 'count'});
+          break;
+        }
+
+        const validationError = validateFile(file);
+        if (validationError) {
+          errors.push(validationError);
+          continue;
+        }
+
         try {
-          const dataUrl = await readFileAsDataUrl(file);
+          const processed = await llmClient.processImageBinary(file, 'auto', signal);
           if (!isCurrent()) return;
-          newImages.push(dataUrl);
-        } catch {
+          newImages.push(processed.image);
+        } catch (processErr) {
           if (!isCurrent()) return;
-          errors.push({
-            message: `文件 "${file.name}" 读取失败`,
-            type: 'unknown',
-          });
+          const reason = processErr instanceof Error ? processErr.message : '图片处理失败';
+          errors.push({message: `文件「${file.name}」未添加。${reason}`, type: 'unknown'});
         }
       }
-    }
 
-    // 更新状态
-    if (!isCurrent()) return;
-    if (errors.length > 0) {
-      setError(errors[0]);
+      if (!isCurrent()) return;
+      if (errors.length > 0) setError(errors[0]);
+      if (newImages.length > 0) {
+        setImages((previous) => isCurrent() ? appendManualImages(previous, newImages, manualImageLimit) : previous);
+      }
+    } finally {
+      finish?.();
     }
-
-    if (newImages.length > 0) {
-      setImages((previous) => isCurrent() ? appendManualImages(previous, newImages, manualImageLimit) : previous);
-    }
-
-    // 清空 input 以便再次选择相同文件
-    if (fileInputRef.current) {
-      fileInputRef.current.value = '';
-    }
-  }, [beginMediaOperation, images, manualImageLimit, validateFile, setImages]);
-
-  /**
-   * 删除图片
-   */
-  const handleRemoveImage = useCallback((index: number) => {
-    setImages((previous) => previous.filter((_, currentIndex) => currentIndex !== index));
-  }, [setImages]);
+  }, [beginMediaOperation, images, manualImageLimit, validateFile, setImages, trackProcessing]);
 
   /**
    * 处理手动拍照
@@ -261,9 +240,10 @@ export default function ImageUploader({
       return;
     }
 
-    setImages((previous) => appendManualImages(previous, [imageData], manualImageLimit));
+    if (onCameraCapture) onCameraCapture(imageData);
+    else setImages((previous) => appendManualImages(previous, [imageData], manualImageLimit));
     setShowCamera(false);
-  }, [images.length, manualImageLimit, setImages]);
+  }, [images.length, manualImageLimit, onCameraCapture, setImages]);
 
   const hasVisibleContent = Boolean(error) ||
     showActionButtons ||
@@ -279,7 +259,7 @@ export default function ImageUploader({
     <div className="flex flex-col gap-3">
       {/* 错误提示 */}
       {error && (
-        <div className="flex items-center gap-2 p-3 bg-red-50 dark:bg-red-900/20 rounded-lg">
+        <div role="alert" className="flex items-center gap-2 p-3 bg-red-50 dark:bg-red-900/20 rounded-lg">
           <AlertCircle className="w-5 h-5 text-red-500 flex-shrink-0" />
           <p className="text-sm text-red-600 dark:text-red-400">{error.message}</p>
           <button
@@ -443,6 +423,9 @@ export default function ImageUploader({
           </div>
           <CameraCapture
             onCapture={handleCameraCapture}
+            getDraftSignal={getDraftSignal}
+            trackProcessing={trackProcessing}
+            maxFileSize={maxFileSize}
             maxImages={manualImageLimit}
             currentImageCount={images.length}
             maxDimension={cameraDimension}
@@ -482,15 +465,3 @@ function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-/**
- * 直接将文件读取为 data URL（无 canvas、无缩放、无质量压缩）
- * 仅用于 processImageBinary 失败时的降级处理
- */
-function readFileAsDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result as string);
-    reader.onerror = reject;
-    reader.readAsDataURL(file);
-  });
-}

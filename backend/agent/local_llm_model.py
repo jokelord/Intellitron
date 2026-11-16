@@ -564,6 +564,7 @@ class LocalLLMModel(Model):
         if extra_body is None:
             extra_body = _reasoning_extra_body_from_context()
         retry_without_extra_body = bool(kwargs.get("retry_without_extra_body"))
+        on_provider_accept = kwargs.get("on_provider_accept")
         runtime_context = kwargs.get("runtime_context") or self.runtime_context
         # 1. 转换消息格式
         # 先预编码 PIL 图片（保持原始格式 JPEG/PNG），再交给 smolagents
@@ -620,8 +621,15 @@ class LocalLLMModel(Model):
         from .computer_use_delivery_diagnostics import DeliveryDiagnostics
         delivery = DeliveryDiagnostics(self.llm_service, computer_use_history_session,
             llm_messages, protected_desktop_urls, computer_use_history_stage, computer_use_history_run_scope)
+
+        def request(options):
+            response = delivery.chat(self.llm_service, options)
+            if transport_error := getattr(response, "transport_error", None):
+                raise RuntimeError(transport_error)
+            return response
+
         try:
-            chat_result = delivery.chat(self.llm_service, chat_kwargs)
+            chat_result = request(chat_kwargs)
         except Exception as exc:
             if (
                 not retry_without_extra_body
@@ -638,11 +646,13 @@ class LocalLLMModel(Model):
             if essential_body is not None:
                 retry_kwargs["extra_body"] = essential_body
             accepted_kwargs = retry_kwargs
-            chat_result = delivery.chat(self.llm_service, retry_kwargs)
+            chat_result = request(retry_kwargs)
         result: GenerationResult = chat_result  # type: ignore[assignment]
 
         # 4. 解析响应
         content = result.text or ""
+        if on_provider_accept and (content or result.tool_calls or result.reasoning_content):
+            on_provider_accept()
         token_usage = None
 
         # 解析 token 使用量
@@ -743,6 +753,7 @@ class LocalLLMModel(Model):
         if extra_body is None:
             extra_body = _reasoning_extra_body_from_context()
         retry_without_extra_body = bool(kwargs.get("retry_without_extra_body"))
+        on_provider_accept = kwargs.get("on_provider_accept")
         runtime_context = kwargs.get("runtime_context") or self.runtime_context
         # 1. 转换消息格式（同 generate，先预编码保持 JPEG 格式）
         llm_messages, protected_desktop_urls = self._prepare_model_messages(messages)
@@ -827,17 +838,18 @@ class LocalLLMModel(Model):
                     self._update_stream_diagnostics(
                         request_id, **diagnostic_updates
                     )
+                transport_error = chunk.get("transport_error")
+                retry_message = transport_error or chunk.get("content") or chunk.get("reasoning")
                 if (retried_without_extra_body
                         and self._retry_extra_body(stream_kwargs["tools"], extra_body) is not None
-                        and _should_retry_without_extra_body(chunk.get("content") or chunk.get("reasoning"))):
-                    raise RuntimeError(chunk.get("content") or chunk.get("reasoning"))
+                        and _should_retry_without_extra_body(retry_message)):
+                    raise RuntimeError(retry_message)
                 if (
                     retry_without_extra_body
                     and extra_body is not None
                     and not retried_without_extra_body
-                    and _should_retry_without_extra_body(
-                        chunk.get("content") or chunk.get("reasoning")
-                    )
+                    and not has_content
+                    and _should_retry_without_extra_body(retry_message)
                 ):
                     logger.warning(
                         "LLM backend rejected extra_body for coordinator routing stream call; retrying without optional extra_body fields"
@@ -863,10 +875,16 @@ class LocalLLMModel(Model):
                     stream = delivery.chat(self.llm_service, retry_kwargs)
                     break
 
+                if transport_error:
+                    raise RuntimeError(transport_error)
                 if chunk.get("aborted"):
                     logger.info("generate_stream: 检测到上游中止信号，停止当前流式生成")
                     aborted = True
                     break
+
+                if on_provider_accept and (chunk.get("content") or chunk.get("reasoning") or chunk.get("tool_calls")):
+                    on_provider_accept()
+                    on_provider_accept = None
 
                 if self.native_tool_protocol and chunk.get("tool_calls"):
                     has_content = True
@@ -958,6 +976,8 @@ class LocalLLMModel(Model):
             if fallback_extra is not None:
                 fallback_kwargs["extra_body"] = fallback_extra
             result = delivery.chat(self.llm_service, fallback_kwargs, fallback=True)
+            if transport_error := getattr(result, "transport_error", None):
+                raise RuntimeError(transport_error)
             # 空流回退走非流式路径，provider 已解析出权威 usage；
             # 回填到流式统计快照，保证 get_stream_usage 仍返回服务端统计
             fallback_usage = getattr(result, "usage", None)
@@ -965,6 +985,8 @@ class LocalLLMModel(Model):
                 self.llm_service.record_stream_usage(request_id, fallback_usage)
             text = result.text or ""
             raw_fallback_tool_calls = getattr(result, "tool_calls", None)
+            if on_provider_accept and (text or raw_fallback_tool_calls or getattr(result, "reasoning_content", None)):
+                on_provider_accept()
             fallback_had_provider_calls = bool(raw_fallback_tool_calls)
             stream_content = text
             self._set_stream_state(

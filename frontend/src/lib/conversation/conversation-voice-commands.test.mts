@@ -214,13 +214,11 @@ test('manual compact uses paired Agent identity and exact Chat history body with
   assert.equal(h.compactRequests[1].mode, 'agent'); assert.equal(h.compactRequests[1].session_id, 'paired-agent');
 });
 
-test('compact stream failure rolls back only its newly marked history and busy commands do not submit', async (t) => {
+test('manual compact failure leaves history intact and busy commands do not submit', async (t) => {
   const h = harness(t); h.act(() => h.current.state.setMessages(history()));
   h.compactResponder(async (_body, emit) => {emit({kind: 'compact_started', summary_message_id: 'summary-1', mode: 'chat'}); emit({kind: 'compact_failed', summary_message_id: 'summary-1', metadata: {reason: 'validation_failed'}});});
   await h.current.handleSelectSlashCommand(h.current.filteredSlashCommands[0]); h.renderer.flush();
-  assert.equal(h.current.state.messages[0].isPreCompact, false);
-  assert.equal(h.current.state.messages.length, 2);
-  assert.deepEqual(h.current.state.messages.map((m: any) => m.content), ['User request','Assistant answer']);
+  assert.deepEqual(h.current.state.messages, history());
   h.options.busy = true; h.refresh();
   await h.current.handleSelectSlashCommand(h.current.filteredSlashCommands[0]); assert.equal(h.compactRequests.length, 1);
 });

@@ -27,4 +27,4 @@ unset \
     BASH_ENV ENV LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT \
     DYLD_INSERT_LIBRARIES DYLD_LIBRARY_PATH
 
-exec "$PYTHON" "$SCRIPT_DIR/../playwright_browser.py" "$@"
+exec "$PYTHON" "$SCRIPT_DIR/../playwright_browser.py" --public-launch "$@"
