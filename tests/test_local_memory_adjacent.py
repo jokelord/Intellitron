@@ -92,7 +92,11 @@ def test_radius_two_unions_adjacent_seeds_in_source_order_without_low_score_filt
                 'A16','A17','A18','A19','A20','A21','A31','A32','A33','A34','A35']
             assert result.model_user_content.count(chunk('A08')) == 1
             assert 'private.md' not in result.model_user_content
-            payloads = [json.loads(line) for line in result.model_user_content.splitlines() if line.startswith('{')]
+            lines = result.model_user_content.splitlines()
+            starts = [json.loads(lines[i + 1])['text'][:3] for i, line in enumerate(lines)
+                      if line == '[原文片段不连续]']
+            assert starts == ['A06', 'A16', 'A31']
+            payloads = [json.loads(line) for line in lines if line.startswith('{')]
             assert all(set(payload) == {'text'} for payload in payloads)
             assert tuple(item['text'] for item in payloads) == result.memory_texts
         finally:
@@ -116,11 +120,16 @@ def test_radius_zero_one_and_huge_distance_clip_file_ends(tmp_path, distance, wa
 
 def test_neighbors_do_not_cross_files_and_groups_follow_seed_rank(tmp_path):
     async def scenario():
-        service = await memory_service(tmp_path, {'B00': .99, 'A02': .95}, distance=1,
-            notes={'a.md': ['A00','A01','A02'], 'b.md': ['B00','B01','B02']})
+        service = await memory_service(tmp_path, {'B00': .99, 'A03': .95}, distance=1,
+            notes={'a.md': ['A00','A01','A02','A03'], 'b.md': ['B00','B01','B02']})
         try:
             result = await service.prepare_user_turn('question', enabled=True, context_validator=lambda _: True)
-            assert labels(result) == ['B00','B01','A01','A02']
+            assert labels(result) == ['B00','B01','A02','A03']
+            lines = result.model_user_content.splitlines()
+            assert lines.count('[原文片段不连续]') == 1
+            boundary = lines.index('[原文片段不连续]')
+            assert json.loads(lines[boundary - 1])['text'] == chunk('B01')
+            assert json.loads(lines[boundary + 1])['text'] == chunk('A02')
         finally:
             await service.shutdown()
     asyncio.run(scenario())
@@ -177,6 +186,29 @@ def test_drop_weakest_seed_only_after_zero_radius_and_do_not_reexpand(tmp_path):
                 ['A00','A01','A02','A04','A05','A06'], ['A01','A05'], ['A05']]
         finally:
             await service.shutdown()
+    asyncio.run(scenario())
+
+
+def test_zero_radius_seed_fallback_counts_discontinuities_against_context_budget(tmp_path):
+    async def scenario():
+        selected = [f'A{ordinal:02}' for ordinal in range(2, 57, 6)]
+        scores = {label: .99 - index * .01 for index, label in enumerate(selected)}
+        service = await memory_service(tmp_path, scores, top_k=len(selected),
+            notes={'a.md': [f'A{ordinal:02}' for ordinal in range(64)]})
+        try:
+            seed_only = await service.prepare_user_turn('question', enabled=True,
+                context_validator=lambda candidate: sum(line.startswith('{') for line in candidate.splitlines()) <= len(selected))
+            assert labels(seed_only) == selected
+            budget = len('\n'.join(line for line in seed_only.model_user_content.splitlines()
+                                   if line != '[原文片段不连续]'))
+
+            bounded = await service.prepare_user_turn('question', enabled=True,
+                context_budget_chars=budget, context_validator=lambda _: True)
+            assert labels(bounded) == selected[:7]
+            assert len(bounded.model_user_content) <= budget
+        finally:
+            await service.shutdown()
+
     asyncio.run(scenario())
 
 
@@ -264,6 +296,7 @@ def test_equal_score_seeds_use_ordinal_order_even_on_same_line(tmp_path):
         try:
             result = await service.prepare_user_turn('question', enabled=True, context_validator=lambda _: True)
             assert labels(result) == ['A00','A01']
+            assert '[原文片段不连续]' not in result.model_user_content
         finally:
             await service.shutdown()
     asyncio.run(scenario())

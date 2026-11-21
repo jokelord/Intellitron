@@ -303,6 +303,8 @@ mcp:
       env:
         REA_MCP_INPUT_SCHEMA_PROFILE: compact
         REA_MCP_OUTPUT_SCHEMA_PROFILE: full
+        GHIDRA_INSTALL_DIR: ~/.config/craft-anything/engines/ghidra/ghidra_12.1.4_PUBLIC
+        JAVA_HOME: ~/.config/craft-anything/engines/jdk/jdk-21.0.12.1+1
       startup_timeout_seconds: 30
       tool_timeout_seconds: 450
       cancel_grace_seconds: 5

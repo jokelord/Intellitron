@@ -1,27 +1,69 @@
 """Incremental text snapshots with durable per-file revision publication."""
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
+import logging
+import math
 import os
 import stat
 from pathlib import Path
 import threading
 from .config import resolve_local_memory_path
 from .decoding import decode_source, decoding_fingerprint
-from .markdown import split_markdown
+from .lexical import LEXICAL_INDEX_VERSION, lexical_terms
+from .markdown import CHUNKING_VERSION, split_markdown
 from .safe_fs import atomic_json, open_directory, read_json, read_regular
 from .zvec_store import ZvecStore
 from .state import has_memory_source_suffix, require_hash, require_source_path, validate_manifest, validate_journal, validate_snapshot
 
 
 _MANIFEST_JSON_MAX_BYTES = 64 * 1024 * 1024
+logger = logging.getLogger(__name__)
+UNCHANGED_SOURCE = object()
+
+
+@dataclass(frozen=True)
+class IndexFileProgress:
+    stage: str
+    completed: int = 0
+    total: int = 0
 
 
 def digest(value):
     if isinstance(value, str):
         value = value.encode('utf-8')
     return hashlib.sha256(value).hexdigest()
+
+
+def _candidate_order(row):
+    return -row['score'], row['source_path'], row['ordinal'], row['id']
+
+
+def _fuse_candidates(dense, lexical, query_terms, config):
+    semantic = sorted((row for row in dense if math.isfinite(row['score'])
+                       and row['score'] >= config.min_similarity), key=_candidate_order)
+    if not lexical:
+        return semantic
+    rows = {row['id']: row for row in semantic}
+    minimum_matches = config.min_lexical_coverage * len(query_terms)
+    lexical = sorted((row for row in lexical if math.isfinite(row['score']) and row['score'] > 0
+                      and (row['id'] in rows or not minimum_matches
+                           or len(query_terms.intersection(lexical_terms(row['text']).split())) >= minimum_matches)),
+                     key=_candidate_order)
+    semantic_order = {row['id']: rank for rank, row in enumerate(semantic, start=1)}
+    fused = {chunk_id: 1 / (config.fusion_rank_constant + rank) for chunk_id, rank in semantic_order.items()}
+    for rank, row in enumerate(lexical, start=1):
+        chunk_id = row['id']
+        rows.setdefault(chunk_id, row)
+        fused[chunk_id] = fused.get(chunk_id, 0) + config.lexical_weight * (1 / (config.fusion_rank_constant + rank))
+    ordered = sorted(rows, key=lambda chunk_id: (-fused[chunk_id], semantic_order.get(chunk_id, math.inf),
+                                                  rows[chunk_id]['source_path'], rows[chunk_id]['ordinal'], chunk_id))
+    return [rows[chunk_id] for chunk_id in ordered]
+
+
+def _source_identity(metadata):
+    return (metadata.st_dev, metadata.st_ino, metadata.st_mtime_ns, metadata.st_ctime_ns, metadata.st_size)
 
 
 class MemoryCorpus:
@@ -34,15 +76,25 @@ class MemoryCorpus:
         self.store = None
         self.lock = threading.RLock()
         self.manifest = {'schema_version': 1, 'fingerprint': None, 'files': {}}
+        self.committed_manifest = None
         self.quarantined = set()
         self.scan_error = None
         self._building_generation = False
+        self._source_identities = {}
 
     def _publish(self, manifest):
-        validate_manifest(manifest, source_root=self.source)
-        if not self._building_generation:
-            atomic_json(self.state / 'manifest.json', manifest, max_bytes=_MANIFEST_JSON_MAX_BYTES)
+        if self._building_generation:
+            validate_manifest(manifest, source_root=self.source)
+        else:
+            self._commit_manifest(manifest)
         self.manifest = manifest
+
+    def _commit_manifest(self, manifest):
+        if manifest == self.committed_manifest:
+            return
+        validate_manifest(manifest, source_root=self.source)
+        atomic_json(self.state / 'manifest.json', manifest, max_bytes=_MANIFEST_JSON_MAX_BYTES)
+        self.committed_manifest = manifest
 
     def _journal(self, file_id, operation):
         require_hash(file_id)
@@ -65,8 +117,9 @@ class MemoryCorpus:
         finally:
             os.close(fd)
 
-    def _open_store(self, fingerprint):
-        self.store = ZvecStore(self.state / 'collections' / fingerprint, self.config.embedding.dimension)
+    def _open_store(self, fingerprint, dimension=None):
+        # Existing collections determine their own dimension; new generations need an encoder.
+        self.store = ZvecStore(self.state / 'collections' / fingerprint, dimension, create=dimension is not None)
 
     def _load_journals(self):
         directory = self.state / 'journal'
@@ -108,24 +161,67 @@ class MemoryCorpus:
             # First construction has durable authority before native files exist.
             self._publish(self.manifest)
         else:
-            self.manifest = manifest
+            self.manifest = self.committed_manifest = manifest
             if manifest['fingerprint']:
-                self._open_store(manifest['fingerprint'])
+                self.close()
+                try:
+                    self._open_store(manifest['fingerprint'])
+                except FileNotFoundError:
+                    collection_path = self.state / 'collections' / manifest['fingerprint']
+                    if collection_path.exists() or collection_path.is_symlink():
+                        raise
+                    # Rebuild only after the selected model establishes the next dimension.
+                    self.quarantined = {item['revision_id'] for item in manifest['files'].values()}
+                    # The absent collection has no rows left for these journals to clean up.
+                    for file_id, _ in journals:
+                        self._finish_journal(file_id)
         if self.store:
-            active = {chunk_id for item in self.manifest['files'].values() for chunk_id in item['chunk_ids']}
-            for file_id, operation in journals:
-                involved = set(operation['old_ids']) | set(operation['new_ids'])
-                self.store.delete(sorted(involved - active))
-                self.store.flush()
-                self._finish_journal(file_id)
+            active = self._active_chunk_ids()
+            self._replay_journals(journals, active)
             existing = self.store.all_ids()
             self.store.delete(sorted(existing - active))
             self.store.flush()
-            for item in self.manifest['files'].values():
-                if not set(item['chunk_ids']) <= existing:
-                    self.quarantined.add(item['revision_id'])
+            self.quarantined = {item['revision_id'] for item in self.manifest['files'].values()
+                                if not set(item['chunk_ids']) <= existing}
 
-    def scan(self):
+    def _active_chunk_ids(self):
+        return {chunk_id for item in self.manifest['files'].values() for chunk_id in item['chunk_ids']}
+
+    def _replay_journals(self, journals, active):
+        for file_id, operation in journals:
+            involved = set(operation['old_ids']) | set(operation['new_ids'])
+            self.store.delete(sorted(involved - active))
+            self.store.flush()
+            self._finish_journal(file_id)
+
+    def recover_pending(self):
+        journals = self._load_journals()
+        if not self.store or not journals:
+            return
+        if not self._building_generation:
+            # An atomic replace may be visible even if its final fsync failed.
+            # Reconcile the on-disk authority before removing either revision.
+            manifest = read_json(self.state / 'manifest.json', max_bytes=_MANIFEST_JSON_MAX_BYTES)
+            validate_manifest(manifest, source_root=self.source)
+            if manifest['fingerprint'] != self.manifest['fingerprint']:
+                raise ValueError('memory manifest fingerprint changed during recovery')
+            self.manifest = self.committed_manifest = manifest
+        self._replay_journals(journals, self._active_chunk_ids())
+        self.quarantined.intersection_update(item['revision_id'] for item in self.manifest['files'].values())
+
+    def _unchanged(self, path, relative):
+        cached = self._source_identities.get(relative)
+        indexed = self.manifest['files'].get(digest(relative))
+        if not cached or not indexed or cached[1] != indexed['sha256'] or indexed['revision_id'] in self.quarantined:
+            return False
+        fd = open_directory(path.parent)
+        try:
+            metadata = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+        finally:
+            os.close(fd)
+        return stat.S_ISREG(metadata.st_mode) and _source_identity(metadata) == cached[0]
+
+    def scan(self, reuse_unchanged=False):
         files = {}
         complete = True
         try:
@@ -147,7 +243,8 @@ class MemoryCorpus:
             for name in sorted(names):
                 if not has_memory_source_suffix(name):
                     continue
-                relative = (Path(directory) / name).relative_to(self.source).as_posix()
+                path = Path(directory) / name
+                relative = path.relative_to(self.source).as_posix()
                 try:
                     require_source_path(relative)
                 except ValueError:
@@ -158,11 +255,18 @@ class MemoryCorpus:
                     continue
                 files[relative] = None
                 try:
-                    data, metadata = read_regular(self.source / relative, self.config.indexing.max_file_bytes)
-                    files[relative] = {'data': data, 'sha256': digest(data), 'mtime_ns': metadata.st_mtime_ns,
+                    if reuse_unchanged and self._unchanged(path, relative):
+                        files[relative] = UNCHANGED_SOURCE
+                        continue
+                    data, metadata = read_regular(path, self.config.indexing.max_file_bytes)
+                    content_hash = digest(data)
+                    self._source_identities[relative] = (_source_identity(metadata), content_hash)
+                    files[relative] = {'data': data, 'sha256': content_hash, 'mtime_ns': metadata.st_mtime_ns,
                                       'size': metadata.st_size, 'inode': metadata.st_ino, 'ctime_ns': metadata.st_ctime_ns}
                 except (OSError, ValueError):
+                    self._source_identities.pop(relative, None)
                     complete = False
+        self._source_identities = {relative: cached for relative, cached in self._source_identities.items() if relative in files}
         return files, complete
 
     def _remove(self, file_id):
@@ -172,6 +276,7 @@ class MemoryCorpus:
         del updated['files'][file_id]
         with self.lock:
             self._publish(updated)
+        self.quarantined.discard(previous['revision_id'])
         if self.store:
             self.store.delete(previous['chunk_ids'])
             self.store.flush()
@@ -185,31 +290,59 @@ class MemoryCorpus:
         self.scan_error = None if complete else 'scan_incomplete'
 
     def set_encoder(self, encoder):
+        configured_dimension = self.config.embedding.dimension
+        dimension = getattr(encoder, 'dimension', configured_dimension)
+        if type(dimension) is not int or dimension <= 0 or (configured_dimension and dimension != configured_dimension):
+            raise ValueError('embedding dimension does not match encoder configuration')
         self.encoder = encoder
-        fingerprint = digest(json.dumps({'encoder': encoder.fingerprint, 'chunking': asdict(self.config.chunking),
-                                         'decoding': decoding_fingerprint(self.config.decoding),
-                                         'schema': 1, 'metric': 'IP', 'dimension': self.config.embedding.dimension}, sort_keys=True))
-        if fingerprint != self.manifest['fingerprint']:
-            if self.store:
-                self.store.close()
-            # Build a separate generation. The old durable manifest remains the
-            # authority until the first successful file (or empty corpus) publish.
-            self._open_store(fingerprint)
+        identity = {'encoder': encoder.fingerprint, 'chunking': asdict(self.config.chunking),
+                    'decoding': decoding_fingerprint(self.config.decoding), 'schema': 1,
+                    'metric': 'IP', 'dimension': dimension}
+        dense_fingerprint = digest(json.dumps(identity, sort_keys=True))
+        identity['lexical_index'] = LEXICAL_INDEX_VERSION
+        unversioned_fingerprint = digest(json.dumps(identity, sort_keys=True))
+        identity['chunking_version'] = 2
+        version_two_fingerprint = digest(json.dumps(identity, sort_keys=True))
+        identity['chunking_version'] = CHUNKING_VERSION
+        fingerprint = digest(json.dumps(identity, sort_keys=True))
+        current_fingerprint = self.manifest['fingerprint']
+        # A compatible older generation can serve queries with source sync disabled.
+        if not self.config.sync_on_startup and current_fingerprint in (
+            dense_fingerprint, unversioned_fingerprint, version_two_fingerprint,
+        ):
+            fingerprint = current_fingerprint
+        if fingerprint != current_fingerprint or self.store is None:
+            self.close()
+            # Build a separate generation while the durable manifest remains authoritative.
+            self._open_store(fingerprint, dimension)
+            try:
+                # A prior failed construction may have uncommitted rows.
+                self.store.delete(sorted(self.store.all_ids()))
+                self.store.flush()
+            except Exception:
+                store, self.store = self.store, None
+                store.close()
+                raise
             self._building_generation = True
             self.manifest = {'schema_version': 1, 'fingerprint': fingerprint, 'files': {}}
             self.quarantined.clear()
-            # A prior failed construction may have uncommitted rows.
-            self.store.delete(sorted(self.store.all_ids()))
-            self.store.flush()
-        elif self.store is None:
-            self._open_store(fingerprint)
+        elif self.store.dimension != dimension:
+            raise ValueError('native embedding dimension does not match the encoder')
+
+    def _encoder_setting(self, name, fallback):
+        configured = getattr(self.config.embedding, name, None)
+        return getattr(self.encoder, name, fallback if configured is None else configured)
 
     def commit_generation(self):
-        validate_manifest(self.manifest, source_root=self.source)
-        atomic_json(self.state / 'manifest.json', self.manifest, max_bytes=_MANIFEST_JSON_MAX_BYTES)
+        self._commit_manifest(self.manifest)
         self._building_generation = False
 
     def index_file(self, relative, snapshot):
+        for _ in self.index_file_steps(relative, snapshot, batch_size=None):
+            pass
+
+    def index_file_steps(self, relative, snapshot, batch_size):
+        """Yield before splitting, between completed batches and before committing a file."""
         require_source_path(relative)
         validate_snapshot(snapshot)
         file_id = digest(relative)
@@ -220,11 +353,24 @@ class MemoryCorpus:
                 with self.lock:
                     self._publish(dict(self.manifest, files=dict(self.manifest['files'], **{file_id: updated_item})))
             return
+        yield IndexFileProgress('splitting')
         text = decode_source(snapshot['data'], relative, self.config.decoding)
-        chunks = split_markdown(text, source_path=relative, tokenizer=self.encoder.tokenizer, config=self.config.chunking)
-        vectors = self.encoder.encode_documents([chunk.text for chunk in chunks])
-        if len(vectors) != len(chunks):
+        chunks = split_markdown(text, source_path=relative, tokenizer=self.encoder.tokenizer, config=self.config.chunking,
+                                document_prefix=self._encoder_setting('document_prefix', 'passage: '),
+                                max_input_tokens=self._encoder_setting('max_input_tokens', 512))
+        vectors = []
+        passages = [chunk.text for chunk in chunks]
+        total = len(passages)
+        yield IndexFileProgress('encoding', total=total)
+        for encoded in self._document_batches(passages, batch_size):
+            if not encoded or len(vectors) + len(encoded) > total:
+                raise ValueError('encoder returned an incomplete file')
+            vectors.extend(encoded)
+            if len(vectors) < total:
+                yield IndexFileProgress('encoding', len(vectors), total)
+        if len(vectors) != total:
             raise ValueError('encoder returned an incomplete file')
+        yield IndexFileProgress('writing', total, total)
         revision = digest(file_id + snapshot['sha256'] + self.manifest['fingerprint'])
         rows = []
         for chunk, vector in zip(chunks, vectors):
@@ -249,16 +395,32 @@ class MemoryCorpus:
         self.store.flush()
         with self.lock:
             self._publish(updated)
+        self.quarantined.discard(revision)
+        if old:
+            self.quarantined.discard(old['revision_id'])
         self.store.delete(sorted(set(old_ids) - set(new_ids)))
         self.store.flush()
-        self.quarantined.discard(revision)
         self._finish_journal(file_id)
+
+    def _document_batches(self, passages, batch_size):
+        encode_batches = getattr(self.encoder, 'encode_document_batches', None)
+        if encode_batches is not None:
+            yield from encode_batches(passages)
+            return
+        size = batch_size or max(len(passages), 1)
+        for start in range(0, len(passages), size):
+            batch = passages[start:start + size]
+            encoded = self.encoder.encode_documents(batch)
+            if len(encoded) != len(batch):
+                raise ValueError('encoder returned an incomplete file')
+            yield encoded
 
     def search(self, text, deadline, aborted):
         import time
         if time.monotonic() >= deadline or aborted():
             return [], 'aborted' if aborted() else 'timeout'
-        if len(self.encoder.tokenizer.encode('query: ' + text, add_special_tokens=True)) > 512:
+        prefixed = self._encoder_setting('query_prefix', 'query: ') + text
+        if len(self.encoder.tokenizer.encode(prefixed, add_special_tokens=True)) > self._encoder_setting('max_input_tokens', 512):
             return [], 'query_too_long'
         if time.monotonic() >= deadline or aborted():
             return [], 'aborted' if aborted() else 'timeout'
@@ -267,13 +429,27 @@ class MemoryCorpus:
                  if item['revision_id'] not in self.quarantined and item['chunk_ids']}
         checked = {}
         results = []
+        config = self.config.retrieval
+        lexical_enabled = config.ranking_mode == 'hybrid' and config.lexical_weight > 0
+        query_terms = set(lexical_terms(text).split()) if lexical_enabled and config.min_lexical_coverage else set()
         # A retained generation may contain more files than the current scan limit.
         # Every retry below removes at least one revision from this query.
         while valid:
             if time.monotonic() >= deadline or aborted():
                 return [], 'aborted' if aborted() else 'timeout'
             with self.lock:
-                candidates = self.store.search(vector, set(valid), self.config.retrieval.candidate_k)
+                revisions = set(valid)
+                dense = self.store.search(vector, revisions, config.candidate_k)
+                if time.monotonic() >= deadline or aborted():
+                    return [], 'aborted' if aborted() else 'timeout'
+                lexical = []
+                if lexical_enabled:
+                    try:
+                        lexical = self.store.search_lexical(text, revisions, config.candidate_k)
+                    except Exception as exc:
+                        lexical_enabled = False
+                        logger.warning('Local memory lexical search skipped (%s)', type(exc).__name__)
+            candidates = _fuse_candidates(dense, lexical, query_terms, config)
             invalid = set()
             for row in candidates:
                 revision = row['revision_id']
@@ -289,7 +465,6 @@ class MemoryCorpus:
             if invalid:
                 for revision in invalid:
                     valid.pop(revision, None)
-                self.quarantined.update(invalid)
                 continue
             # Freeze source identity with the result, then perform a final stat
             # on the request thread before constructing the accepted user tail.

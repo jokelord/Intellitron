@@ -139,5 +139,5 @@ types-psutil>=5.9.0
 # pytest-asyncio>=0.21.0
 
 # Agent 本地语义记忆（复用已有 transformers/torch encoder）
-zvec==0.7.0
+zvec==0.8.1
 charset-normalizer==3.5.1  # 本地记忆文本编码推断；复用环境现有版本，固定直接依赖。

@@ -237,6 +237,7 @@ async def lifespan(app: FastAPI):
     app.state.local_memory_service = LocalMemoryService(
         getattr(config, "local_memory", None) or LocalMemoryConfig(),
         project_root=PROJECT_ROOT,
+        startup_logger=logger,
     )
     await app.state.local_memory_service.start()
 

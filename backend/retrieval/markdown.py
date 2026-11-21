@@ -5,9 +5,36 @@ from .config import ChunkingConfig
 from .contracts import MemoryChunk
 
 
-def split_markdown(text: str, *, source_path: str, tokenizer, config: ChunkingConfig) -> list[MemoryChunk]:
+CHUNKING_VERSION = 3
+
+
+def _fitting_end(start, minimum, maximum, fits):
+    if maximum < minimum:
+        return None
+    if fits(start, maximum):
+        return maximum
+    rejected = {maximum}
+    end = maximum
+    while end > minimum:
+        end = max(minimum, end - max(1, (end - start) // 10))
+        if fits(start, end):
+            return end
+        rejected.add(end)
+    # Token merges can make a longer slice cheaper. Check ends skipped by the
+    # coarse shrink before reducing overlap or declaring a character too large.
+    return next((end for end in range(maximum - 1, minimum, -1)
+                 if end not in rejected and fits(start, end)), None)
+
+
+def split_markdown(text: str, *, source_path: str, tokenizer, config: ChunkingConfig,
+                   document_prefix: str = 'passage: ', max_input_tokens: int | None = None) -> list[MemoryChunk]:
     if not text.strip():
         return []
+    token_limit = config.max_tokens if max_input_tokens is None else min(config.max_tokens, max_input_tokens)
+
+    def fits(start, end):
+        return len(tokenizer.encode(document_prefix + text[start:end], add_special_tokens=True)) <= token_limit
+
     line_starts = [0] + [m.end() for m in re.finditer('\n', text)]
     structural = [m.end() for m in re.finditer(r'\n\s*\n|\n(?=#{1,6}\s)|\n(?=```|~~~)', text)]
     heading_positions, heading_values = [], []
@@ -35,27 +62,23 @@ def split_markdown(text: str, *, source_path: str, tokenizer, config: ChunkingCo
     start = 0
     last_end = 0
     while start < len(text):
+        minimum = last_end + 1
         maximum = min(len(text), start + config.max_chars)
-        # Token counts are not strictly monotonic for all tokenizers: always verify
-        # the chosen exact substring and shrink until it fits, without truncation.
-        end = maximum
-        while end > start and len(tokenizer.encode('passage: ' + text[start:end], add_special_tokens=True)) > config.max_tokens:
-            end -= max(1, (end - start) // 10)
-        if end <= start:
-            raise ValueError('chunk token budget cannot fit an input character')
+        end = _fitting_end(start, minimum, maximum, fits)
+        if end is None:
+            if start == last_end:
+                raise ValueError('chunk token budget cannot fit an input character')
+            start += 1
+            continue
         if end < len(text):
             boundary_index = bisect.bisect_right(structural, end) - 1
-            earliest = max(start + (end - start) // 2, last_end + 1)
+            earliest = max(start + (end - start) // 2, minimum)
             if boundary_index >= 0 and structural[boundary_index] >= earliest:
-                end = structural[boundary_index]
-        while end > start and len(tokenizer.encode('passage: ' + text[start:end], add_special_tokens=True)) > config.max_tokens:
-            end -= 1
-        if end <= start:
-            raise ValueError('chunk token budget cannot fit an input character')
-        if end <= last_end:
-            # Huge overlap cannot prevent progress under the token cap.
-            start = last_end
-            continue
+                boundary = structural[boundary_index]
+                while boundary < end and boundary >= minimum and not fits(start, boundary):
+                    boundary -= 1
+                if boundary >= minimum:
+                    end = boundary
         begin_line = bisect.bisect_right(line_starts, start)
         end_line = bisect.bisect_right(line_starts, max(start, end - 1))
         heading_index = bisect.bisect_right(heading_positions, start) - 1
@@ -64,5 +87,7 @@ def split_markdown(text: str, *, source_path: str, tokenizer, config: ChunkingCo
         last_end = end
         if end == len(text):
             break
-        start = max(start + 1, end - min(config.overlap_chars, max(0, (end - start) // 2)))
+        # Advance by at least half of this block before considering token limits.
+        overlap = min(config.overlap_chars, (end - start) // 2)
+        start = end - overlap
     return chunks

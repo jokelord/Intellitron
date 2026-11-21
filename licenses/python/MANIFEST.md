@@ -1,6 +1,6 @@
 # Selected Python dependency inventory
 
-Observed versions are from the local environments on 2026-10-26; this is not a new lock file. This source release does not ship `.sglang/`, `.paddle-ocr/`, NVIDIA runtimes, downloaded browser binaries, model weights, or the entire installed dependency graph. MIT for project code does not relicense any dependency. See [README.md](README.md) for the entrypoint and full reference license texts.
+The inventory records the local environments observed on 2026-10-26 and the zvec update observed on 2026-11-19. This source release does not ship `.sglang/`, `.paddle-ocr/`, NVIDIA runtimes, downloaded browser binaries, model weights, or the entire installed dependency graph. MIT for project code does not relicense any dependency. See [README.md](README.md) for the entrypoint and full reference license texts.
 
 ## Material license boundaries
 
@@ -68,6 +68,6 @@ Package files are copied byte for byte from the indicated installed version. `PR
 | transformers | 5.12.1 | `.sglang` | Apache 2.0 License | [upstream](https://github.com/huggingface/transformers) | [LICENSE](packages/transformers-5.12.1/licenses/LICENSE) |
 | unclecode-litellm | 1.81.13 | `.sglang` | MIT | [upstream](https://github.com/unclecode/litellm) | [LICENSE](packages/unclecode-litellm-1.81.13/licenses/LICENSE) |
 | uvicorn | 0.52.3 | `.sglang` | BSD-3-Clause | [upstream](https://github.com/Kludex/uvicorn) | [LICENSE.md](packages/uvicorn-0.52.3/licenses/LICENSE.md) |
-| zvec | 0.7.0 | `.sglang` | Apache-2.0 | [upstream](https://github.com/alibaba/zvec) | [LICENSE](packages/zvec-0.7.0/licenses/LICENSE)<br>[NOTICE](packages/zvec-0.7.0/licenses/NOTICE) |
+| zvec | 0.8.1 | `.sglang` | Apache-2.0 | [upstream](https://github.com/alibaba/zvec/releases/tag/v0.8.1) | [LICENSE](packages/zvec-0.8.1/licenses/LICENSE)<br>[NOTICE](packages/zvec-0.8.1/licenses/NOTICE) |
 
 The pillow-heif bundled notice also references x265 Release_3.4: its [full upstream COPYING](packages/pillow-heif-1.5.0/x265-COPYING) is preserved. This referenced release is not asserted to identify the exact installed libx265 binary build.

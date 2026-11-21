@@ -42,8 +42,8 @@ packages/trafilatura-2.0.0/LICENSE	.sglang/lib/python3.12/site-packages/trafilat
 packages/transformers-5.12.1/licenses/LICENSE	.sglang/lib/python3.12/site-packages/transformers-5.12.1.dist-info/licenses/LICENSE	77fd4710def9ec3c0f6225800e0235f15a425abd4a8b03559127fcd782612049
 packages/unclecode-litellm-1.81.13/licenses/LICENSE	.sglang/lib/python3.12/site-packages/unclecode_litellm-1.81.13.dist-info/licenses/LICENSE	b170d6bf8e8835dd357e011681db028f4d51e2fb0ea892058f56e01fb39b8273
 packages/uvicorn-0.52.3/licenses/LICENSE.md	.sglang/lib/python3.12/site-packages/uvicorn-0.52.3.dist-info/licenses/LICENSE.md	efe1acf3e62fb99c288b0ec73e5a773b7268ef4320fe757ea994214e4b63c371
-packages/zvec-0.7.0/licenses/LICENSE	.sglang/lib/python3.12/site-packages/zvec-0.7.0.dist-info/licenses/LICENSE	43070e2d4e532684de521b885f385d0841030efa2b1a20bafb76133a5e1379c1
-packages/zvec-0.7.0/licenses/NOTICE	.sglang/lib/python3.12/site-packages/zvec-0.7.0.dist-info/licenses/NOTICE	332b1a498b446fab1232b671c2ba74102fc563c198dc6f53980d1282075958ad
+packages/zvec-0.8.1/licenses/LICENSE	.sglang/lib/python3.12/site-packages/zvec-0.8.1.dist-info/licenses/LICENSE	43070e2d4e532684de521b885f385d0841030efa2b1a20bafb76133a5e1379c1
+packages/zvec-0.8.1/licenses/NOTICE	.sglang/lib/python3.12/site-packages/zvec-0.8.1.dist-info/licenses/NOTICE	332b1a498b446fab1232b671c2ba74102fc563c198dc6f53980d1282075958ad
 packages/certifi-2022.12.7/LICENSE	.paddle-ocr/lib/python3.12/site-packages/certifi-2022.12.7.dist-info/LICENSE	a02f6c638f9fb84d06f7764c3ab085d8af7eda5b93c166da54312479077c6fb0
 packages/chardet-5.2.0/LICENSE	.paddle-ocr/lib/python3.12/site-packages/chardet-5.2.0.dist-info/LICENSE	dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551
 packages/crc32c-2.8/licenses/LICENSE	.paddle-ocr/lib/python3.12/site-packages/crc32c-2.8.dist-info/licenses/LICENSE	dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551

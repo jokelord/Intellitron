@@ -174,6 +174,64 @@ def test_splitter_chooses_latest_structural_boundary_after_previous_chunk_end():
     ]
 
 
+def test_splitter_reduces_overlap_only_to_fit_next_character():
+    from backend.retrieval.config import ChunkingConfig
+
+    class WeightedTokenizer:
+        def encode(self, text, *, add_special_tokens):
+            return [0] * sum(9 if character == '甲' else 1 for character in text)
+
+    text = 'abcdefghijklmnop甲qrstuvwxyz'
+    tokenizer = WeightedTokenizer()
+    chunks = split_markdown(text, source_path='notes.md', tokenizer=tokenizer,
+                            config=ChunkingConfig(16, 8, 16), document_prefix='')
+    assert [chunk.text for chunk in chunks[:2]] == ['abcdefghijklmnop', 'jklmnop甲']
+    previous_start, previous_end = -1, 0
+    for chunk in chunks:
+        start = text.index(chunk.text)
+        end = start + len(chunk.text)
+        assert previous_start < start <= previous_end < end
+        assert previous_end - start <= 8
+        assert len(chunk.text) <= 16
+        assert len(tokenizer.encode(chunk.text, add_special_tokens=True)) <= 16
+        previous_start, previous_end = start, end
+    assert previous_end == len(text)
+
+
+def test_splitter_caps_overlap_at_half_of_a_short_structural_chunk():
+    from backend.retrieval.config import ChunkingConfig
+
+    text = 'abcdef\n\n0123456789XYZ'
+    chunks = split_markdown(text, source_path='notes.md', tokenizer=CharacterTokenizer(),
+                            config=ChunkingConfig(16, 8, 32), document_prefix='')
+    assert [chunk.text for chunk in chunks[:2]] == ['abcdef\n\n', 'ef\n\n0123456789XY']
+
+
+def test_splitter_bounds_progress_when_overlap_nears_maximum_size():
+    from backend.retrieval.config import ChunkingConfig
+
+    text = ''.join(chr(0x10000 + index) for index in range(2_000))
+    chunks = split_markdown(text, source_path='notes.md', tokenizer=CharacterTokenizer(),
+                            config=ChunkingConfig(200, 199, 320), document_prefix='')
+    assert len(chunks) == 19
+    assert [chunk.text for chunk in chunks] == [text[start:start + 200] for start in range(0, 1_801, 100)]
+    assert chunks[0].text + ''.join(chunk.text[100:] for chunk in chunks[1:]) == text
+
+
+def test_splitter_preserves_overlap_when_token_merges_allow_later_end():
+    from backend.retrieval.config import ChunkingConfig
+
+    class MergingTokenizer:
+        def encode(self, text, *, add_special_tokens):
+            surcharge = 1 if text.endswith('甲012345678') else 25 if '甲' in text else 0
+            return [0] * (len(text) + surcharge)
+
+    text = 'abcdefghijklmnopqrstuvwx甲0123456789'
+    chunks = split_markdown(text, source_path='notes.md', tokenizer=MergingTokenizer(),
+                            config=ChunkingConfig(24, 12, 24), document_prefix='')
+    assert [chunk.text for chunk in chunks[:2]] == ['abcdefghijklmnopqrstuvwx', 'mnopqrstuvwx甲012345678']
+
+
 def test_disabled_preparation_is_raw_without_loading_any_dependencies(tmp_path):
     service = LocalMemoryService(LocalMemoryConfig(), project_root=tmp_path)
     result = asyncio.run(service.prepare_user_turn('  raw\n', enabled=False))
@@ -214,6 +272,37 @@ async def started_service(tmp_path, encoder):
             return service
         await asyncio.sleep(.01)
     raise AssertionError('local memory initialization did not finish')
+
+
+def test_startup_logs_manifest_changes_and_indexed_counts(tmp_path, caplog):
+    async def scenario():
+        source = tmp_path / 'memory/agent-local'
+        source.mkdir(parents=True)
+        (source / 'update.md').write_text('synthetic original')
+        (source / 'remove.md').write_text('synthetic removed')
+
+        async def restart():
+            caplog.clear()
+            service = await started_service(tmp_path, OfflineEncoder())
+            assert service.status_snapshot()['status'] == 'ready'
+            await service.shutdown()
+            messages = [record.getMessage() for record in caplog.records
+                        if record.name == 'backend.retrieval.local_memory' and '本地记忆加载完成' in record.getMessage()]
+            assert len(messages) == 1
+            assert '2 个文件' in messages[0] and '2 个片段' in messages[0]
+            return messages[0]
+
+        assert '新增 2' in await restart()
+        (source / 'update.md').write_text('synthetic updated')
+        (source / 'add.txt').write_text('synthetic added')
+        (source / 'remove.md').unlink()
+        summary = await restart()
+        assert all(part in summary for part in ('新增 1', '更新 1', '删除 1'))
+        assert 'synthetic' not in summary and '.md' not in summary and '.txt' not in summary
+        assert 'manifest 无变化' in await restart()
+
+    caplog.set_level('INFO', logger='backend.retrieval.local_memory')
+    asyncio.run(scenario())
 
 
 def test_real_zvec_incremental_same_content_files_and_no_stale_delivery(tmp_path):
@@ -310,7 +399,7 @@ def test_journal_recovery_never_exposes_partial_or_duplicate_file(tmp_path, fail
     asyncio.run(scenario())
 
 
-def test_deletion_commits_even_when_encoder_cannot_initialize(tmp_path, monkeypatch):
+def test_deletion_commits_even_when_encoder_cannot_initialize(tmp_path, monkeypatch, caplog):
     async def scenario():
         source = tmp_path / 'memory/agent-local'
         source.mkdir(parents=True)
@@ -321,17 +410,21 @@ def test_deletion_commits_even_when_encoder_cannot_initialize(tmp_path, monkeypa
         import backend.retrieval.local_memory as module
         def unavailable(*args):
             raise FileNotFoundError('prepared encoder absent')
-        monkeypatch.setattr(module, 'LocalE5Encoder', unavailable)
+        monkeypatch.setattr(module, 'LocalEmbeddingEncoder', unavailable)
+        caplog.clear()
         second = await started_service(tmp_path, None)
         assert second.status_snapshot()['status'] == 'degraded'
         manifest = json.loads((tmp_path / 'data/agent-local-memory/manifest.json').read_text())
         assert manifest['files'] == {}
         assert second._corpus.store.all_ids() == set()
         await second.shutdown()
+        assert any('startup_failed' in record.getMessage() and '删除 1' in record.getMessage()
+                   for record in caplog.records)
+        assert not any('本地记忆加载完成' in record.getMessage() for record in caplog.records)
     asyncio.run(scenario())
 
 
-def test_incomplete_scan_cannot_mass_delete_old_vectors(tmp_path):
+def test_incomplete_scan_cannot_mass_delete_old_vectors(tmp_path, caplog):
     async def scenario():
         source = tmp_path / 'memory/agent-local'
         source.mkdir(parents=True)
@@ -340,6 +433,7 @@ def test_incomplete_scan_cannot_mass_delete_old_vectors(tmp_path):
         await first.shutdown()
         moved = source.with_name('temporarily-away')
         source.rename(moved)
+        caplog.clear()
         second = await started_service(tmp_path, OfflineEncoder())
         manifest = json.loads((tmp_path / 'data/agent-local-memory/manifest.json').read_text())
         assert len(manifest['files']) == 1
@@ -347,6 +441,10 @@ def test_incomplete_scan_cannot_mass_delete_old_vectors(tmp_path):
         turn = await second.prepare_user_turn('memory?', enabled=True, context_validator=lambda _: True)
         assert turn.model_user_content == 'memory?'
         await second.shutdown()
+        assert any('scan_incomplete' in record.getMessage() and record.levelname == 'WARNING'
+                   for record in caplog.records)
+        assert not any('本地记忆加载完成' in record.getMessage() for record in caplog.records)
+    caplog.set_level('INFO', logger='backend.retrieval.local_memory')
     asyncio.run(scenario())
 
 

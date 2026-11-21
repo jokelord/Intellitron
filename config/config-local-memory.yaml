@@ -3,7 +3,7 @@
 local_memory:
   # 是否启用后台服务，与 Web 默认关闭的热开关独立。
   enabled: true
-  # 启动时增量同步；切分参数变化时完整重建新一代索引。
+  # 启动和运行期同步源文件；切分参数变化时完整重建新一代索引。
   sync_on_startup: true
   # 用户维护的 .md/.txt 源目录，扩展名不区分大小写，相对项目根目录。
   source_dir: memory/agent-local
@@ -18,46 +18,63 @@ local_memory:
     # overrides 示例：{notes/example.txt: gb18030, notes/utf16.txt: utf-16-le}；路径不扩大读取范围。
   # 本地多语言编码器；身份变化会触发完整索引重建。
   embedding:
-    # 预先准备的模型标识。
-    model_id: intfloat/multilingual-e5-small
-    # 固定模型版本，需与本地 artifact 校验记录一致。
-    revision: 614241f622f53c4eeff9890bdc4f31cfecc418b3
-    # 本地完整模型目录，相对项目根目录。
-    local_model_path: models/embeddings/multilingual-e5-small
+    # 本地完整模型目录，支持项目相对路径、绝对路径和 ~ 路径。
+    local_model_path: models/embeddings/harrier-oss-v1-0.6b
+    # 可选的 model_id 和 revision 须成对配置，并使用匹配的 artifact manifest。
     # 启动和检索只读本地模型，禁止隐式下载。
     local_files_only: true
-    # 使用 CPU，复用已有 torch/transformers 环境。
-    device: cpu
-    # 每个文档块和每条查询都被编码成一个由 384 个数字组成的向量。这个维度由当前 E5 模型决定，也必须与 zvec 的向量字段一致。
-    dimension: 384
-    # 建索引时，编码器每次最多并行处理 8 个文本块，各自产出一个向量。
-    batch_size: 8
+    # cuda 使用当前 GPU，也可选 cuda:0 等指定设备，或显式设置 cpu。
+    device: cuda
+    # auto 在支持原生 BF16 的 CUDA 设备使用 bfloat16，其余设备使用 float32。
+    dtype: auto
+    # 0 自动采用模型维度，填正整数可核验预期维度。
+    dimension: 0
+    # auto 从模型目录识别池化，其他选项为 mean、last_token、cls。
+    pooling: auto
+    # null 采用模型元数据，空字符串表示显式不使用前缀。
+    query_prefix: null
+    document_prefix: null
+    # 查询或文档实际进入模型的总 token 数上限，包含前缀和特殊 token。
+    max_input_tokens: 512
+    # 每批最多编码 128 个文本块。CUDA 内存不足时逐步缩小当次及后续批次。
+    batch_size: 128
   # 原文切分参数；任一值变化均在下次启动完整重建并更新 manifest。
   chunking:
     # 单块 Unicode 字符数上限，同时受 max_tokens 限制。
     max_chars: 200
     # 相邻原文块的字符重叠上限，必须小于 max_chars。
-    overlap_chars: 8
-    # 单块编码输入上限，包含 passage 前缀与 special tokens。
+    # 实际重叠最多为前一块长度的一半，也受 token 预算限制。
+    overlap_chars: 2
+    # 单块编码输入上限，包含文档前缀与特殊 token，并受编码器上限约束。
     max_tokens: 320
   # 每轮检索与引用预算；这些参数变化不要求重新编码语料。
   retrieval:
-    # 直接命中种子的最低余弦相似度，邻接块不单独过此阈值。
-    min_similarity: 0.82
-    # zvec 在相似度过滤和种子选择前返回的最近向量候选数。
-    candidate_k: 25
+    # hybrid（混合排名）或 vector（纯向量排名）。省略或填写无效值时采用 hybrid。
+    ranking_mode: hybrid
+    # Harrier 语义通道的最低余弦相似度，邻接块不单独过此阈值。
+    min_similarity: 0.38
+    # zvec 在种子选择前从每路索引返回的候选数上限。
+    candidate_k: 200
+    # 混合排名下 BM25 相对于语义通道的融合权重，0 关闭词面检索，语义权重固定为 1。
+    lexical_weight: 1.75
+    # 倒数排名融合常数，较小的值使靠前的结果影响更大。
+    fusion_rank_constant: 1
+    # 仅由词面通道召回的候选所需的最低查询词项覆盖率。
+    min_lexical_coverage: 0.25
     # 邻接扩展前最多保留的直接命中种子数，并非最终注入块数上限。
-    top_k: 5
+    top_k: 20
     # 每个种子在同文件同版本中前后扩展的块数；非负整数，0 仅使用种子。
     adjacent_distance: 2
     # 完整引用尾部字符上限；不足先逐级缩小统一扩展距离，再移除最弱种子。
-    max_injected_chars: 6000
+    max_injected_chars: 12000
     # 检索等待预算（毫秒），包含排队、编码、来源核验与组装。
     timeout_ms: 4000
     # 已提交且实际 worker 尚未结束的查询数量上限。
     max_pending_queries: 8
-  # 启动扫描资源上限；扫描不完整时不把未见文件当作已删除。
+  # 文件扫描和刷新；扫描不完整时不把未见文件当作已删除。
   indexing:
+    # 两次后台增量同步之间的秒数，0 只在启动时同步。
+    refresh_interval_seconds: 15
     # 单个受支持文本文件最大字节数。
     max_file_bytes: 2097152
     # 可扫描的 .md/.txt 文本文件数量上限。

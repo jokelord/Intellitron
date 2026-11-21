@@ -427,9 +427,10 @@ async def test_lifespan_binds_one_started_memory_service_and_config_uses_actual_
         def shutdown(self):
             events.append("llm_shutdown")
     class LocalMemory:
-        def __init__(self, config, *, project_root):
+        def __init__(self, config, *, project_root, startup_logger):
             self.config = config
             self.project_root = project_root
+            self.startup_logger = startup_logger
         async def start(self):
             events.append("memory_started")
         async def shutdown(self):
@@ -463,6 +464,7 @@ async def test_lifespan_binds_one_started_memory_service_and_config_uses_actual_
     access_security.install(test_app)
     async with main.lifespan(test_app):
         memory = test_app.state.local_memory_service
+        assert memory.startup_logger is main.logger
         assert test_app.state.agent_runner.local_memory_service is memory
         assert events.index("memory_started") < events.index("runner_created")
         result = await main.get_current_config()

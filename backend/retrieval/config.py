@@ -3,6 +3,7 @@ from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
 from typing import get_type_hints
 import math
+import re
 import yaml
 from .decoding import normalize_encoding
 from .state import require_source_path
@@ -18,13 +19,28 @@ def resolve_local_memory_path(project_root: str | Path, value: str | Path) -> Pa
 
 @dataclass(frozen=True)
 class EmbeddingConfig:
-    model_id: str = 'intfloat/multilingual-e5-small'
-    revision: str = '614241f622f53c4eeff9890bdc4f31cfecc418b3'
+    model_id: str | None = 'intfloat/multilingual-e5-small'
+    revision: str | None = '614241f622f53c4eeff9890bdc4f31cfecc418b3'
     local_model_path: str = 'models/embeddings/multilingual-e5-small'
     local_files_only: bool = True
     device: str = 'cpu'
     dimension: int = 384
     batch_size: int = 8
+    pooling: str = 'mean'
+    query_prefix: str | None = 'query: '
+    document_prefix: str | None = 'passage: '
+    max_input_tokens: int = 512
+    dtype: str = 'auto'
+
+    def validate_runtime_settings(self):
+        if not self.local_files_only:
+            raise ValueError('local memory requires local_files_only=true')
+        if not isinstance(self.device, str) or not re.fullmatch(r'cpu|cuda(?::[0-9]+)?', self.device):
+            raise ValueError('embedding.device must be cpu, cuda or cuda:<index>')
+        if self.dtype not in ('auto', 'float32', 'bfloat16', 'float16'):
+            raise ValueError('embedding.dtype must be auto, float32, bfloat16 or float16')
+        if self.device == 'cpu' and self.dtype not in ('auto', 'float32'):
+            raise ValueError('CPU embedding requires auto or float32 dtype')
 
 
 @dataclass(frozen=True)
@@ -49,12 +65,22 @@ class RetrievalConfig:
     max_injected_chars: int = 6000
     timeout_ms: int = 1500
     max_pending_queries: int = 8
+    lexical_weight: float = 1.0
+    fusion_rank_constant: int = 1
+    min_lexical_coverage: float = .25
+    ranking_mode: str = 'hybrid'
+
+    def __post_init__(self):
+        mode = self.ranking_mode
+        canonical = 'vector' if isinstance(mode, str) and mode in ('vector', '纯向量排名') else 'hybrid'
+        object.__setattr__(self, 'ranking_mode', canonical)
 
 
 @dataclass(frozen=True)
 class IndexingConfig:
     max_file_bytes: int = 2097152
     max_files: int = 256
+    refresh_interval_seconds: int = 15
 
 
 @dataclass(frozen=True)
@@ -84,8 +110,7 @@ class LocalMemoryConfig:
                 if expected is bool and type(value) is not bool:
                     raise ValueError(f'{item.name} must be a boolean')
                 if expected is int and (type(value) is not int or value <= 0):
-                    # Distances may be zero; resource limits must remain positive.
-                    if item.name not in ('overlap_chars', 'adjacent_distance') or type(value) is not int or value < 0:
+                    if item.name not in ('dimension', 'overlap_chars', 'adjacent_distance', 'refresh_interval_seconds') or type(value) is not int or value < 0:
                         raise ValueError(f'{item.name} must be a positive integer')
                 if expected is str and (not isinstance(value, str) or not value.strip()):
                     raise ValueError(f'{item.name} must be a nonempty string')
@@ -104,13 +129,35 @@ class LocalMemoryConfig:
         score = self.retrieval.min_similarity
         if isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(score) or not -1 <= score <= 1:
             raise ValueError('min_similarity must be finite and between -1 and 1')
-        if self.embedding.device != 'cpu' or self.embedding.dimension != 384 or not self.embedding.local_files_only:
-            raise ValueError('local memory requires CPU, 384 dimensions and local_files_only=true')
+        weight = self.retrieval.lexical_weight
+        try:
+            valid_weight = type(weight) in (int, float) and weight >= 0 and math.isfinite(weight)
+        except OverflowError:
+            valid_weight = False
+        if not valid_weight:
+            raise ValueError('lexical_weight must be finite and nonnegative')
+        coverage = self.retrieval.min_lexical_coverage
+        if type(coverage) not in (int, float) or not 0 <= coverage <= 1:
+            raise ValueError('min_lexical_coverage must be finite and between 0 and 1')
+        embedding = self.embedding
+        embedding.validate_runtime_settings()
+        if (embedding.model_id is None) != (embedding.revision is None):
+            raise ValueError('model_id and revision must be supplied together')
+        for name in ('model_id', 'revision'):
+            value = getattr(embedding, name)
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                raise ValueError(f'{name} must be a nonempty string or null')
+        if embedding.pooling not in ('auto', 'mean', 'last_token', 'cls'):
+            raise ValueError('pooling must be auto, mean, last_token or cls')
+        for name in ('query_prefix', 'document_prefix'):
+            value = getattr(embedding, name)
+            if value is not None and not isinstance(value, str):
+                raise ValueError(f'{name} must be a string or null')
         if self.retrieval.candidate_k < self.retrieval.top_k:
             raise ValueError('candidate_k must be >= top_k')
         if self.retrieval.candidate_k > MAX_QUERY_TOPK:
             raise ValueError(f'candidate_k must be <= {MAX_QUERY_TOPK}')
-        if self.chunking.overlap_chars >= self.chunking.max_chars or not 16 <= self.chunking.max_tokens <= 512:
+        if self.chunking.overlap_chars >= self.chunking.max_chars or self.chunking.max_tokens < 16:
             raise ValueError('invalid chunking overlap or token limit')
         root = Path(project_root).expanduser().absolute()
         source = resolve_local_memory_path(root, self.source_dir).resolve()
@@ -126,6 +173,12 @@ def _construct(cls, values):
     definitions = {f.name: f for f in fields(cls)}
     if set(values) - definitions.keys():
         raise ValueError(f'unknown local-memory settings: {sorted(set(values) - definitions.keys())}')
+    if (cls is EmbeddingConfig and {'local_model_path', 'model_id', 'revision'} & values.keys()
+            and (values.get('model_id') is None or values.get('revision') is None)):
+        # A path-based YAML profile describes its local artifacts. A complete
+        # legacy pin keeps the defaults used by previously deployed E5 profiles.
+        values = dict(model_id=None, revision=None, dimension=0, pooling='auto',
+                      query_prefix=None, document_prefix=None) | values
     hints = get_type_hints(cls)
     return cls(**{key: _construct(hints[key], value) if is_dataclass(hints[key]) else value for key, value in values.items()})
 
