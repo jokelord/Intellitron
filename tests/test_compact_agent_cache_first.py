@@ -148,6 +148,9 @@ def test_run_compact_then_continue_passes_both_reliable_and_cache_first_bodies()
     runner._compact_event_to_sse = AgentRunner._compact_event_to_sse
     runner._build_compact_body_messages = MethodType(AgentRunner._build_compact_body_messages, runner)
     runner._build_cache_first_compact_body_messages = MethodType(AgentRunner._build_cache_first_compact_body_messages, runner)
+    runner._build_transient_compact_orchestrator = MethodType(
+        AgentRunner._build_transient_compact_orchestrator, runner
+    )
 
     captured = {}
 

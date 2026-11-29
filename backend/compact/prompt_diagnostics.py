@@ -51,12 +51,11 @@ def canonicalize_messages(messages: Iterable[Any]) -> str:
     return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-def _snapshot_preview(canonical: str) -> str:
-    preview = _DATA_IMAGE_RE.sub("<redacted-image-data>", canonical)
-    if len(preview) <= _MAX_SNAPSHOT_CANONICAL_TEXT_CHARS:
-        return preview
+def _snapshot_preview(redacted_canonical: str) -> str:
+    if len(redacted_canonical) <= _MAX_SNAPSHOT_CANONICAL_TEXT_CHARS:
+        return redacted_canonical
     suffix = "...<truncated>"
-    return preview[: _MAX_SNAPSHOT_CANONICAL_TEXT_CHARS - len(suffix)] + suffix
+    return redacted_canonical[: _MAX_SNAPSHOT_CANONICAL_TEXT_CHARS - len(suffix)] + suffix
 
 
 def make_prompt_snapshot(prompt_shape: str, messages: Iterable[Any], *, tools: list[dict] | None = None) -> PromptSnapshot:
@@ -65,12 +64,13 @@ def make_prompt_snapshot(prompt_shape: str, messages: Iterable[Any], *, tools: l
     if tools is not None:
         canonical = json.dumps({"tools": tools, "messages": json.loads(canonical)}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    redacted_canonical = _DATA_IMAGE_RE.sub("<redacted-image-data>", canonical)
     return PromptSnapshot(
         prompt_shape=prompt_shape,
         message_count=len(message_list),
-        prompt_chars=len(canonical),
+        prompt_chars=len(redacted_canonical),
         content_hash=digest,
-        canonical_text=_snapshot_preview(canonical),
+        canonical_text=_snapshot_preview(redacted_canonical),
     )
 
 

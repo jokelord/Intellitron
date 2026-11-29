@@ -243,3 +243,43 @@ def test_office_conversion_polls_abort_and_terminates_only_owned_group(tmp_path,
     assert launched["env"]["TMPDIR"].startswith("/tmp/read-file-office-")
     assert launched["env"]["http_proxy"] == "http://127.0.0.1:9"
     assert launched["env"]["https_proxy"] == "http://127.0.0.1:9"
+
+
+def test_office_renderer_excludes_parent_secrets_and_cleans_tempdir_on_inspect_failure(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "report.docx"
+    source.write_bytes(b"doc")
+    monkeypatch.setenv("OPENAI_API_KEY", "must-not-leak-to-libreoffice")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "must-not-leak")
+    launched = {}
+
+    class SuccessfulProcess:
+        pid = 9876
+        returncode = 0
+
+        def poll(self):
+            return 0
+
+        def communicate(self, timeout=None):
+            return b"", b""
+
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/libreoffice")
+
+    def fake_popen(command, **kwargs):
+        launched["env"] = kwargs["env"]
+        launched["cwd"] = Path(kwargs["cwd"])
+        out_dir = Path(command[command.index("--outdir") + 1])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "report.pdf").write_bytes(b"%PDF-broken")
+        return SuccessfulProcess()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+
+    with pytest.raises(ReadFileError, match="INVALID_PDF"):
+        render_office_to_pdf(source, ReadFileConfig(), None)
+
+    assert "OPENAI_API_KEY" not in launched["env"]
+    assert "AWS_SECRET_ACCESS_KEY" not in launched["env"]
+    assert launched["env"]["PATH"]
+    assert not launched["cwd"].exists()

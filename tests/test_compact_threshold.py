@@ -31,6 +31,17 @@ def test_utilization_strategy_subtracts_reserve_and_buffer():
     assert compute_threshold(cfg, max_context_length=90000) == 57000
 
 
+def test_utilization_strategy_clamps_to_positive_floor_when_context_le_reserve_plus_buffer():
+    cfg = CompactConfig(
+        strategy="utilization",
+        utilization_summary_reserve=20000,
+        utilization_buffer=13000,
+    )
+    assert compute_threshold(cfg, max_context_length=33000) == 16500
+    assert compute_threshold(cfg, max_context_length=16000) == 8000
+    assert compute_threshold(cfg, max_context_length=1) == 1
+
+
 def test_should_compact_at_or_above_threshold():
     assert should_compact(50000, 50000) is True
     assert should_compact(49999, 50000) is False

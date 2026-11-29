@@ -6,29 +6,13 @@ import type { AgentStep, OrchestrationStage, OrchestrationTool, OrchestrationSum
 import { getDispatchCardCopy, getDispatchCardLiveText, getDispatchMarqueeSegments } from '@/lib/dispatch-message';
 import { getOrdinaryOrchestrationStages } from '@/lib/timeline-projection';
 import { getAgentToolDisplayName } from '@/lib/mcp-tool-display';
+import {
+  formatWebUIComponentTitle,
+  getWebUIComponentTitles,
+  type WebUIComponentTitles,
+  type WebUIConfig,
+} from '@/lib/web-ui-config';
 import CollapsibleBubbleContent from './CollapsibleBubbleContent';
-
-/**
- * 步骤图标映射
- */
-const STEP_ICON: Record<string, string> = {
-  thought: '🤔',
-  tool_call: '🔧',
-  observation: '👁',
-  orchestration: '🎯',
-  dispatch: '🟠',
-};
-
-/**
- * 步骤标签映射
- */
-const STEP_LABEL: Record<string, string> = {
-  thought: '思考',
-  tool_call: '工具调用',
-  observation: '观察结果',
-  orchestration: '编排执行',
-  dispatch: '任务调度',
-};
 
 /**
  * 步骤颜色映射
@@ -108,45 +92,91 @@ function OrchestrationToolCard({
   const [expanded, setExpanded] = useState(false);
   const icon = ORCH_STATUS_ICON[tool.status] || '❓';
   const displayName = getAgentToolDisplayName(tool.name, tool.args, tool.result_preview);
+  const args = tool.args ?? {};
+  const argEntries = Object.entries(args);
+  const formattedArgs = argEntries.length > 0 ? formatToolInput(args) : '';
+  const hasDetails = Boolean(formattedArgs || tool.result_preview || tool.error);
 
   return (
-    <div className="border border-gray-200 dark:border-gray-700 rounded-md p-2 min-w-[140px] bg-white/50 dark:bg-gray-800/50">
+    <div className={`border border-gray-200 dark:border-gray-700 rounded-md p-2 bg-white/50 dark:bg-gray-800/50 ${expanded ? 'w-full' : 'min-w-[140px] max-w-full'}`}>
       <button
         type="button"
         className="flex w-full items-center gap-1 cursor-pointer text-left"
         onClick={() => setExpanded(!expanded)}
         aria-expanded={expanded}
       >
+        {hasDetails && (expanded
+          ? <ChevronDown className="w-3 h-3 flex-shrink-0 text-gray-400" />
+          : <ChevronRight className="w-3 h-3 flex-shrink-0 text-gray-400" />)}
         <span>{icon}</span>
         <span className="font-mono text-xs text-gray-700 dark:text-gray-200 truncate" title={displayName === tool.name ? tool.name : `${tool.name} → ${displayName}`}>{displayName}</span>
         {tool.duration_ms != null && (
-          <span className="text-xs text-gray-400 dark:text-gray-500 ml-auto">{(tool.duration_ms / 1000).toFixed(1)}s</span>
+          <span className="text-xs text-gray-400 dark:text-gray-500 ml-auto flex-shrink-0">{(tool.duration_ms / 1000).toFixed(1)}s</span>
         )}
       </button>
-      <div className="text-xs text-gray-500 truncate mt-0.5">
-        {Object.entries(tool.args).slice(0, 2).map(([k, v]) => `${k}: ${String(v).slice(0, 30)}`).join(', ')}
-      </div>
-      {expanded && tool.result_preview && (
-        <CollapsibleBubbleContent content={tool.result_preview} limit={bubbleCharacterLimit}>
-          {(displayContent) => (
-            <pre className="text-xs text-gray-500 dark:text-gray-400 mt-1 whitespace-pre-wrap max-h-40 overflow-auto">
-              {displayContent}
-            </pre>
+      {!expanded && argEntries.length > 0 && (
+        <div className="text-xs text-gray-500 truncate mt-0.5">
+          {argEntries.slice(0, 2).map(([k, v]) => `${k}: ${typeof v === 'string' ? v : JSON.stringify(v)}`).join(', ')}
+        </div>
+      )}
+      {expanded && (
+        <div className="mt-2 space-y-2 border-t border-gray-200 dark:border-gray-700 pt-2">
+          {formattedArgs && (
+            <div>
+              <div className="text-[11px] font-medium text-gray-500 dark:text-gray-400">参数</div>
+              <CollapsibleBubbleContent content={formattedArgs} limit={bubbleCharacterLimit}>
+                {(displayContent) => (
+                  <pre className="text-xs text-gray-700 dark:text-gray-300 mt-1 whitespace-pre-wrap break-words font-mono leading-relaxed">
+                    {displayContent}
+                  </pre>
+                )}
+              </CollapsibleBubbleContent>
+            </div>
           )}
-        </CollapsibleBubbleContent>
+          {tool.result_preview && (
+            <div>
+              <div className="text-[11px] font-medium text-gray-500 dark:text-gray-400">输出</div>
+              <CollapsibleBubbleContent content={tool.result_preview} limit={bubbleCharacterLimit}>
+                {(displayContent) => (
+                  <pre className="text-xs text-gray-700 dark:text-gray-300 mt-1 whitespace-pre-wrap break-words font-mono leading-relaxed">
+                    {displayContent}
+                  </pre>
+                )}
+              </CollapsibleBubbleContent>
+            </div>
+          )}
+          {tool.error && (
+            <div>
+              <div className="text-[11px] font-medium text-red-600 dark:text-red-400">错误</div>
+              <CollapsibleBubbleContent content={tool.error} limit={bubbleCharacterLimit}>
+                {(displayContent) => (
+                  <pre className="text-xs text-red-600 dark:text-red-400 mt-1 whitespace-pre-wrap break-words font-mono leading-relaxed">
+                    {displayContent}
+                  </pre>
+                )}
+              </CollapsibleBubbleContent>
+            </div>
+          )}
+        </div>
       )}
     </div>
   );
 }
 
-function OrchestrationView({ stages, summary, bubbleCharacterLimit }: {
+function OrchestrationView({ stages, summary, bubbleCharacterLimit, titleTemplate }: {
   stages: OrchestrationStage[];
   summary?: OrchestrationSummary;
   bubbleCharacterLimit: number;
+  titleTemplate: string;
 }) {
   const [collapsed, setCollapsed] = useState(false);
   const ordinaryStages = getOrdinaryOrchestrationStages(stages);
-  const totalTools = ordinaryStages.reduce((sum, s) => sum + s.tools.length, 0);
+  const ordinaryTools = ordinaryStages.flatMap((stage) => stage.tools);
+  const totalTools = ordinaryTools.length;
+  const completedTools = ordinaryTools.filter((tool) => tool.status === 'completed').length;
+  const failedTools = ordinaryTools.filter((tool) => tool.status === 'failed').length;
+  const timeoutTools = ordinaryTools.filter((tool) => tool.status === 'timeout').length;
+  const skippedTools = ordinaryTools.filter((tool) => tool.status === 'skipped').length;
   const elapsedMs = summary?.duration_ms;
   const elapsed = typeof elapsedMs === 'number' && Number.isFinite(elapsedMs) && elapsedMs >= 0
     ? `${(elapsedMs / 1000).toFixed(1)}s`
@@ -156,51 +186,54 @@ function OrchestrationView({ stages, summary, bubbleCharacterLimit }: {
     return null;
   }
 
+  const summaryParts = [
+    ...(elapsed ? [`总耗时: ${elapsed}`] : []),
+    `完成: ${completedTools}`,
+    ...(failedTools > 0 ? [`失败: ${failedTools}`] : []),
+    ...(timeoutTools > 0 ? [`超时: ${timeoutTools}`] : []),
+    ...(skippedTools > 0 ? [`跳过: ${skippedTools}`] : []),
+  ];
+
+  const orchTitle = formatWebUIComponentTitle(titleTemplate, { count: totalTools });
+
   return (
     <div className="border border-indigo-200 dark:border-indigo-700/50 rounded-lg p-3 bg-indigo-50/50 dark:bg-indigo-900/20 my-2">
       {/* Header */}
       <button
+        type="button"
+        aria-expanded={!collapsed}
         className="flex items-center gap-2 w-full text-left"
         onClick={() => setCollapsed(!collapsed)}
       >
         {collapsed ? <ChevronRight className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-        <span className="text-sm font-medium text-indigo-700 dark:text-indigo-300">
-          🎯 编排执行 ({totalTools} 个工具, {stages.length} 个阶段)
-        </span>
+        {orchTitle && (
+          <span className="text-sm font-medium text-indigo-700 dark:text-indigo-300">
+            {orchTitle}
+          </span>
+        )}
         {summary && (
           <span className="text-xs text-gray-500 dark:text-gray-400 ml-auto">
-            {summary.completed}/{summary.total} 成功{elapsed && ` · ${elapsed}`}
+            {completedTools}/{totalTools} 成功{elapsed && ` · ${elapsed}`}
           </span>
         )}
       </button>
 
       {!collapsed && (
         <div className="mt-2 space-y-2">
-          {ordinaryStages.map((stage) => (
-            <div key={stage.stage_id} className="pl-2 border-l-2 border-gray-300 dark:border-gray-700">
-              <div className="text-xs text-gray-500 mb-1">
-                Stage {stage.stage_id} {stage.parallel ? '(并行)' : '(串行)'}
-              </div>
-              <div className={stage.parallel ? 'flex flex-wrap gap-2' : 'space-y-2'}>
-                {stage.tools.map((tool) => (
-                  <OrchestrationToolCard
-                    key={tool.call_id}
-                    tool={tool}
-                    bubbleCharacterLimit={bubbleCharacterLimit}
-                  />
-                ))}
-              </div>
-            </div>
-          ))}
+          <div className="flex flex-wrap gap-2">
+            {ordinaryTools.map((tool) => (
+              <OrchestrationToolCard
+                key={tool.call_id}
+                tool={tool}
+                bubbleCharacterLimit={bubbleCharacterLimit}
+              />
+            ))}
+          </div>
 
           {/* Summary bar */}
           {summary && (
             <div className="text-xs text-gray-500 dark:text-gray-400 pt-1 border-t border-gray-300 dark:border-gray-700">
-              {elapsed && `总耗时: ${elapsed} | `}
-              完成: {summary.completed} | 
-              {summary.failed > 0 && `失败: ${summary.failed} | `}
-              {summary.timeout > 0 && `超时: ${summary.timeout} | `}
-              {summary.skipped > 0 && `跳过: ${summary.skipped}`}
+              {summaryParts.join(' | ')}
             </div>
           )}
         </div>
@@ -265,16 +298,16 @@ function StepCard({
   isLatestStep,
   isLatestActiveStep,
   bubbleCharacterLimit,
+  titles,
 }: {
   step: AgentStep;
   index: number;
   isLatestStep: boolean;
   isLatestActiveStep: boolean;
   bubbleCharacterLimit: number;
+  titles: WebUIComponentTitles;
 }) {
   const colors = STEP_COLORS[step.step_type] || STEP_COLORS.thought;
-  const icon = STEP_ICON[step.step_type] || '📌';
-  const label = STEP_LABEL[step.step_type] || step.step_type;
 
   const isStreaming = step.partial === true;
   const [rawToolCallExpanded, setRawToolCallExpanded] = useState(false);
@@ -286,6 +319,7 @@ function StepCard({
         stages={step.stages}
         summary={step.orchestration_summary}
         bubbleCharacterLimit={bubbleCharacterLimit}
+        titleTemplate={titles.orchestration}
       />
     );
   }
@@ -298,6 +332,9 @@ function StepCard({
     return <DispatchCard step={step} />;
   }
 
+  const stepTitle = step.step_type === 'thought' || step.step_type === 'tool_call' || step.step_type === 'observation'
+    ? formatWebUIComponentTitle(titles[step.step_type], { index: index + 1 })
+    : `📌 #${index + 1} ${step.step_type}`;
   const fullContent = step.step_type === 'tool_call'
     ? `${step.name || ''}(${formatToolInput(step.input)})`
     : (step.content || '');
@@ -307,37 +344,41 @@ function StepCard({
   const shouldShowWaitingHourglass = step.step_type === 'tool_call'
     && Boolean(step.name && WAITING_TOOL_NAMES.has(step.name))
     && isLatestStep;
+  const hasHeader = Boolean(stepTitle || displayName || shouldShowWaitingHourglass || isStreaming);
 
   return (
     <div className={`border rounded-lg ${colors.border} ${colors.bg} overflow-hidden`}>
-      <div className="w-full flex items-center gap-2 px-3 py-2 text-left text-sm">
-        <span className="text-base flex-shrink-0">{icon}</span>
-        <span className={`font-medium flex-shrink-0 ${colors.text}`}>
-          #{index + 1} {label}
-        </span>
-        {displayName && (
-          <code className={`text-xs px-1.5 py-0.5 rounded break-all ${colors.text} bg-white/50 dark:bg-black/20`}
-            title={step.name && displayName !== step.name ? `${step.name} → ${displayName}` : displayName}>
-            {displayName}
-          </code>
-        )}
-        <span className="flex-1 min-w-0" />
-        {shouldShowWaitingHourglass && (
-          <span
-            className="tool-wait-hourglass text-base flex-shrink-0"
-            aria-label="工具执行中，请耐心等待"
-            role="status"
-          >
-            ⏳
-          </span>
-        )}
-        {/* 流式输出中显示呼吸光标 */}
-        {isStreaming && (
-          <span className={`inline-block w-1.5 h-3.5 rounded-sm ${colors.text} opacity-80 animate-pulse flex-shrink-0`} />
-        )}
-      </div>
+      {hasHeader && (
+        <div className="w-full flex items-center gap-2 px-3 py-2 text-left text-sm">
+          {stepTitle && (
+            <span className={`font-medium flex-shrink-0 ${colors.text}`}>
+              {stepTitle}
+            </span>
+          )}
+          {displayName && (
+            <code className={`text-xs px-1.5 py-0.5 rounded break-all ${colors.text} bg-white/50 dark:bg-black/20`}
+              title={step.name && displayName !== step.name ? `${step.name} → ${displayName}` : displayName}>
+              {displayName}
+            </code>
+          )}
+          <span className="flex-1 min-w-0" />
+          {shouldShowWaitingHourglass && (
+            <span
+              className="tool-wait-hourglass text-base flex-shrink-0"
+              aria-label="工具执行中，请耐心等待"
+              role="status"
+            >
+              ⏳
+            </span>
+          )}
+          {/* 流式输出中显示呼吸光标 */}
+          {isStreaming && (
+            <span className={`inline-block w-1.5 h-3.5 rounded-sm ${colors.text} opacity-80 animate-pulse flex-shrink-0`} />
+          )}
+        </div>
+      )}
 
-      <div className="px-3 pb-2">
+      <div className={hasHeader ? 'px-3 pb-2' : 'px-3 py-2'}>
         <CollapsibleBubbleContent content={fullContent} limit={bubbleCharacterLimit} streaming={isStreaming || isLatestActiveStep}>
           {(displayContent) => (
             <pre className="text-xs text-gray-700 dark:text-gray-300 whitespace-pre-wrap break-words font-mono leading-relaxed">
@@ -372,6 +413,7 @@ type AgentStepDisplayProps = {
   steps: AgentStep[];
   renderAfterStep?: (step: AgentStep, index: number) => React.ReactNode;
   bubbleCharacterLimit?: number;
+  webUIConfig?: WebUIConfig;
   turnComplete?: boolean;
   autoFoldOnTurnComplete?: boolean;
   defaultCollapsed?: boolean;
@@ -388,6 +430,7 @@ export default function AgentStepDisplay({
   steps,
   renderAfterStep,
   bubbleCharacterLimit = 20_000,
+  webUIConfig,
   turnComplete = false,
   autoFoldOnTurnComplete = false,
   defaultCollapsed = false,
@@ -404,6 +447,9 @@ export default function AgentStepDisplay({
 
   if (steps.length === 0) return null;
 
+  const titles = getWebUIComponentTitles(webUIConfig);
+  const chainTitle = formatWebUIComponentTitle(titles.thinking_chain, { count: steps.length });
+
   return (
     <div className="mb-2">
       <button
@@ -416,7 +462,7 @@ export default function AgentStepDisplay({
         className="flex items-center gap-1 text-xs text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-300 mb-1"
       >
         {collapsed ? <ChevronRight className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
-        <span>思维链 ({steps.length} 步)</span>
+        {chainTitle && <span>{chainTitle}</span>}
       </button>
 
       {!collapsed && (
@@ -429,6 +475,7 @@ export default function AgentStepDisplay({
                 isLatestStep={i === steps.length - 1}
                 isLatestActiveStep={i === steps.length - 1 && !turnComplete}
                 bubbleCharacterLimit={bubbleCharacterLimit}
+                titles={titles}
               />
               {renderAfterStep?.(step, i)}
             </React.Fragment>

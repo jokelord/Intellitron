@@ -27,9 +27,9 @@ from .prompt_plan import (
     build_reliable_source_with_compact_system,
 )
 from .source_budget import trim_messages_to_token_budget
-from .summary_runner import format_compact_summary
+from .summary_runner import format_compact_summary, has_unclosed_summary_tag
 from .types import CompactEvent, CompactRequest
-from .validation import validate_compact_summary
+from .validation import CompactValidationResult, validate_compact_summary
 
 # === DIAGNOSTIC INSTRUMENTATION (2026-06-11) ===
 # Use the project's get_logger() utility (same as backend/main.py and
@@ -51,11 +51,16 @@ class CompactOrchestrator:
         config: CompactConfig,
         prompts: CompactionPromptsConfig,
         apply_compaction: Optional[Callable[[CompactRequest, str, str], None]] = None,
+        *,
+        is_aborted: Optional[Callable[[], bool]] = None,
+        on_request_id: Optional[Callable[[Optional[str]], None]] = None,
     ) -> None:
         self.llm_service = llm_service
         self.config = config
         self.prompts = prompts
         self._apply_compaction = apply_compaction
+        self._is_aborted = is_aborted
+        self._on_request_id = on_request_id
 
     def _chat_stream_async(
         self,
@@ -235,13 +240,40 @@ class CompactOrchestrator:
         )
 
     async def run_compact(
-        self, req: CompactRequest
+        self,
+        req: CompactRequest,
+        *,
+        is_aborted: Optional[Callable[[], bool]] = None,
+        on_request_id: Optional[Callable[[Optional[str]], None]] = None,
     ) -> AsyncGenerator[CompactEvent, None]:
+        check_aborted = is_aborted if is_aborted is not None else self._is_aborted
+        notify_request_id = on_request_id if on_request_id is not None else self._on_request_id
+        req_meta = getattr(req, "metadata", None)
+        req_meta = req_meta if isinstance(req_meta, dict) else {}
+        original_tokens = (
+            getattr(req, "original_tokens", None)
+            if getattr(req, "original_tokens", None) is not None
+            else req_meta.get("original_tokens")
+        )
+        threshold = (
+            getattr(req, "threshold", None)
+            if getattr(req, "threshold", None) is not None
+            else req_meta.get("threshold")
+        )
+        strategy = (
+            getattr(req, "strategy", None)
+            if getattr(req, "strategy", None) is not None
+            else req_meta.get("strategy")
+        )
+
         summary_id = CompactEvent.new_summary_id()
         yield CompactEvent.started(
             summary_message_id=summary_id,
             trigger=req.trigger,
             mode=req.mode,
+            original_tokens=original_tokens,
+            threshold=threshold,
+            strategy=strategy,
         )
 
         try:
@@ -263,12 +295,18 @@ class CompactOrchestrator:
             else None
         )
         for attempt_index in range(1, 3 if allow_fallback else 2):
+            if check_aborted is not None and check_aborted():
+                yield CompactEvent.failed(summary_id, "aborted")
+                return
             if attempt_index == 2:
                 try:
                     plan = self._build_reliable_plan(req)
                 except Exception as exc:
                     logger.exception("compact fallback prompt plan build failed")
                     yield CompactEvent.failed(summary_id, "build_error", str(exc))
+                    return
+                if check_aborted is not None and check_aborted():
+                    yield CompactEvent.failed(summary_id, "aborted")
                     return
             fallback_available = attempt_index == 1 and allow_fallback
             logger.info(
@@ -278,12 +316,17 @@ class CompactOrchestrator:
             )
             raw = ""
             usage = None
+            finish_reason = None
+            stream_done = None
+            tool_calls_emitted = False
             t_start = time.monotonic()
             first_chunk_at = None
+            # Keep a single summary ID for SSE while isolating provider
+            # registrations from an earlier attempt's stream cleanup.
+            request_id = summary_id if attempt_index == 1 else f"{summary_id}-fallback"
             try:
-                # Keep a single summary ID for SSE while isolating provider
-                # registrations from an earlier attempt's stream cleanup.
-                request_id = summary_id if attempt_index == 1 else f"{summary_id}-fallback"
+                if notify_request_id is not None:
+                    notify_request_id(request_id)
                 async with aclosing(self._chat_stream_async(
                     messages=plan.messages,
                     max_new_tokens=self.config.max_summary_tokens,
@@ -294,10 +337,18 @@ class CompactOrchestrator:
                     tools=plan.tools,
                 )) as stream:
                     async for chunk in stream:
+                        if check_aborted is not None and check_aborted():
+                            raise _CompactAborted()
                         if chunk.get("aborted"):
                             raise _CompactAborted()
                         if chunk.get("transport_error"):
                             raise RuntimeError(chunk["transport_error"])
+                        if chunk.get("tool_calls"):
+                            tool_calls_emitted = True
+                        if chunk.get("finish_reason"):
+                            finish_reason = chunk.get("finish_reason")
+                        if "stream_done" in chunk:
+                            stream_done = chunk.get("stream_done")
                         delta = chunk.get("content") or ""
                         if delta:
                             if first_chunk_at is None:
@@ -311,6 +362,9 @@ class CompactOrchestrator:
                 yield CompactEvent.failed(summary_id, "aborted")
                 return
             except Exception as exc:
+                if check_aborted is not None and check_aborted():
+                    yield CompactEvent.failed(summary_id, "aborted")
+                    return
                 err_repr = f"{type(exc).__name__}: {exc}"
                 logger.exception(
                     f"[compact] LLM call failed during compact "
@@ -326,6 +380,13 @@ class CompactOrchestrator:
                     continue
                 yield CompactEvent.failed(summary_id, "llm_unreachable", err_repr)
                 return
+            finally:
+                if notify_request_id is not None:
+                    notify_request_id(None)
+
+            if check_aborted is not None and check_aborted():
+                yield CompactEvent.failed(summary_id, "aborted")
+                return
 
             t_end = time.monotonic()
             prefill_ms = int((first_chunk_at - t_start) * 1000) if first_chunk_at else None
@@ -334,7 +395,32 @@ class CompactOrchestrator:
             cleaned = format_compact_summary(raw)
             snapshot = make_prompt_snapshot(plan.shape, plan.messages, tools=plan.tools)
             comparison = compare_prompt_snapshots(reference_snapshot, snapshot)
-            validation = validate_compact_summary(cleaned, snapshot.prompt_chars, self.config)
+            if tool_calls_emitted:
+                validation = CompactValidationResult(
+                    False,
+                    "routing_or_tool_output",
+                    {"tool_calls": True},
+                )
+            elif finish_reason == "length":
+                validation = CompactValidationResult(
+                    False,
+                    "truncated_summary",
+                    {"finish_reason": "length"},
+                )
+            elif stream_done is False:
+                validation = CompactValidationResult(
+                    False,
+                    "truncated_summary",
+                    {"stream_done": False},
+                )
+            elif has_unclosed_summary_tag(raw):
+                validation = CompactValidationResult(
+                    False,
+                    "truncated_summary",
+                    {"unclosed_summary_tag": True},
+                )
+            else:
+                validation = validate_compact_summary(cleaned, snapshot.prompt_chars, self.config)
             cached_tokens = extract_cached_tokens(usage)
 
             self._log_attempt_diagnostics(
@@ -362,6 +448,10 @@ class CompactOrchestrator:
                 yield CompactEvent.failed(summary_id, validation.reason or "validation_failed")
                 return
 
+            if check_aborted is not None and check_aborted():
+                yield CompactEvent.failed(summary_id, "aborted")
+                return
+
             if not plan.stream_visible:
                 yield CompactEvent.delta(summary_id, cleaned)
 
@@ -372,6 +462,10 @@ class CompactOrchestrator:
                 comparison=comparison,
             )
 
+            if check_aborted is not None and check_aborted():
+                yield CompactEvent.failed(summary_id, "aborted")
+                return
+
             if self._apply_compaction is not None:
                 try:
                     self._apply_compaction(req, summary_id, cleaned)
@@ -380,22 +474,33 @@ class CompactOrchestrator:
                     yield CompactEvent.failed(summary_id, "apply_error", f"{type(exc).__name__}: {exc}")
                     return
 
+            completion_tokens = (usage or {}).get("completion_tokens")
+            completed_metadata: dict[str, Any] = {
+                "trigger": req.trigger,
+                "mode": req.mode,
+                "prompt_shape": plan.shape,
+                "fallback_used": attempt_index > 1,
+                "cached_tokens": cached_tokens,
+                "prompt_tokens": (usage or {}).get("prompt_tokens"),
+                "completion_tokens": completion_tokens,
+                "same_as_reference": comparison.same_hash if comparison else None,
+                "common_prefix_chars": comparison.common_prefix_chars if comparison else None,
+                "first_divergence_char": comparison.first_divergence_char if comparison else None,
+                **(plan.metadata or {}),
+            }
+            if completion_tokens is not None:
+                completed_metadata["summary_tokens"] = completion_tokens
+            if original_tokens is not None:
+                completed_metadata["original_tokens"] = original_tokens
+            if threshold is not None:
+                completed_metadata["threshold"] = threshold
+            if strategy is not None:
+                completed_metadata["strategy"] = strategy
+
             yield CompactEvent.completed(
                 summary_id,
                 cleaned,
-                metadata={
-                    "trigger": req.trigger,
-                    "mode": req.mode,
-                    "prompt_shape": plan.shape,
-                    "fallback_used": attempt_index > 1,
-                    "cached_tokens": cached_tokens,
-                    "prompt_tokens": (usage or {}).get("prompt_tokens"),
-                    "completion_tokens": (usage or {}).get("completion_tokens"),
-                    "same_as_reference": comparison.same_hash if comparison else None,
-                    "common_prefix_chars": comparison.common_prefix_chars if comparison else None,
-                    "first_divergence_char": comparison.first_divergence_char if comparison else None,
-                    **(plan.metadata or {}),
-                },
+                metadata=completed_metadata,
             )
             return
 

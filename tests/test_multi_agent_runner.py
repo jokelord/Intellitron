@@ -4488,3 +4488,238 @@ def _async_events(events):
 
 async def _collect_stream_events(stream):
     return [event async for event in stream]
+
+
+@pytest.mark.parametrize("mode", ["legacy_text", "qwen35-native", "qwen35-native-proxy"])
+def test_coordinator_2_real_agent_run_stream_executes_one_step_without_bubble_leak(mode):
+    protocol = "legacy_text" if mode == "legacy_text" else "qwen35-native"
+    runner = _make_runner()
+    runner.config.inference.tool_protocol = protocol
+    runner.config.agent.enabled_agent_profiles = ["coordinator_1", "coordinator_2", "basic_agent"]
+    session = AgentSession(
+        session_id=f"c2-real-stream-{mode}",
+        agent=MagicMock(),
+        mode="tool_calling",
+        current_agent_name="coordinator_2",
+        tool_protocol=protocol,
+    )
+    agent = runner._build_profile_agent("coordinator_2", session=session)
+    agent.max_steps = 3
+    session.agent = session.active_agent = agent
+    agent._agent_session = session
+
+    chat_calls = 0
+
+    def fake_chat(**kwargs):
+        nonlocal chat_calls
+        chat_calls += 1
+        if mode == "qwen35-native-proxy":
+            payload = (
+                "<tool_call>\n<function=basic_agent>\n"
+                "<parameter=task>\nInspect diagnostics\n</parameter>\n"
+                "<parameter=additional_args>\n{}\n</parameter>\n"
+                "</function>\n</tool_call>"
+            )
+        elif mode == "qwen35-native":
+            payload = (
+                "<tool_call>\n<function=switch_agent>\n"
+                "<parameter=target_agent>\nbasic_agent\n</parameter>\n"
+                "</function>\n</tool_call>"
+            )
+        else:
+            payload = "<<SWITCH_AGENT>> basic_agent"
+        return iter([{"content": payload}])
+
+    runner.llm_service.chat.side_effect = fake_chat
+    runner.llm_service.get_stream_usage.return_value = None
+
+    events = asyncio.run(
+        _collect_stream_events(runner._run_basic_stream(session, "Run diagnostics", None))
+    )
+    payloads = [json.loads(ev[6:]) for ev in events if ev.startswith("data: ")]
+
+    assert chat_calls == 1, "coordinator_2 must terminate after Step 1 without looping Step 2"
+    handoffs = [p for p in payloads if p.get("type") == "secondary_handoff"]
+    assert len(handoffs) == 1
+    assert handoffs[0]["target_agent"] == "basic_agent"
+    if mode == "qwen35-native-proxy":
+        assert handoffs[0]["task"] == "Inspect diagnostics"
+    assert not any("SecondaryHandoffRequest" in json.dumps(p) for p in payloads)
+
+
+@pytest.mark.asyncio
+async def test_coordinator_2_real_sync_secondary_handoff_runs_one_step_and_hands_off():
+    from backend.llm_service import GenerationResult
+
+    runner = _make_runner()
+    runner.config.inference.tool_protocol = "legacy_text"
+    runner.config.agent.enabled_agent_profiles = ["coordinator_1", "coordinator_2", "basic_agent"]
+    session = AgentSession(
+        session_id="c2-real-sync-handoff",
+        agent=MagicMock(),
+        mode="tool_calling",
+        current_agent_name="coordinator_2",
+        tool_protocol="legacy_text",
+    )
+    agent = runner._build_profile_agent("coordinator_2", session=session)
+    agent.stream_outputs = False
+    session.agent = session.active_agent = agent
+    agent._agent_session = session
+
+    calls = []
+
+    def fake_chat(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            return GenerationResult(text="<<SWITCH_AGENT>> basic_agent")
+        return GenerationResult(text="Handled by basic_agent cleanly.")
+
+    runner.llm_service.chat.side_effect = fake_chat
+    runner.llm_service.get_stream_usage.return_value = None
+
+    original_build = runner._build_profile_agent
+
+    def build_non_stream(profile_name, *args, **kwargs):
+        built = original_build(profile_name, *args, **kwargs)
+        built.stream_outputs = False
+        return built
+
+    with patch.object(runner, "_build_profile_agent", side_effect=build_non_stream):
+        result = await runner._coordinator_sync_secondary_handoff(
+            session, "Perform full task", None
+        )
+
+    assert len(calls) == 2  # 1 step in coordinator_2 + 1 step in basic_agent
+    assert session.current_agent_name == "basic_agent"
+    assert result["answer"] == "Handled by basic_agent cleanly."
+
+
+@pytest.mark.parametrize("profile", ["basic_agent", "manager_agent", "child_basic"])
+@pytest.mark.parametrize("protocol", ["legacy_text", "qwen35-native"])
+def test_non_coordinator_profiles_reject_switch_agent_with_parsing_error(profile, protocol):
+    from smolagents.memory import ActionStep
+    from smolagents.monitoring import Timing
+    from smolagents.utils import AgentParsingError
+
+    runner = _make_runner()
+    runner.config.inference.tool_protocol = protocol
+    runner.config.agent.enabled_agent_profiles = [
+        "coordinator_1",
+        "coordinator_2",
+        "manager_agent",
+        "basic_agent",
+    ]
+    is_child = profile == "child_basic"
+    actual_profile = "basic_agent" if is_child else profile
+    session = AgentSession(
+        session_id=f"reject-switch-{profile}-{protocol}",
+        agent=MagicMock(),
+        mode="tool_calling",
+        current_agent_name=actual_profile,
+        tool_protocol=protocol,
+        is_child_context=is_child,
+        tool_configuration_snapshot=runner.tool_catalog.resolve_candidate(None),
+    )
+    agent = runner._build_profile_agent(actual_profile, session=session)
+    session.agent = session.active_agent = agent
+    agent._agent_session = session
+
+    assert agent._allowed_switch_targets == frozenset()
+    if protocol == "qwen35-native":
+        raw = (
+            "<tool_call>\n<function=switch_agent>\n"
+            "<parameter=target_agent>\nbasic_agent\n</parameter>\n"
+            "</function>\n</tool_call>"
+        )
+    else:
+        raw = "<<SWITCH_AGENT>> basic_agent"
+
+    runner.llm_service.chat.side_effect = lambda **kwargs: iter([{"content": raw}])
+    runner.llm_service.get_stream_usage.return_value = None
+    step = ActionStep(step_number=1, timing=Timing(start_time=0.0, end_time=0.1))
+    with pytest.raises(AgentParsingError):
+        list(agent._step_stream(step))
+
+
+def test_coordinator_1_cannot_self_switch_but_keeps_manager_agent():
+    from types import SimpleNamespace
+
+    runner = _make_runner()
+    runner.config.agent.enabled_agent_profiles = [
+        "coordinator_1",
+        "coordinator_2",
+        "manager_agent",
+        "basic_agent",
+    ]
+    session = AgentSession(
+        session_id="c1-no-self-switch",
+        agent=MagicMock(),
+        mode="tool_calling",
+        current_agent_name="coordinator_1",
+        tool_protocol="legacy_text",
+    )
+    agent = runner._build_profile_agent("coordinator_1", session=session)
+    session.agent = session.active_agent = agent
+
+    assert "coordinator_1" not in agent._allowed_switch_targets
+    assert "manager_agent" in agent._allowed_switch_targets
+    assert "basic_agent" in agent._allowed_switch_targets
+
+    self_switch_msg = SimpleNamespace(content="<<SWITCH_AGENT>> coordinator_1", tool_calls=None)
+    result = runner._classify_coordinator_output(self_switch_msg, session=session)
+    assert result["kind"] == "invalid"
+
+    manager_switch_msg = SimpleNamespace(content="<<SWITCH_AGENT>> manager_agent", tool_calls=None)
+    ok_result = runner._classify_coordinator_output(manager_switch_msg, session=session)
+    assert ok_result["kind"] == "switch"
+    assert ok_result["target_agent"] == "manager_agent"
+
+
+def test_legacy_text_enforces_switch_limit_without_unbound_local_error():
+    from types import SimpleNamespace
+    from smolagents.agents import ActionOutput
+    from smolagents.memory import ActionStep
+    from smolagents.monitoring import Timing
+
+    runner = _make_runner()
+    runner.config.inference.tool_protocol = "legacy_text"
+    runner.config.agent.enabled_agent_profiles = ["coordinator_1", "coordinator_2", "basic_agent"]
+    runner.config.agent.max_agent_switches_per_turn = 1
+
+    session = AgentSession(
+        session_id="legacy-switch-limit",
+        agent=MagicMock(),
+        mode="tool_calling",
+        current_agent_name="coordinator_2",
+        tool_protocol="legacy_text",
+        max_agent_switches_per_turn=1,
+        turn_switch_count=1,
+    )
+    agent = runner._build_profile_agent("coordinator_2", session=session)
+    session.agent = session.active_agent = agent
+    agent._agent_session = session
+
+    assert agent._handoff_limit_reached() is True
+
+    # _step_stream must NOT raise UnboundLocalError on `call` in legacy_text mode.
+    runner.llm_service.chat.side_effect = lambda **kwargs: iter(
+        [{"content": "<<SWITCH_AGENT>> basic_agent"}]
+    )
+    runner.llm_service.get_stream_usage.return_value = None
+    step = ActionStep(step_number=1, timing=Timing(start_time=0.0, end_time=0.1))
+    outputs = list(agent._step_stream(step))
+    assert not any(isinstance(o, SecondaryHandoffRequest) for o in outputs)
+    assert any(isinstance(o, ActionOutput) and not o.is_final_answer for o in outputs)
+    assert "switch limit reached" in (step.observations or "").lower()
+
+    # _classify_coordinator_output enforces switch limit in legacy_text.
+    classified = runner._classify_coordinator_output(
+        SimpleNamespace(content="<<SWITCH_AGENT>> basic_agent", tool_calls=None),
+        session=session,
+    )
+    assert classified["kind"] == "invalid"
+    assert "limit" in classified["error"].lower()
+
+    # _activate_profile_agent enforces switch limit in legacy_text.
+    with pytest.raises(ValueError, match="Agent switch limit reached"):
+        runner._activate_profile_agent(session, "basic_agent")

@@ -352,9 +352,37 @@ class ChatSessionRecord:
         try:
             turn_index = self.begin_turn(request_id=request_id)
         except BaseException:
+            self.hub.close("abandoned", producer_token=producer_token)
             self.hub.release_producer(producer_token)
             raise
         return producer_token, turn_index
+
+    def try_begin_manual_compact(self) -> object | None:
+        """Atomically claim the Hub producer for a manual Chat compact."""
+
+        with self._asset_lock:
+            if self.deletion_started or not self.finished or self.hub.released:
+                return None
+            token = self.hub.claim_producer()
+            if token is None:
+                return None
+            self.last_activity = time.time()
+            return token
+
+    def finish_manual_compact(
+        self,
+        token: object,
+        *,
+        close_reason: str,
+    ) -> None:
+        """Close and release a manual Chat compact producer generation."""
+
+        try:
+            self.hub.close(close_reason, producer_token=token)
+        finally:
+            self.hub.release_producer(token)
+            with self._asset_lock:
+                self.last_activity = time.time()
 
     def attach_producer_task(
         self,

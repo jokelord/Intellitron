@@ -124,3 +124,29 @@ test("regression: runCompactSSE throws on non-2xx status", async () => {
     (globalThis as { fetch: typeof fetch }).fetch = orig;
   }
 });
+
+test("regression: runCompactSSE handles CRLF frames, multiline data:, and EOF trailing buffer", async () => {
+  const encoder = new TextEncoder();
+  const body = makeFakeStream([
+    encoder.encode('data: {"kind":"compact_started",\r\ndata: "summary_message_id":"crlf-1","metadata":{}}\r\n\r\n'),
+    encoder.encode('data: {"kind":"compact_completed","summary_message_id":"crlf-1","text":"Done","partial":false,"metadata":{}}'),
+  ]);
+  const orig = globalThis.fetch;
+  (globalThis as { fetch: typeof fetch }).fetch = (async () =>
+    new Response(body, {
+      status: 200,
+      headers: { "content-type": "text/event-stream" },
+    })) as typeof fetch;
+  try {
+    const events: { kind: string; text?: string }[] = [];
+    await runCompactSSE({
+      url: "/api/backend/v1/compact/run",
+      body: { mode: "chat" },
+      onEvent: (ev) => events.push(ev as { kind: string; text?: string }),
+    });
+    assert.deepEqual(events.map((e) => e.kind), ["compact_started", "compact_completed"]);
+    assert.equal(events[1].text, "Done");
+  } finally {
+    (globalThis as { fetch: typeof fetch }).fetch = orig;
+  }
+});

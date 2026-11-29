@@ -280,10 +280,55 @@ def test_plain_http_redirect_uses_fixed_configured_https_authority(tmp_path, por
     from backend.security.deployment import render_nginx_config
     cfg, _ = deployment_fixture(tmp_path)
     raw = cfg.model_dump()
-    raw["network"].update(ingress_port=port, allowed_hosts=[f"192.168.1.88:{port}"],
-                           allowed_origins=[f"https://192.168.1.88:{port}"])
+    raw["network"].update(
+        ingress_ipv4="192.168.1.88",
+        ingress_port=port,
+        allowed_lan_cidrs=["192.168.1.0/24"],
+        allowed_hosts=[f"192.168.1.88:{port}"],
+        allowed_origins=[f"https://192.168.1.88:{port}"],
+    )
+    raw["access"]["bypass_ips"] = []
     cfg = SecurityConfig.model_validate(raw)
     content = render_nginx_config(cfg, gateway_key="g"*43, backend_port=18090,
                                   frontend_port=13000, runtime_directory=tmp_path/"nginx")
-    assert f"error_page 497 =308 {target}$request_uri;" in content
-    assert "error_page 497 =308 https://$host" not in content
+    assert "error_page 497 = @http_to_https;" in content
+    assert "location @http_to_https {" in content
+    assert "if ($llm_allowed_lan = 0) { return 403; }" in content
+    assert f"return 308 {target}$request_uri;" in content
+    assert "https://$host" not in content
+    assert "proxy_request_buffering off;" in content
+    assert "add_header X-Content-Type-Options nosniff always;" in content
+    assert "add_header Referrer-Policy no-referrer always;" in content
+
+
+@pytest.mark.parametrize(
+    "arguments,environ",
+    [
+        (["--host", "127.0.0.1", "--no-proxy-headers", "--uds=/tmp/uvicorn.sock"], {}),
+        (["--host", "127.0.0.1", "--no-proxy-headers", "--fd=3"], {}),
+        (["--host", "127.0.0.1", "--no-proxy-headers"], {"UVICORN_UDS": "/tmp/uvicorn.sock"}),
+        (["--host", "127.0.0.1", "--no-proxy-headers"], {"UVICORN_FD": "3"}),
+        (["--host", "127.0.0.1", "--no-proxy-headers"], {"UVICORN_RELOAD": "true"}),
+    ],
+)
+def test_direct_uvicorn_rejects_listener_equals_flags_and_env_overrides(
+    tmp_path, arguments, environ
+):
+    from backend.security.deployment import validate_effective_deployment
+
+    cfg, overall = deployment_fixture(tmp_path)
+    with pytest.raises(ValueError, match="Unsupported Uvicorn"):
+        validate_effective_deployment(
+            cfg,
+            overall_path=overall,
+            project_root=tmp_path,
+            environ=environ,
+            argv=["uvicorn", "backend.main:app", "--port", "18090", *arguments],
+        )
+
+
+def test_searxng_docker_compose_defaults_host_binding_to_loopback():
+    compose_path = Path(__file__).resolve().parents[1] / "deploy/searxng/docker-compose.yml"
+    compose = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
+    ports = compose["services"]["core"]["ports"]
+    assert any("${SEARXNG_HOST:-127.0.0.1}:" in str(entry) for entry in ports)

@@ -155,5 +155,17 @@ class MCPLaunchPolicy:
             if not command.is_file() or not os.access(command, os.X_OK):
                 raise ValueError('mcp_server_unavailable: configured executable unavailable')
             executable = str(command.absolute())
-        return ArgvExecutionPlan(argv=(executable, *server.args),
-            env={**environment.env, **server.env}, cwd=environment.cwd)
+        expanded_args = tuple(
+            str(builder._expand_absolute(arg, 'mcp arg'))
+            if arg == '~' or arg.startswith('~/') else arg
+            for arg in server.args
+        )
+        expanded_env = {
+            key: (
+                str(builder._expand_absolute(value, f'mcp env {key}'))
+                if value == '~' or value.startswith('~/') else value
+            )
+            for key, value in server.env.items()
+        }
+        return ArgvExecutionPlan(argv=(executable, *expanded_args),
+            env={**environment.env, **expanded_env}, cwd=environment.cwd)

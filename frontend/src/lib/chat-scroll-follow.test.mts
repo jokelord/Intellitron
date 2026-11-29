@@ -188,3 +188,76 @@ test('page-mode wheel distance unlocks history and nested detail scrolling does 
     globalThis.getComputedStyle = savedStyle;
   }
 });
+
+test('user-initiated non-wheel upward scroll disengages auto-follow and scrolling back re-engages', () => {
+  const { viewport, follower } = setup();
+  // Simulate scrollbar drag / touch swipe / keyboard PageUp moving scrollTop upward without wheel events.
+  viewport.scrollTop = 300;
+  viewport.dispatchEvent(new Event('scroll'));
+
+  viewport.scrollHeight = 1400;
+  follower.update(true, 'user-1');
+  assert.equal(viewport.scrollTop, 300, 'non-wheel upward scroll must disengage auto-follow');
+
+  // Returning to the bottom re-engages auto-follow.
+  viewport.scrollTop = 900;
+  viewport.dispatchEvent(new Event('scroll'));
+  viewport.scrollHeight = 1600;
+  follower.update(true, 'user-1');
+  assert.equal(viewport.scrollTop, 1100, 'returning to the bottom must re-engage auto-follow');
+  follower.dispose();
+});
+
+test('zoom ctrl+wheel suppresses next-frame async scroll via requestAnimationFrame and cancels pending handle on dispose', () => {
+  const originalRaf = globalThis.requestAnimationFrame;
+  const originalCancelRaf = globalThis.cancelAnimationFrame;
+  let nextId = 0;
+  const callbacks = new Map<number, FrameRequestCallback>();
+  const cancelled: number[] = [];
+  globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+    const id = ++nextId;
+    callbacks.set(id, cb);
+    return id;
+  }) as typeof requestAnimationFrame;
+  globalThis.cancelAnimationFrame = ((id: number) => {
+    cancelled.push(id);
+    callbacks.delete(id);
+  }) as typeof cancelAnimationFrame;
+
+  try {
+    const { viewport, follower } = setup();
+    const zoomEvent = new Event('wheel', { cancelable: true });
+    Object.assign(zoomEvent, { deltaY: -120, deltaMode: 0, ctrlKey: true });
+    viewport.dispatchEvent(zoomEvent);
+    assert.equal(callbacks.size, 1, 'ctrl+wheel should schedule next-frame suppression cleanup');
+
+    // Async browser zoom scroll arriving before rAF fires stays locked.
+    viewport.scrollTop = 350;
+    viewport.dispatchEvent(new Event('scroll'));
+    assert.equal(viewport.scrollTop, 500, 'next-frame zoom scroll must not unlock auto-follow');
+    assert.equal(cancelled.length, 1, 'consumed zoom scroll cancels pending rAF');
+
+    // Another ctrl+wheel followed by no scroll clears on rAF, allowing subsequent user upward scroll.
+    viewport.dispatchEvent(zoomEvent);
+    assert.equal(callbacks.size, 1);
+    const [frameId, cb] = Array.from(callbacks.entries())[0];
+    callbacks.delete(frameId);
+    cb(16);
+    viewport.scrollTop = 300;
+    viewport.dispatchEvent(new Event('scroll'));
+    viewport.scrollHeight = 1400;
+    follower.update(true, 'user-1');
+    assert.equal(viewport.scrollTop, 300, 'after rAF clears zoom suppression, user upward scroll disengages');
+
+    // Pending rAF handle is cancelled on dispose().
+    follower.update(true, 'user-2');
+    viewport.dispatchEvent(zoomEvent);
+    assert.equal(callbacks.size, 1);
+    const pendingId = Array.from(callbacks.keys())[0];
+    follower.dispose();
+    assert.equal(cancelled.includes(pendingId), true, 'dispose must cancel pending rAF handle');
+  } finally {
+    globalThis.requestAnimationFrame = originalRaf;
+    globalThis.cancelAnimationFrame = originalCancelRaf;
+  }
+});

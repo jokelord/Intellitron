@@ -252,6 +252,9 @@ async def test_run_compact_for_session_uses_compact_specific_system() -> None:
         AgentRunner._build_compact_body_messages, runner
     )
     runner._build_cache_first_compact_body_messages = MagicMock(return_value=None)
+    runner._build_transient_compact_orchestrator = MethodType(
+        AgentRunner._build_transient_compact_orchestrator, runner
+    )
 
     captured_request = {}
 

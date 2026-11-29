@@ -230,3 +230,118 @@ def test_current_and_retired_traces_are_read_only_pairing_markers(tool_trace):
 
     assert trimmed[1].content == tool_trace
     assert trimmed[2].content == "Observation omitted due compact source budget."
+
+
+def test_trim_messages_replaces_oversized_native_tool_result_preserving_id_and_sibling():
+    messages = [
+        Message(role="system", content="SYS"),
+        Message(
+            role="assistant",
+            content="checking",
+            tool_calls=[
+                {"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},
+                {"id": "call_2", "type": "function", "function": {"name": "grep", "arguments": "{}"}},
+            ],
+        ),
+        Message(role="tool", content="X" * 300, tool_call_id="call_1", name="read_file"),
+        Message(role="tool", content="small match", tool_call_id="call_2", name="grep"),
+        Message(role="assistant", content="Final answer"),
+    ]
+
+    trimmed = trim_messages_to_token_budget(
+        messages,
+        max_tokens=120,
+        prompts=CompactionPromptsConfig(),
+        counter=CharCounter(),
+    )
+
+    assert [m.role for m in trimmed] == ["system", "assistant", "tool", "tool", "assistant"]
+    assert trimmed[2].tool_call_id == "call_1"
+    assert trimmed[2].name == "read_file"
+    assert trimmed[2].content == "Observation omitted due compact source budget."
+    assert trimmed[3].tool_call_id == "call_2"
+    assert trimmed[3].content == "small match"
+    assert trimmed[4].content == "Final answer"
+    assert CharCounter().count_messages(trimmed) <= 120
+
+
+def test_trim_messages_drops_orphaned_native_tool_results_when_assistant_dropped():
+    messages = [
+        Message(role="system", content="SYS"),
+        Message(
+            role="assistant",
+            content="A" * 200,
+            tool_calls=[
+                {"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},
+                {"id": "call_2", "type": "function", "function": {"name": "grep", "arguments": "{}"}},
+            ],
+        ),
+        Message(role="tool", content="r1", tool_call_id="call_1", name="read_file"),
+        Message(role="tool", content="r2", tool_call_id="call_2", name="grep"),
+        Message(role="assistant", content="Final answer"),
+    ]
+
+    trimmed = trim_messages_to_token_budget(
+        messages,
+        max_tokens=40,
+        prompts=CompactionPromptsConfig(),
+        counter=CharCounter(),
+    )
+
+    assert [m.role for m in trimmed] == ["system", "assistant"]
+    assert [m.content for m in trimmed] == ["SYS", "Final answer"]
+
+
+def test_trim_messages_drops_native_tool_call_and_siblings_when_placeholder_cannot_fit():
+    messages = [
+        Message(role="system", content="SYS"),
+        Message(
+            role="assistant",
+            content="call",
+            tool_calls=[
+                {"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},
+                {"id": "call_2", "type": "function", "function": {"name": "grep", "arguments": "{}"}},
+            ],
+        ),
+        Message(role="tool", content="X" * 300, tool_call_id="call_1", name="read_file"),
+        Message(role="tool", content="ok", tool_call_id="call_2", name="grep"),
+        Message(role="assistant", content="Final answer"),
+    ]
+
+    # Budget fits SYS (3) + call (4) + ok (2) + Final answer (12) = 21,
+    # but NOT the 46-char omitted placeholder. Must drop assistant + sibling ok!
+    trimmed = trim_messages_to_token_budget(
+        messages,
+        max_tokens=30,
+        prompts=CompactionPromptsConfig(),
+        counter=CharCounter(),
+    )
+
+    assert [m.role for m in trimmed] == ["system", "assistant"]
+    assert [m.content for m in trimmed] == ["SYS", "Final answer"]
+
+
+def test_trim_messages_truncates_single_oversized_newest_message_when_budget_allows():
+    prompts = CompactionPromptsConfig(
+        summary_envelope_preface="This session is being continued",
+    )
+    messages = [
+        Message(role="system", content="SYS"),
+        Message(role="user", content="This session is being continued: prior summary"),
+        Message(role="user", content="IMPORTANT_HEAD:" + ("z" * 500)),
+    ]
+
+    trimmed = trim_messages_to_token_budget(
+        messages,
+        max_tokens=140,
+        prompts=prompts,
+        counter=CharCounter(),
+    )
+
+    assert len(trimmed) == 3
+    assert trimmed[0].content == "SYS"
+    assert trimmed[1].content == "This session is being continued: prior summary"
+    assert trimmed[2].role == "user"
+    assert trimmed[2].content.startswith("IMPORTANT_HEAD:")
+    assert trimmed[2].content.endswith("\n...[truncated due compact source budget]")
+    assert CharCounter().count_messages(trimmed) <= 140

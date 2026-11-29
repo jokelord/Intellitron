@@ -1,11 +1,13 @@
 import { createClientStepId, type AgentStep, type ChildAgentStreamEvent } from './api.ts';
 
-export type ChildTranscriptStatus = 'connecting' | 'running' | 'completed' | 'failed' | 'aborted' | 'timeout';
+export type ChildTranscriptStatus = 'connecting' | 'running' | 'completed' | 'failed' | 'aborted' | 'timeout' | 'disconnected';
 
 export interface ChildTranscriptTurn {
   id: string;
   childName: string;
   assignedTask: string;
+  dispatchId?: string;
+  callId?: string;
   steps: AgentStep[];
   content: string;
   status: ChildTranscriptStatus;
@@ -75,6 +77,7 @@ export function childAgentStreamEventToStep(event: ChildAgentStreamEvent): Agent
       orchestration_update: {
         call_id: stringValue(event.call_id) ?? '',
         status: stringValue(event.status) as NonNullable<AgentStep['orchestration_update']>['status'],
+        error: stringValue(event.error),
         result_preview: stringValue(event.result_preview),
         duration_ms: numberValue(event.duration_ms),
       },
@@ -106,12 +109,63 @@ function makeTurn(event: ChildAgentStreamEvent, fallbackIndex: number): ChildTra
     id: stringValue(event.turn_id) ?? stringValue(event.seq) ?? `turn-${fallbackIndex}`,
     childName,
     assignedTask: stringValue(event.task) ?? stringValue(event.assigned_task) ?? '',
+    dispatchId: stringValue(event.dispatch_id),
+    callId: stringValue(event.call_id),
     steps: [],
     content: '',
     status: 'running',
     error: null,
     reusedContext: typeof event.reused_context === 'boolean' ? event.reused_context : undefined,
     priorStepCount: numberValue(event.prior_step_count),
+  };
+}
+
+function finalizeTurnSteps(steps: AgentStep[]): AgentStep[] {
+  let changed = false;
+  const next = steps.map((step) => {
+    if (step.step_type === 'thought' && step.partial) {
+      changed = true;
+      return { ...step, partial: false };
+    }
+    return step;
+  });
+  return changed ? next : steps;
+}
+
+export function markChildTranscriptDisconnected(state: ChildTranscriptState): ChildTranscriptState {
+  if (state.status !== 'connecting' && state.status !== 'running') {
+    return state;
+  }
+  return {
+    ...state,
+    turns: state.turns.map((turn) => (
+      turn.status === 'running'
+        ? { ...turn, steps: finalizeTurnSteps(turn.steps), status: 'disconnected' }
+        : turn
+    )),
+    status: 'disconnected',
+    error: state.error ?? 'Stream disconnected before the child agent finished.',
+  };
+}
+
+export function markChildTranscriptFailed(
+  state: ChildTranscriptState,
+  message: string,
+): ChildTranscriptState {
+  return {
+    ...state,
+    turns: state.turns.map((turn) => (
+      turn.status === 'running'
+        ? {
+            ...turn,
+            steps: finalizeTurnSteps(turn.steps),
+            status: 'failed',
+            error: turn.error ?? message,
+          }
+        : turn
+    )),
+    status: 'failed',
+    error: message,
   };
 }
 
@@ -170,6 +224,7 @@ export function applyChildTranscriptEvent(
     return {
       ...updateLastTurn(state, (turn) => ({
         ...turn,
+        steps: finalizeTurnSteps(turn.steps),
         content: finalReport || turn.content,
         status: 'completed',
       })),
@@ -181,7 +236,12 @@ export function applyChildTranscriptEvent(
     const error = stringValue(event.error) ?? stringValue(event.content) ?? 'Child agent failed';
     const status = event.status === 'timeout' ? 'timeout' : 'failed';
     return {
-      ...updateLastTurn(state, (turn) => ({ ...turn, error, status })),
+      ...updateLastTurn(state, (turn) => ({
+        ...turn,
+        steps: finalizeTurnSteps(turn.steps),
+        error,
+        status,
+      })),
       status,
       error,
     };
@@ -190,7 +250,12 @@ export function applyChildTranscriptEvent(
   if (event.type === 'aborted') {
     const error = stringValue(event.error) ?? stringValue(event.content) ?? null;
     return {
-      ...updateLastTurn(state, (turn) => ({ ...turn, error, status: 'aborted' })),
+      ...updateLastTurn(state, (turn) => ({
+        ...turn,
+        steps: finalizeTurnSteps(turn.steps),
+        error,
+        status: 'aborted',
+      })),
       status: 'aborted',
       error,
     };

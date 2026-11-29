@@ -163,6 +163,21 @@ function parseSseData(frame: string): string | null {
   return dataLines.length > 0 ? dataLines.join('\n') : null;
 }
 
+function isStandaloneManualCompactCompleted(payload: SessionHubPayload): boolean {
+  if (payload.type !== 'timeline_event') return false;
+  const event = payload.event;
+  if (typeof event !== 'object' || event === null || Array.isArray(event)) return false;
+  const record = event as Record<string, unknown>;
+  if (record.kind !== 'compact_completed') return false;
+  if (record.trigger === 'manual') return true;
+  if (record.trigger !== undefined) return false;
+  const metadata = record.metadata;
+  return typeof metadata === 'object'
+    && metadata !== null
+    && !Array.isArray(metadata)
+    && (metadata as Record<string, unknown>).trigger === 'manual';
+}
+
 export async function readSessionHubStream(
   response: Response,
   input: SessionHubReadInput,
@@ -217,7 +232,7 @@ export async function readSessionHubStream(
     );
     lastSequence = payload.event_sequence;
     if (input.expectedRequestId === undefined) {
-      observedTerminal = payload.type === 'done';
+      observedTerminal = payload.type === 'done' || isStandaloneManualCompactCompleted(payload);
     } else if (context.matchesExpectedRequest && payload.type === 'done') {
       observedTerminal = true;
     } else if (context.matchesExpectedRequest && payload.type === 'request_accepted') {

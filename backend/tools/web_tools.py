@@ -2,6 +2,7 @@
 Web search and fetch tools.
 """
 
+import ipaddress
 import json
 import hashlib
 import os
@@ -19,7 +20,7 @@ import urllib.request
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Callable, List, Optional, Sequence
 
 from smolagents import tool
 
@@ -32,9 +33,37 @@ class AbortError(Exception):
     pass
 
 
+class FetchSecurityError(ValueError):
+    """Raised when a fetch target violates SSRF or URL security policy."""
+
+    pass
+
+
 _FETCH_META_MARKER = "__OPENCODE_FETCH_META__"
 _MAX_FETCH_TEXT_LENGTH = 8000
 _DEFAULT_CURL_MAX_RESPONSE_BYTES = 8_388_608
+_DEFAULT_CURL_CFFI_MAX_RESPONSE_BYTES = 10_485_760
+_MAX_FETCH_REDIRECTS = 10
+_MIN_TOOL_TIMEOUT_SECONDS = 1
+_MAX_TOOL_TIMEOUT_SECONDS = 120
+_CGNAT_NETWORK = ipaddress.IPv4Network("100.64.0.0/10")
+_INTERNAL_HOSTNAMES = frozenset(
+    {
+        "localhost",
+        "ip6-localhost",
+        "ip6-loopback",
+        "host.docker.internal",
+        "gateway.docker.internal",
+    }
+)
+_INTERNAL_HOSTNAME_SUFFIXES = (
+    ".localhost",
+    ".local",
+    ".internal",
+    ".home.arpa",
+    ".localdomain",
+)
+_LAST_VALIDATED_RESOLVE = threading.local()
 _DEFAULT_BLOCK_MARKERS = (
     "captcha",
     "just a moment",
@@ -67,7 +96,7 @@ def _validate_fetch_url(url: str) -> str:
 
     scheme = parsed.scheme.lower()
     if scheme not in {"http", "https"}:
-        raise ValueError(f"unsupported URL scheme: {parsed.scheme or '<empty>'}")
+        raise FetchSecurityError(f"unsupported URL scheme: {parsed.scheme or '<empty>'}")
     if not parsed.hostname:
         raise ValueError("URL hostname is required")
     try:
@@ -75,6 +104,183 @@ def _validate_fetch_url(url: str) -> str:
     except ValueError as exc:
         raise ValueError(f"invalid URL port: {exc}") from exc
     return url
+
+
+def _clamp_tool_timeout(value, default: int) -> int:
+    """Bound tool-supplied timeouts to a safe [1, 120] second range."""
+    if value is None or isinstance(value, bool):
+        resolved = default
+    else:
+        try:
+            resolved = int(value)
+        except (TypeError, ValueError):
+            resolved = default
+    return max(_MIN_TOOL_TIMEOUT_SECONDS, min(_MAX_TOOL_TIMEOUT_SECONDS, resolved))
+
+
+def _is_disallowed_ip_address(ip_obj) -> bool:
+    """Return True if an IP belongs to loopback, private, link-local, CGNAT, multicast, unspecified, or reserved space."""
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None and _is_disallowed_ip_address(ip_obj.ipv4_mapped):
+            return True
+        if ip_obj.sixtofour is not None and _is_disallowed_ip_address(ip_obj.sixtofour):
+            return True
+        if ip_obj.teredo is not None and any(
+            _is_disallowed_ip_address(part) for part in ip_obj.teredo
+        ):
+            return True
+    if (
+        ip_obj.is_loopback
+        or ip_obj.is_private
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_unspecified
+        or ip_obj.is_reserved
+    ):
+        return True
+    if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _CGNAT_NETWORK:
+        return True
+    return False
+
+
+def _is_private_network_fetch_allowed(cfg: Optional[dict] = None) -> bool:
+    """Resolve whether private/loopback network fetches are explicitly permitted."""
+    if isinstance(cfg, dict) and cfg.get("allow_private_network_fetch") is not None:
+        return bool(cfg["allow_private_network_fetch"])
+    return bool(_get_fetch_config().get("allow_private_network_fetch", False))
+
+
+def _is_internal_hostname(host_clean: str) -> bool:
+    """Return True for loopback, link-local, Docker, internal, or single-label hostnames."""
+    if not host_clean:
+        return True
+    if host_clean in _INTERNAL_HOSTNAMES:
+        return True
+    if host_clean.endswith(_INTERNAL_HOSTNAME_SUFFIXES):
+        return True
+    if "." not in host_clean:
+        return True
+    return False
+
+
+def _parse_literal_ip(host_clean: str):
+    """Parse IPv4/IPv6 literals including shorthand/integer IPv4 notations."""
+    host_no_zone = host_clean.split("%", 1)[0]
+    try:
+        return ipaddress.ip_address(host_no_zone)
+    except ValueError:
+        pass
+    try:
+        packed = socket.inet_aton(host_no_zone)
+    except OSError:
+        return None
+    return ipaddress.IPv4Address(packed)
+
+
+def _check_fetch_target_static_ssrf(
+    url: str,
+    *,
+    allow_private_network: bool = False,
+) -> tuple[str, str, int, object]:
+    """Validate URL scheme, literal IP, and internal hostnames without performing DNS."""
+    _validate_fetch_url(url)
+    parsed = urllib.parse.urlsplit(url)
+    hostname = (parsed.hostname or "").strip().lower()
+    host_clean = hostname.rstrip(".")
+    port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    if allow_private_network:
+        return hostname, host_clean, port, None
+    if not host_clean:
+        raise ValueError("URL hostname is required")
+
+    literal_ip = _parse_literal_ip(host_clean)
+    if literal_ip is not None:
+        if _is_disallowed_ip_address(literal_ip):
+            raise FetchSecurityError(
+                f"access to private or loopback network target is blocked: {hostname}"
+            )
+        return hostname, host_clean, port, literal_ip
+
+    if _is_internal_hostname(host_clean):
+        raise FetchSecurityError(
+            f"access to private or loopback network target is blocked: {hostname}"
+        )
+    return hostname, host_clean, port, None
+
+
+def _validate_fetch_target_network(
+    url: str,
+    *,
+    allow_private_network: bool = False,
+) -> str:
+    """Reject SSRF targets pointing to loopback, RFC1918, link-local, CGNAT, multicast, unspecified, or reserved IPs."""
+    _LAST_VALIDATED_RESOLVE.entry = None
+    hostname, host_clean, port, literal_ip = _check_fetch_target_static_ssrf(
+        url, allow_private_network=allow_private_network
+    )
+    if allow_private_network or literal_ip is not None:
+        return url
+
+    try:
+        addr_infos = socket.getaddrinfo(host_clean, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise FetchSecurityError(
+            f"unable to resolve public network target via DNS: {hostname}"
+        ) from exc
+
+    validated_ips: list[str] = []
+    seen_ips: set[str] = set()
+    for _family, _socktype, _proto, _canonname, sockaddr in addr_infos:
+        if not sockaddr:
+            continue
+        ip_str = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            resolved_ip = ipaddress.ip_address(ip_str)
+        except ValueError:
+            continue
+        if _is_disallowed_ip_address(resolved_ip):
+            raise FetchSecurityError(
+                f"access to private or loopback network target is blocked: {hostname} ({ip_str})"
+            )
+        formatted = (
+            f"[{ip_str}]"
+            if isinstance(resolved_ip, ipaddress.IPv6Address)
+            else ip_str
+        )
+        if formatted not in seen_ips:
+            seen_ips.add(formatted)
+            validated_ips.append(formatted)
+
+    if not validated_ips:
+        raise FetchSecurityError(
+            f"unable to resolve public network target via DNS: {hostname}"
+        )
+
+    if ":" not in hostname:
+        _LAST_VALIDATED_RESOLVE.entry = (
+            url,
+            (f"{hostname}:{port}:{','.join(validated_ips)}",),
+        )
+    return url
+
+
+def _validate_and_pin_fetch_target(
+    url: str,
+    *,
+    allow_private_network: bool = False,
+    proxy: Optional[str] = None,
+) -> tuple[str, tuple[str, ...]]:
+    """Validate URL for SSRF and return --resolve / CURLOPT_RESOLVE entries for direct fetches."""
+    _LAST_VALIDATED_RESOLVE.entry = None
+    validated_url = _validate_fetch_target_network(
+        url, allow_private_network=allow_private_network
+    )
+    if allow_private_network or proxy:
+        return validated_url, ()
+    cached = getattr(_LAST_VALIDATED_RESOLVE, "entry", None)
+    if cached is not None and cached[0] == url:
+        return validated_url, cached[1]
+    return validated_url, ()
 _BROWSER_PROFILES = {
     "desktop": {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
@@ -153,6 +359,9 @@ def _get_fetch_config() -> dict:
             _crawl4ai_max_concurrency = 50
         return {
             "fetch_proxy": web_tools.fetch_proxy,
+            "allow_private_network_fetch": bool(
+                getattr(web_tools, "allow_private_network_fetch", False)
+            ),
             "fetch_transport": web_tools.fetch_transport,
             "fetch_fallback_transport": web_tools.fetch_fallback_transport,
             "fetch_content_fallback": web_tools.fetch_content_fallback,
@@ -190,6 +399,7 @@ def _get_fetch_config() -> dict:
     except Exception:
         return {
             "fetch_proxy": None,
+            "allow_private_network_fetch": False,
             "fetch_transport": "auto",
             "fetch_fallback_transport": "curl",
             "fetch_content_fallback": None,
@@ -621,6 +831,41 @@ def _parse_latest_curl_header_state(path: str) -> tuple[str, Optional[int]]:
     return "failure", status
 
 
+def _extract_latest_curl_redirect_location(path: str) -> Optional[str]:
+    """Return the Location header from the latest complete origin header block, if any."""
+    try:
+        raw = Path(path).read_text(encoding="iso-8859-1")
+    except (FileNotFoundError, OSError):
+        return None
+
+    complete_blocks = re.split(r"\r?\n\r?\n", raw)[:-1]
+    origin_blocks = []
+    for block in complete_blocks:
+        match = re.search(
+            r"^HTTP/\S+\s+(\d{3})\s*([^\r\n]*)",
+            block,
+            re.MULTILINE,
+        )
+        if not match:
+            continue
+        status = int(match.group(1))
+        reason = match.group(2).strip().lower()
+        if status == 200 and reason == "connection established":
+            continue
+        if 100 <= status < 200:
+            continue
+        origin_blocks.append((status, block))
+
+    if not origin_blocks:
+        return None
+
+    status, block = origin_blocks[-1]
+    if status not in {301, 302, 303, 307, 308}:
+        return None
+    loc_match = re.search(r"^Location:\s*([^\r\n]+)", block, re.MULTILINE | re.IGNORECASE)
+    return loc_match.group(1).strip() if loc_match else None
+
+
 def _build_curl_fetch_args(
     url: str,
     timeout: int,
@@ -632,6 +877,8 @@ def _build_curl_fetch_args(
     cookie_read_path: Optional[str] = None,
     cookie_write_path: Optional[str] = None,
     max_response_bytes: int = _DEFAULT_CURL_MAX_RESPONSE_BYTES,
+    follow_redirects: bool = False,
+    resolve_entries: Optional[Sequence[str]] = None,
 ) -> list[str]:
     """Build curl args for webpage fetching with browser-like headers."""
     curl_args = [
@@ -643,12 +890,17 @@ def _build_curl_fetch_args(
         "--suppress-connect-headers",
         "--max-filesize",
         str(max(1, int(max_response_bytes or _DEFAULT_CURL_MAX_RESPONSE_BYTES))),
-        "-L",
-        "--proto",
-        "=http,https",
-        "--proto-redir",
-        "=http,https",
     ]
+    if follow_redirects:
+        curl_args.append("-L")
+    curl_args.extend(
+        [
+            "--proto",
+            "=http,https",
+            "--proto-redir",
+            "=http,https",
+        ]
+    )
 
     if cookie_jar_path and not (cookie_read_path or cookie_write_path):
         cookie_dir = os.path.dirname(cookie_jar_path) or "."
@@ -672,6 +924,9 @@ def _build_curl_fetch_args(
 
     if proxy:
         curl_args.extend(["-x", proxy])
+    elif resolve_entries:
+        for entry in resolve_entries:
+            curl_args.extend(["--resolve", entry])
 
     for key, value in headers.items():
         curl_args.extend(["-H", f"{key}: {value}"])
@@ -858,8 +1113,19 @@ def _fetch_with_curl(
     cookie_read_path: Optional[str] = None,
     cookie_write_path: Optional[str] = None,
     max_response_bytes: int = _DEFAULT_CURL_MAX_RESPONSE_BYTES,
+    allow_private_network: Optional[bool] = None,
 ) -> dict:
-    """Fetch a webpage via curl subprocess."""
+    """Fetch a webpage via curl subprocess, validating every redirect hop for SSRF."""
+    resolved_allow_private = (
+        _is_private_network_fetch_allowed()
+        if allow_private_network is None
+        else bool(allow_private_network)
+    )
+    deadline = time.monotonic() + float(timeout)
+    _, resolve_entries = _validate_and_pin_fetch_target(
+        url, allow_private_network=resolved_allow_private, proxy=proxy
+    )
+
     workspace = None
     if not header_path or not body_path or not stderr_path:
         workspace = _CurlAttemptWorkspace.create(cookie_jar_path, "single")
@@ -873,35 +1139,70 @@ def _fetch_with_curl(
         cookie_write_path = cookie_write_path or cookie_jar_path
 
     try:
-        curl_args = _build_curl_fetch_args(
-            url=url,
-            timeout=timeout,
-            headers=headers,
-            proxy=proxy,
-            cookie_jar_path=cookie_jar_path,
-            header_path=header_path,
-            body_path=body_path,
-            cookie_read_path=cookie_read_path,
-            cookie_write_path=cookie_write_path,
-            max_response_bytes=max_response_bytes,
-        )
-        stdout, stderr, retcode = _run_subprocess_with_abort(
-            curl_args,
-            timeout,
-            check_abort,
-            abort_message="Fetch aborted by user",
-            stderr_path=stderr_path,
-            env=_build_fetch_subprocess_environment(),
-        )
-        try:
-            body = Path(body_path).read_bytes().decode("utf-8", errors="replace")
-        except (FileNotFoundError, OSError):
-            body = ""
-        response = _parse_curl_fetch_output(stdout, url, body=body)
+        current_url = url
+        response = None
+        for hop in range(_MAX_FETCH_REDIRECTS + 1):
+            # Clear previous hop artifacts so a 204 or 0-byte final hop never
+            # returns an earlier redirect hop's body or headers.
+            for artifact_path in (body_path, header_path):
+                if artifact_path:
+                    try:
+                        with open(artifact_path, "wb"):
+                            pass
+                    except OSError:
+                        pass
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("request timed out")
+            curl_args = _build_curl_fetch_args(
+                url=current_url,
+                timeout=remaining,
+                headers=headers,
+                proxy=proxy,
+                cookie_jar_path=cookie_jar_path,
+                header_path=header_path,
+                body_path=body_path,
+                cookie_read_path=cookie_read_path,
+                cookie_write_path=cookie_write_path,
+                max_response_bytes=max_response_bytes,
+                follow_redirects=False,
+                resolve_entries=resolve_entries,
+            )
+            stdout, stderr, retcode = _run_subprocess_with_abort(
+                curl_args,
+                remaining,
+                check_abort,
+                abort_message="Fetch aborted by user",
+                stderr_path=stderr_path,
+                env=_build_fetch_subprocess_environment(),
+            )
+            if retcode != 0:
+                raise RuntimeError(stderr.strip() or f"curl exited with status {retcode}")
 
-        if retcode != 0:
-            raise RuntimeError(stderr.strip() or f"curl exited with status {retcode}")
-        if not response.get("body"):
+            meta_only = _parse_curl_fetch_output(stdout, current_url, body="")
+            status_code = int(meta_only.get("status_code") or 0)
+            if status_code in {301, 302, 303, 307, 308}:
+                location = _extract_latest_curl_redirect_location(header_path)
+                if location:
+                    if hop >= _MAX_FETCH_REDIRECTS:
+                        raise RuntimeError("too many redirects")
+                    next_url = urllib.parse.urljoin(current_url, location)
+                    _, resolve_entries = _validate_and_pin_fetch_target(
+                        next_url,
+                        allow_private_network=resolved_allow_private,
+                        proxy=proxy,
+                    )
+                    current_url = next_url
+                    continue
+
+            try:
+                body = Path(body_path).read_bytes().decode("utf-8", errors="replace")
+            except (FileNotFoundError, OSError):
+                body = ""
+            response = _parse_curl_fetch_output(stdout, current_url, body=body)
+            break
+
+        if not response or not response.get("body"):
             raise RuntimeError("empty response")
 
         if workspace and cookie_jar_path and os.path.exists(workspace.cookie_path):
@@ -948,6 +1249,9 @@ def _fetch_with_curl_hedged(
         max_response_bytes = _DEFAULT_CURL_MAX_RESPONSE_BYTES
     max_response_bytes = max(1, max_response_bytes)
 
+    allow_private_network = _is_private_network_fetch_allowed(cfg)
+    _validate_fetch_target_network(url, allow_private_network=allow_private_network)
+
     started_at = time.monotonic()
     deadline = started_at + total_timeout
     workspaces = _create_curl_hedge_workspaces(cookie_jar_path)
@@ -983,6 +1287,7 @@ def _fetch_with_curl_hedged(
             cookie_read_path=workspace.cookie_path,
             cookie_write_path=workspace.cookie_path,
             max_response_bytes=max_response_bytes,
+            allow_private_network=allow_private_network,
         )
 
     def select_winner(index: int) -> None:
@@ -1032,6 +1337,8 @@ def _fetch_with_curl_hedged(
                 except AbortError:
                     if not cancel_events[index].is_set():
                         raise
+                except FetchSecurityError:
+                    raise
                 except Exception as exc:
                     if index == winner_index:
                         raise
@@ -1133,22 +1440,63 @@ def _fetch_with_curl_hedged(
 
 
 def _worker_call(operation, payload, timeout, check_abort=None, cfg=None):
-    from backend.tools.fetch_process_pool import get_fetch_pool, FetchAbortedError
+    from backend.tools.fetch_process_pool import (
+        FetchAbortedError,
+        FetchWorkerError,
+        get_fetch_pool,
+    )
     try:
         return get_fetch_pool(cfg or _get_fetch_config()).call(
             operation, payload, timeout=timeout, check_abort=check_abort)
     except FetchAbortedError as exc:
         raise AbortError("Fetch aborted by user") from exc
+    except FetchWorkerError as exc:
+        message = str(exc)
+        if message.startswith("FetchSecurityError:"):
+            raise FetchSecurityError(message.split(":", 1)[1].strip()) from exc
+        raise
 
 
-def _fetch_with_curl_cffi(url, timeout, proxy, headers, impersonate, check_abort=None):
+def _fetch_with_curl_cffi(
+    url,
+    timeout,
+    proxy,
+    headers,
+    impersonate,
+    check_abort=None,
+    allow_private_network=None,
+    max_response_bytes=None,
+):
     """Run native libcurl in a supervised child process."""
-    return _worker_call('curl_cffi', dict(url=url, timeout=timeout, proxy=proxy,
-        headers=headers, impersonate=impersonate), timeout, check_abort)
+    resolved_allow_private = (
+        _is_private_network_fetch_allowed()
+        if allow_private_network is None
+        else bool(allow_private_network)
+    )
+    _validate_fetch_target_network(url, allow_private_network=resolved_allow_private)
+    resolved_max_bytes = int(
+        max_response_bytes or _DEFAULT_CURL_CFFI_MAX_RESPONSE_BYTES
+    )
+    return _worker_call(
+        "curl_cffi",
+        dict(
+            url=url,
+            timeout=timeout,
+            proxy=proxy,
+            headers=headers,
+            impersonate=impersonate,
+            allow_private_network_fetch=resolved_allow_private,
+            max_response_bytes=max(1, resolved_max_bytes),
+        ),
+        timeout,
+        check_abort,
+    )
 
 
 def _fetch_with_curl_cffi_hedged(url, timeout, proxy, cfg, profile_attempts, check_abort=None):
     """Hedge isolated requests, cancel the loser and await acknowledged cleanup."""
+    allow_private_network = _is_private_network_fetch_allowed(cfg)
+    _validate_fetch_target_network(url, allow_private_network=allow_private_network)
     deadline = time.monotonic() + float(timeout)
     delay = float(cfg.get('fetch_curl_cffi_hedge_delay_seconds') or float(timeout)/2)
     profiles = (profile_attempts or [('desktop', 'chrome')])[:2]
@@ -1165,7 +1513,8 @@ def _fetch_with_curl_cffi_hedged(url, timeout, proxy, cfg, profile_attempts, che
         futures.append(executor.submit(_fetch_with_curl_cffi, url=url,
             timeout=remaining, proxy=proxy,
             headers=dict(_BROWSER_PROFILES.get(name, _BROWSER_PROFILES['desktop'])),
-            impersonate=impersonate, check_abort=aborted))
+            impersonate=impersonate, check_abort=aborted,
+            allow_private_network=allow_private_network))
     second_at = time.monotonic() + delay
     last_error = None
     try:
@@ -1181,6 +1530,8 @@ def _fetch_with_curl_cffi_hedged(url, timeout, proxy, cfg, profile_attempts, che
             for future in done:
                 futures.remove(future)
                 try: return future.result()
+                except FetchSecurityError:
+                    raise
                 except Exception as exc:
                     last_error = exc
                     if not second_started:
@@ -1597,6 +1948,9 @@ def _fetch_webpage_content(
         if value <= 0: raise TimeoutError("Fetch deadline exceeded")
         return value
     cfg = dict(_get_fetch_config())
+    allow_private_network = _is_private_network_fetch_allowed(cfg)
+    cfg["allow_private_network_fetch"] = allow_private_network
+    _validate_fetch_target_network(url, allow_private_network=allow_private_network)
     fetch_proxy = _normalise_fetch_proxy(cfg.get("fetch_proxy"))
     cfg["fetch_proxy"] = fetch_proxy
     primary_transport = _resolve_fetch_transport(cfg.get("fetch_transport")) or "curl"
@@ -1722,6 +2076,8 @@ def _fetch_webpage_content(
                             curl_workspace.cleanup()
                 except AbortError:
                     raise
+                except FetchSecurityError:
+                    raise
                 except TimeoutError as exc:
                     last_error = exc
                     if attempt >= transport_retry_count:
@@ -1775,11 +2131,12 @@ def web_search(
     Returns:
         Formatted search results as markdown with titles, URLs, and descriptions.
     """
-    timeout = timeout or 30
     cfg = _get_config()
-    resolved_timeout = cfg.get("searxng_timeout", 10)
-    if timeout and timeout != 30:
-        resolved_timeout = timeout
+    default_timeout = cfg.get("searxng_timeout", 10)
+    if timeout is None or timeout == 30:
+        resolved_timeout = _clamp_tool_timeout(default_timeout, 10)
+    else:
+        resolved_timeout = _clamp_tool_timeout(timeout, default_timeout)
 
     if check_abort and check_abort():
         return "搜索已被用户中止"
@@ -1821,7 +2178,8 @@ def web_fetch(url: str, timeout: int = 30, check_abort: callable = None) -> str:
     """
     try:
         _validate_fetch_url(url)
-        return _fetch_webpage_content(url, timeout=timeout, check_abort=check_abort)
+        resolved_timeout = _clamp_tool_timeout(timeout, 30)
+        return _fetch_webpage_content(url, timeout=resolved_timeout, check_abort=check_abort)
     except AbortError:
         return "网页获取已被用户中止"
     except TimeoutError:

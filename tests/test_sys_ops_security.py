@@ -302,3 +302,63 @@ def test_exec_command_translates_supervisor_truncation_without_unbounded_output(
     assert result.startswith("0" * 32)
     assert "[输出已截断]" in result
     assert len(result) < 128
+
+
+def test_playwright_skill_session_blocks_unspaced_separator_env_wrapper_and_extra_probe_args(
+    monkeypatch, tmp_path
+):
+    launcher = tmp_path / "playwright-browser"
+    launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    launcher.chmod(0o755)
+    runtime = _runtime(
+        tmp_path,
+        allowed_executables=("echo", "env", "printf", str(launcher)),
+    )
+    capability = _capability(tmp_path, runtime, session_id="owner-session")
+    calls = _capture_popen(monkeypatch, tmp_path, runtime=runtime)
+
+    bypass_cases = [
+        (f"echo ok;{launcher} --session-id victim open https://example.com", "capability_session_mismatch"),
+        (f"echo ok&&{launcher} --session-id victim open https://example.com", "capability_session_mismatch"),
+        (f"env FOO=1 {launcher} --session-id victim open https://example.com", "capability_session_mismatch"),
+        (f"{launcher} --probe-runtime --session-id victim open https://example.com", "capability_session_mismatch"),
+        (f"{launcher} --probe-runtime open https://example.com", "invalid_browser_skill_session"),
+    ]
+    for command, expected_code in bypass_cases:
+        result = sys_ops.exec_command(
+            command,
+            session_id=capability.session_id,
+            capability=capability,
+        )
+        assert expected_code in result, (command, result)
+
+    assert calls == []
+
+    # Sole --probe-runtime argument remains allowed (reaches spawn boundary).
+    probe_result = sys_ops.exec_command(
+        f"{launcher} --probe-runtime",
+        session_id=capability.session_id,
+        capability=capability,
+    )
+    assert "_SpawnStopped" in probe_result
+    assert len(calls) == 1
+
+
+def test_check_process_terminates_options_and_bounds_output(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    captured = {}
+
+    def fake_run(argv, **kwargs):
+        captured["argv"] = argv
+        long_output = "\n".join(f"{1000 + i} /usr/bin/worker --arg={'x' * 50}" for i in range(300))
+        return SimpleNamespace(stdout=long_output, stderr="", returncode=0)
+
+    monkeypatch.setattr(sys_ops.subprocess, "run", fake_run)
+    capability = _capability(tmp_path, _runtime(tmp_path, max_output_bytes=512))
+
+    result = sys_ops.check_process("-x", capability=capability)
+
+    assert captured["argv"] == ["pgrep", "-af", "--", "-x"]
+    assert "[输出已截断]" in result
+    assert len(result) < 700

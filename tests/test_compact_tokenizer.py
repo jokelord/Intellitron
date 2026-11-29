@@ -277,3 +277,108 @@ class _FakeEncodeTokenizer:
 
     def encode(self, text, add_special_tokens=False):
         return list(range(self._encoded_len))
+
+
+def test_token_count_heuristic_counts_embedded_images_without_base64_bloat(monkeypatch):
+    from backend.config import get_config
+
+    cfg = get_config()
+    monkeypatch.setattr(cfg.compact, "image_token_estimate_per_image", 700)
+
+    counter = TokenCounter()
+    counter._tokenizer = None
+    counter._use_real_tokenizer = False
+
+    huge_b64 = "data:image/png;base64," + ("A" * 200_000)
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "你好世界"},
+                {"type": "image_url", "image_url": {"url": huge_b64}},
+                {"type": "image", "image": "ignored-payload"},
+            ],
+        }
+    ]
+    # image_count=0 automatically detects both image parts and uses configured estimate.
+    tokens = counter.count_messages(messages)
+    assert tokens == 4 + 2 * 700
+    # Explicit matching image_count must not double-count embedded images.
+    assert counter.count_messages(messages, image_count=2) == 4 + 2 * 700
+    # Explicit image_token_estimate kwarg overrides config.
+    assert counter.count_messages(messages, image_token_estimate=300) == 4 + 2 * 300
+
+
+def test_token_count_real_tokenizer_auto_detects_images_and_preserves_native_fields(monkeypatch):
+    from backend.config import get_config
+
+    cfg = get_config()
+    monkeypatch.setattr(cfg.compact, "image_token_estimate_per_image", 600)
+
+    captured = {}
+
+    class _CapturingTokenizer:
+        vocab_size = 1000
+
+        def apply_chat_template(self, messages, tokenize=True, add_generation_prompt=False, **kwargs):
+            captured["messages"] = messages
+            return list(range(50))
+
+    counter = TokenCounter()
+    counter._tokenizer = _CapturingTokenizer()
+    counter._use_real_tokenizer = True
+
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "inspect"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "Z" * 50_000}},
+            ],
+        },
+        {
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": "checking file",
+            "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "name": "read_file",
+            "content": "file body",
+        },
+    ]
+
+    total = counter.count_messages(messages)
+    assert total == 50 + 600
+    # Base64 payload is stripped from normalized image parts passed to apply_chat_template.
+    assert captured["messages"][0]["content"][1] == {"type": "image"}
+    assert captured["messages"][1]["tool_calls"][0]["id"] == "call_1"
+    assert captured["messages"][1]["reasoning_content"] == "checking file"
+    assert captured["messages"][2]["tool_call_id"] == "call_1"
+    assert captured["messages"][2]["name"] == "read_file"
+
+
+def test_token_count_real_tokenizer_error_falls_back_cleanly():
+    class _FailingTokenizer:
+        vocab_size = 1000
+
+        def apply_chat_template(self, messages, **kwargs):
+            raise ValueError("template incompatible with tool_calls")
+
+    counter = TokenCounter()
+    counter._tokenizer = _FailingTokenizer()
+    counter._use_real_tokenizer = True
+
+    messages = [
+        {
+            "role": "assistant",
+            "content": "ok",
+            "tool_calls": [{"id": "c1", "function": {"name": "fn", "arguments": "{}"}}],
+        }
+    ]
+    n = counter.count_messages(messages)
+    assert n > 0

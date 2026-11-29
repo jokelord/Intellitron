@@ -201,7 +201,14 @@ class AccessSecurityRuntime:
         if not future.cancelled():
             future.exception()
 
-    async def login_async(self, ip: str, submitted_id: str, secret: str) -> str:
+    async def login_async(
+        self,
+        ip: str,
+        submitted_id: str,
+        secret: str,
+        *,
+        replace_session_id: str | None = None,
+    ) -> str:
         """ASGI login: bounded KDF work off-loop, with no waiter queue or state lock."""
         ip = canonical_client_ipv4(ip)
         try:
@@ -222,9 +229,18 @@ class AccessSecurityRuntime:
         # Shield the worker only. Caller cancellation creates no session and
         # does not free its still-running KDF slot or delay request teardown.
         correct = await asyncio.shield(future)
-        return self._complete_login(ip, submitted_id, correct)
+        return self._complete_login(
+            ip, submitted_id, correct, replace_session_id=replace_session_id
+        )
 
-    def login(self, ip: str, submitted_id: str, secret: str) -> str:
+    def login(
+        self,
+        ip: str,
+        submitted_id: str,
+        secret: str,
+        *,
+        replace_session_id: str | None = None,
+    ) -> str:
         """Synchronous compatibility for non-ASGI callers; HTTP uses login_async."""
         ip = canonical_client_ipv4(ip)
         self._check_rate(ip)
@@ -235,9 +251,18 @@ class AccessSecurityRuntime:
         if not self._password_slots.acquire(blocking=False):
             raise AccessDenied(503, 'capacity_exceeded')
         correct = self._verify_credentials_owned(submitted_id, secret)
-        return self._complete_login(ip, submitted_id, correct)
+        return self._complete_login(
+            ip, submitted_id, correct, replace_session_id=replace_session_id
+        )
 
-    def _complete_login(self, ip: str, submitted_id: str, correct: bool) -> str:
+    def _complete_login(
+        self,
+        ip: str,
+        submitted_id: str,
+        correct: bool,
+        *,
+        replace_session_id: str | None = None,
+    ) -> str:
         with self._lock:
             now = self._clock()
             # Concurrent attempts may have entered cooldown during verification.
@@ -253,10 +278,20 @@ class AccessSecurityRuntime:
                 if attempt.count >= self.config.login.failed_attempts:
                     attempt.blocked_until = now + self.config.login.cooldown_seconds
                 raise AccessDenied(401, 'authentication_required')
-            if len(self._sessions) >= self.config.sessions.max_total or sum(
-                session.login_ip == ip for session in self._sessions.values()
-            ) >= self.config.sessions.max_per_ip:
+            replacing = bool(replace_session_id and replace_session_id in self._sessions)
+            effective_total = len(self._sessions) - (1 if replacing else 0)
+            effective_for_ip = sum(
+                session.login_ip == ip
+                for existing_sid, session in self._sessions.items()
+                if not replacing or existing_sid != replace_session_id
+            )
+            if (
+                effective_total >= self.config.sessions.max_total
+                or effective_for_ip >= self.config.sessions.max_per_ip
+            ):
                 raise AccessDenied(503, 'capacity_exceeded')
+            if replacing:
+                self._sessions.pop(replace_session_id, None)
             sid = secrets.token_urlsafe(32)
             self._sessions[sid] = _Session(ip, submitted_id, now + self.config.sessions.absolute_ttl_seconds)
             self._failures.pop(ip, None)

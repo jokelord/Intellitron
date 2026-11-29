@@ -35,6 +35,8 @@ export function ConversationHeader({
 }: ConversationHeaderProps) {
   const glassJellyEnabled = isAuroraGlowSkin(webUIConfig);
   const showPageHeader = getWebUIPageHeaderDisplay(webUIConfig);
+  const pageTitle = getWebUIPageTitle(webUIConfig, pageMode);
+  const headerSubtitle = getWebUIHeaderSubtitle(webUIConfig);
   const glassHeaderZoneClass = glassJellyEnabled ? 'webui-glass-zone border-transparent' : 'webui-zone-header-bg border-gray-200 dark:border-gray-700';
   const status = {
     checking: {color: 'bg-yellow-500', text: '检查连接中...'},
@@ -48,11 +50,13 @@ export function ConversationHeader({
         {showPageHeader && (
           <div className="flex min-w-0 items-end space-x-3">
             <div>
-              <h1 className="truncate text-base font-semibold text-gray-900 dark:text-white">
-                {getWebUIPageTitle(webUIConfig, pageMode)}
-              </h1>
+              {pageTitle && (
+                <h1 className="truncate text-base font-semibold text-gray-900 dark:text-white">
+                  {pageTitle}
+                </h1>
+              )}
               <p className="truncate text-xs text-gray-500 dark:text-gray-400">
-                {modelName} | {getWebUIHeaderSubtitle(webUIConfig)}
+                {modelName}{headerSubtitle ? ` | ${headerSubtitle}` : ''}
                 {agentMode && (
                   <span className="ml-2 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300 text-xs font-medium">
                     <Zap className="w-3 h-3" /> Agent
@@ -85,18 +89,16 @@ export function ConversationHeader({
 
           <HoverHint label={enableThinking ? '思考模式已开启' : '思考模式已关闭'}>
             <button
+              type="button"
               onClick={onToggleThinking}
-              className={`relative p-2 rounded-lg transition-all duration-200 ${enableThinking
-                ? 'text-fuchsia-500 bg-fuchsia-500/10 shadow-[0_0_18px_rgba(217,70,239,0.45)] ring-1 ring-fuchsia-400/50'
-                : 'text-gray-500 hover:text-fuchsia-500 hover:bg-gray-100 dark:hover:bg-gray-700'
+              className={`relative p-2 rounded-lg transition-colors duration-200 hover:bg-gray-100 dark:hover:bg-gray-700 ${enableThinking
+                ? 'text-fuchsia-500'
+                : 'text-gray-500 hover:text-fuchsia-500'
               }`}
               aria-label={enableThinking ? '思考模式已开启' : '思考模式已关闭'}
               aria-pressed={enableThinking}
             >
               <Brain className={`relative z-10 w-5 h-5 ${enableThinking ? 'drop-shadow-[0_0_8px_rgba(217,70,239,0.95)]' : ''}`} />
-              {enableThinking && (
-                <span className="pointer-events-none absolute inset-1 rounded-lg bg-fuchsia-400/20 blur-sm" aria-hidden="true" />
-              )}
             </button>
           </HoverHint>
 
@@ -107,6 +109,7 @@ export function ConversationHeader({
 
           <HoverHint label="设置">
             <button
+              type="button"
               onClick={onOpenSettings}
               className="p-2 text-gray-500 hover:text-gray-700 dark:hover:text-gray-300 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-700"
               aria-label="设置"
@@ -117,6 +120,7 @@ export function ConversationHeader({
 
           <HoverHint label="清空对话">
             <button
+              type="button"
               onClick={onClear}
               className="p-2 text-gray-500 hover:text-red-500 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-700"
               aria-label="清空对话"

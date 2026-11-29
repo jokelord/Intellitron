@@ -4,14 +4,18 @@ import assert from "node:assert/strict";
 import {
   AURORA_GLOW_SKIN_ID,
   DEFAULT_WEBUI_SKIN_ID,
+  DEFAULT_WEBUI_USER_BUBBLE_BG,
+  DEFAULT_WEBUI_USER_BUBBLE_TEXT,
   MESSAGE_TEMPLATE_IMMEDIATE_SEND_STORAGE_KEY,
   MESSAGE_TEMPLATES_STORAGE_KEY,
   WEBUI_SKINS,
   applyWebUISkinOverride,
   buildWebUIStyleVars,
+  formatWebUIComponentTitle,
   getWebUIAvatarSize,
   getWebUIAvatarPath,
   getGlassJellyConfig,
+  getWebUIComponentTitles,
   getWebUIFoldThinkingAfterFinalAnswer,
   getWebUIFooterBackgroundAlpha,
   getWebUIHeaderBackgroundAlpha,
@@ -19,7 +23,8 @@ import {
   getWebUIMessageTemplateDefaults,
   getWebUIPageHeaderDisplay,
   getWebUIPageTitle,
-  getWebUIVisionWelcomeConfig,
+  getWebUIUserBubbleColors,
+  getWebUIWelcomeConfig,
   getWebUISkin,
   isAuroraGlowSkin,
   normalizeWebUISkinId,
@@ -264,9 +269,9 @@ test("getWebUIPageTitle maps configured text and vision titles", () => {
         assistant_image_path: "/avatars/assistant.png",
         size_px: 44,
       },
-      vision_welcome: {
+      welcome: {
         title: "自定义欢迎",
-        description: "自定义说明",
+        vision_tips: "自定义说明",
         icon_image_path: "/welcome.png",
       },
     },
@@ -278,14 +283,52 @@ test("getWebUIPageTitle maps configured text and vision titles", () => {
   assert.equal(getWebUIAvatarPath(config, "user"), "/avatars/user.png");
   assert.equal(getWebUIAvatarPath(config, "assistant"), "/avatars/assistant.png");
   assert.equal(getWebUIAvatarSize(config), 44);
-  assert.deepEqual(getWebUIVisionWelcomeConfig(config), {
+  assert.deepEqual(getWebUIWelcomeConfig(config, "vision"), {
     title: "自定义欢迎",
-    description: "自定义说明",
+    visionTips: "自定义说明",
     iconImagePath: "/welcome.png",
   });
-  assert.equal(getWebUIPageTitle(undefined, "text"), "LLM-Test");
-  assert.equal(getWebUIPageTitle(undefined, "vision"), "LLM-Test 视觉模式");
-  assert.equal(getWebUIHeaderSubtitle(undefined), "NVIDIA Jetson Thor");
+  assert.deepEqual(getWebUIWelcomeConfig(config, "text"), {
+    title: "自定义欢迎",
+    visionTips: "自定义说明",
+    iconImagePath: "/welcome.png",
+  });
+  assert.deepEqual(
+    getWebUIWelcomeConfig({
+      components: {
+        vision_welcome: { title: "Legacy", description: "Legacy tips", icon_image_path: "/old.png" },
+      },
+    }, "vision"),
+    {
+      title: "Legacy",
+      visionTips: "Legacy tips",
+      iconImagePath: "/old.png",
+    },
+  );
+  assert.equal(getWebUIWelcomeConfig(undefined, "text").title, "");
+  assert.equal(getWebUIWelcomeConfig(undefined, "vision").title, "");
+  assert.equal(getWebUIWelcomeConfig(undefined, "vision").visionTips, "");
+  assert.equal(
+    getWebUIWelcomeConfig({
+      components: {
+        welcome: { title: null as unknown as string, vision_tips: "   " },
+      },
+    }, "vision").title,
+    "",
+  );
+  assert.equal(
+    getWebUIWelcomeConfig({
+      components: {
+        welcome: { title: null as unknown as string, vision_tips: "   " },
+      },
+    }, "vision").visionTips,
+    "",
+  );
+  assert.equal(getWebUIPageTitle(undefined, "text"), "");
+  assert.equal(getWebUIPageTitle(undefined, "vision"), "");
+  assert.equal(getWebUIHeaderSubtitle(undefined), "");
+  assert.equal(getWebUIPageTitle({ components: { page_header: { text_title: "   " } } }, "text"), "");
+  assert.equal(getWebUIHeaderSubtitle({ components: { page_header: { subtitle: null as unknown as string } } }), "");
   assert.equal(getWebUIAvatarPath(undefined, "user"), undefined);
   assert.equal(getWebUIAvatarSize(undefined), 32);
 });
@@ -518,19 +561,61 @@ test("background alpha getters fall back to defaults for missing or invalid valu
   assert.equal(getWebUIFooterBackgroundAlpha({ layout: { footer_background_alpha: 0.33 } }), 0.33);
 });
 
-test("configured backend image assets use one same-origin proxy prefix for avatars and vision welcome", () => {
+test("configured backend image assets use one same-origin proxy prefix for avatars and welcome", () => {
   const id = "0123456789abcdef01234567";
   for (const value of [`/v1/webui/assets/${id}`, `/api/backend/v1/webui/assets/${id}`]) {
     const config = { components: {
       message_avatar: { user_image_path: value, assistant_image_path: value },
-      vision_welcome: { icon_image_path: value },
+      welcome: { icon_image_path: value },
     } };
     const expected = `/api/backend/v1/webui/assets/${id}`;
     assert.equal(getWebUIAvatarPath(config, "user"), expected);
     assert.equal(getWebUIAvatarPath(config, "assistant"), expected);
-    assert.equal(getWebUIVisionWelcomeConfig(config).iconImagePath, expected);
+    assert.equal(getWebUIWelcomeConfig(config, "vision").iconImagePath, expected);
+    assert.equal(getWebUIWelcomeConfig(config, "text").iconImagePath, expected);
     assert.equal(getWebUIAvatarPath({components:{message_avatar:{assistant_image_path:expected}}}, "assistant"), expected);
   }
+});
+
+test("user bubble colors and component title templates fall back cleanly and format dynamic numbers", () => {
+  assert.deepEqual(getWebUIUserBubbleColors(undefined), {
+    backgroundColor: DEFAULT_WEBUI_USER_BUBBLE_BG,
+    textColor: DEFAULT_WEBUI_USER_BUBBLE_TEXT,
+  });
+  const customBubbleConfig = {
+    components: {
+      message_bubble: { user_background_color: " #0f766e ", user_text_color: " #f8fafc " },
+    },
+  };
+  assert.deepEqual(getWebUIUserBubbleColors(customBubbleConfig), {
+    backgroundColor: "#0f766e",
+    textColor: "#f8fafc",
+  });
+  const styleVars = buildWebUIStyleVars(customBubbleConfig);
+  assert.equal(styleVars["--webui-user-bubble-bg"], "#0f766e");
+  assert.equal(styleVars["--webui-user-bubble-text"], "#f8fafc");
+
+  const titles = getWebUIComponentTitles({
+    components: {
+      component_titles: {
+        observation: "#{index} observation",
+        orchestration: "Tools ({count})",
+        thought: "   ",
+      },
+    },
+  });
+  assert.equal(formatWebUIComponentTitle(titles.observation, { index: 41 }), "#41 observation");
+  assert.equal(formatWebUIComponentTitle(titles.orchestration, { count: 3 }), "Tools (3)");
+  assert.equal(formatWebUIComponentTitle(titles.thought, { index: 2 }), "");
+  assert.deepEqual(getWebUIComponentTitles(undefined), {
+    thought: "",
+    tool_call: "",
+    observation: "",
+    orchestration: "",
+    thinking_chain: "",
+    reasoning_collapsed: "",
+    reasoning_expanded: "",
+  });
 });
 
 test("image URL normalization preserves external data blob static and unrelated API paths", () => {

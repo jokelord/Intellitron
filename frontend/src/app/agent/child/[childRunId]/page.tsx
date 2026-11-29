@@ -10,6 +10,8 @@ import {
 } from '@/lib/api';
 import {
   applyChildTranscriptEvent,
+  markChildTranscriptDisconnected,
+  markChildTranscriptFailed,
   ChildTranscriptState,
 } from '@/lib/child-agent-transcript';
 import {
@@ -35,17 +37,30 @@ function createInitialTranscriptState(): ChildTranscriptState {
 
 export default function ChildAgentTranscriptPage({ params }: ChildAgentPageProps) {
   const [transcript, setTranscript] = useState<ChildTranscriptState>(() => createInitialTranscriptState());
+  const [streamEpoch, setStreamEpoch] = useState(0);
   const [isAborting, setIsAborting] = useState(false);
   const [abortError, setAbortError] = useState<string | null>(null);
   const [webUIConfig, setWebUIConfig] = useState<WebUIConfig | undefined>(undefined);
   const bubbleCharacterLimit = getWebUIBubbleCharacterLimit(webUIConfig);
 
+  const reconnectStream = () => {
+    setAbortError(null);
+    setStreamEpoch((epoch) => epoch + 1);
+  };
+
   const abortChild = async () => {
+    const runningTurn = [...transcript.turns].reverse().find((turn) => turn.status === 'running');
+    const abortOptions = runningTurn && (runningTurn.dispatchId || runningTurn.callId)
+      ? {
+          expectedDispatchId: runningTurn.dispatchId,
+          expectedCallId: runningTurn.callId,
+        }
+      : undefined;
     if (!window.confirm('Abort this child agent run and discard its context?')) return;
     setIsAborting(true);
     setAbortError(null);
     try {
-      await llmClient.abortChildAgentRun(params.childRunId);
+      await llmClient.abortChildAgentRun(params.childRunId, abortOptions);
     } catch (error) {
       setAbortError(error instanceof Error ? error.message : 'Failed to abort child agent.');
     } finally {
@@ -80,7 +95,11 @@ export default function ChildAgentTranscriptPage({ params }: ChildAgentPageProps
         onEvent: handleEvent,
         onError: (streamError) => {
           if (cancelled) return;
-          setTranscript((prev) => ({ ...prev, status: 'failed', error: streamError.message }));
+          setTranscript((prev) => markChildTranscriptFailed(prev, streamError.message));
+        },
+        onDetached: () => {
+          if (cancelled) return;
+          setTranscript((prev) => markChildTranscriptDisconnected(prev));
         },
         onComplete: () => {
           if (cancelled) return;
@@ -97,7 +116,7 @@ export default function ChildAgentTranscriptPage({ params }: ChildAgentPageProps
       cancelled = true;
       controller.abort();
     };
-  }, [params.childRunId]);
+  }, [params.childRunId, streamEpoch]);
 
   return (
     <main className="h-screen overflow-y-auto bg-slate-950 px-4 py-6 text-slate-100">
@@ -116,6 +135,24 @@ export default function ChildAgentTranscriptPage({ params }: ChildAgentPageProps
                 className="rounded-full border border-red-700 px-3 py-1 font-medium text-red-200 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {isAborting ? 'Aborting...' : 'Abort child'}
+              </button>
+            )}
+            {(transcript.status === 'disconnected' || transcript.status === 'failed') && (
+              <button
+                type="button"
+                onClick={reconnectStream}
+                className="rounded-full border border-amber-700 px-3 py-1 font-medium text-amber-200 hover:bg-amber-950/50"
+              >
+                Reconnect
+              </button>
+            )}
+            {(transcript.status === 'completed' || transcript.status === 'aborted' || transcript.status === 'timeout') && (
+              <button
+                type="button"
+                onClick={reconnectStream}
+                className="rounded-full border border-slate-700 px-3 py-1 font-medium text-slate-200 hover:bg-slate-800"
+              >
+                Refresh / Follow
               </button>
             )}
           </div>
@@ -161,22 +198,20 @@ export default function ChildAgentTranscriptPage({ params }: ChildAgentPageProps
             {turn.steps.length > 0 && (
               <div>
                 <div className="mb-3 text-sm font-semibold text-slate-200">Agent activity</div>
-                <AgentStepDisplay steps={turn.steps} bubbleCharacterLimit={bubbleCharacterLimit} />
+                <AgentStepDisplay
+                  steps={turn.steps}
+                  bubbleCharacterLimit={bubbleCharacterLimit}
+                  webUIConfig={webUIConfig}
+                  turnComplete={turn.status !== 'running'}
+                />
               </div>
             )}
 
             <div>
               <div className="text-sm font-semibold text-slate-200">Final answer stream</div>
-              <CollapsibleBubbleContent
-                content={turn.content || (turn.status === 'completed' ? 'No final text was emitted.' : 'Waiting for content...')}
-                limit={bubbleCharacterLimit}
-              >
-                {(displayContent) => (
-                  <MarkdownRenderer className="markdown-content mt-3 text-sm leading-relaxed text-slate-100">
-                    {displayContent}
-                  </MarkdownRenderer>
-                )}
-              </CollapsibleBubbleContent>
+              <MarkdownRenderer className="markdown-content mt-3 text-sm leading-relaxed text-slate-100">
+                {turn.content || (turn.status === 'completed' ? 'No final text was emitted.' : 'Waiting for content...')}
+              </MarkdownRenderer>
             </div>
 
             {turn.error && (

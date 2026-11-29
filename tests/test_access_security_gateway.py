@@ -272,6 +272,8 @@ def test_real_gateway_cookie_origin_header_sanitization_and_media(gateway):
     assert shell.json() == {"shell":True, "key":None, "ip":None}
     assert shell.headers["x-frame-options"] == "DENY"
     assert shell.headers["content-security-policy"] == "frame-ancestors 'none'"
+    assert shell.headers["x-content-type-options"] == "nosniff"
+    assert shell.headers["referrer-policy"] == "no-referrer"
     forged = client.get("/api/backend/business", headers={"X-LLM-Client-IP":"192.168.1.20", "X-LLM-Gateway-Key":"g"*43, "X-Forwarded-For":"192.168.1.20", "X-Forwarded-Port":"443"})
     assert forged.status_code == 401
     assert forged.json() == {"error":"authentication_required"}
@@ -446,16 +448,21 @@ def test_real_gateway_plain_http_on_tls_port_redirects_without_executing_api(gat
             assert response.headers["location"] == public + path
             if method == "HEAD":
                 assert not response.content
-        # An attacker-controlled Host must never enter the redirect authority.
-        try:
-            response = plain.get(path, headers={"Host":"untrusted.example:8443"})
-        except httpx.RemoteProtocolError:
-            pass  # Existing strict Host validation may close the connection.
-        else:
-            if response.is_redirect:
-                assert response.headers["location"] == public + path
-            else:
-                assert response.status_code >= 400
+        # An attacker-controlled Host must never enter the redirect authority;
+        # @http_to_https rejects unapproved Hosts with 444.
+        with pytest.raises(httpx.RemoteProtocolError):
+            plain.get(path, headers={"Host": "untrusted.example:8443"})
+        # Non-LAN plain HTTP clients must be rejected with 403 rather than redirected.
+        outside_plain_transport = httpx.HTTPTransport(local_address="127.0.0.1")
+        with httpx.Client(
+            transport=outside_plain_transport,
+            trust_env=False,
+            follow_redirects=False,
+            timeout=5,
+        ) as outside_plain:
+            outside_resp = outside_plain.get(plain_url + path)
+            assert outside_resp.status_code == 403
+            assert "location" not in outside_resp.headers
         response = plain.post("/api/backend/auth/login", headers={"Origin":public},
                               json={"id":GATEWAY_ACCOUNT_ID, "password":password})
         assert response.status_code == 308

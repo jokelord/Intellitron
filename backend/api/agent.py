@@ -250,6 +250,8 @@ class AgentChatResponse(BaseModel):
 
 class ChildAgentAbortRequest(BaseModel):
     child_run_id: str
+    expected_dispatch_id: Optional[str] = None
+    expected_call_id: Optional[str] = None
 
     @field_validator("child_run_id")
     @classmethod
@@ -1715,10 +1717,18 @@ async def abort_child_agent(request: ChildAgentAbortRequest, raw_request: Reques
     agent_runner = raw_request.app.state.agent_runner
     if agent_runner is None:
         raise HTTPException(status_code=503, detail="Agent 服务未启用")
+    from ..agent.agent_runner import SessionBusyError
+
     try:
-        return await agent_runner.abort_child_agent_run(request.child_run_id)
+        return await agent_runner.abort_child_agent_run(
+            request.child_run_id,
+            expected_dispatch_id=request.expected_dispatch_id,
+            expected_call_id=request.expected_call_id,
+        )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Child agent run not found") from exc
+    except (SessionBusyError, AgentToolConfigurationError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.delete("/session/{session_id}")

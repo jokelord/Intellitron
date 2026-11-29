@@ -194,3 +194,165 @@ async def test_cycle_reasoning_toggle_reaches_runner_for_both_tracks(
     assert len(runner.stream_kwargs) == 1
     assert runner.stream_kwargs[0]["enable_thinking"] is enable_thinking
     assert "show_agent_steps" not in runner.stream_kwargs[0]
+
+
+@pytest.mark.anyio
+async def test_cycle_forwards_compact_timeline_events_even_when_show_agent_steps_false():
+    class CompactStreamRunner(VisibilityRunner):
+        async def run_stream(self, session_id, message, mode, **kwargs):
+            self.stream_kwargs.append(kwargs)
+            kwargs["on_run_registered"](kwargs["admission_stage"], frozenset())
+            yield 'data: {"type":"session_start","session_id":"agent-session"}\n\n'
+            yield 'data: {"type":"timeline_event","event":{"kind":"compact_started","summary_message_id":"c1","trigger":"auto","mode":"agent"}}\n\n'
+            yield 'data: {"type":"timeline_event","event":{"kind":"compact_completed","summary_message_id":"c1","text":"summary","trigger":"auto","mode":"agent"}}\n\n'
+            yield 'data: {"type":"timeline_event","event":{"kind":"message_delta","message_id":"m1","text":"hidden"}}\n\n'
+            yield 'data: {"type":"content","content":"reply"}\n\n'
+            yield 'data: {"type":"done"}\n\n'
+
+    runner = CompactStreamRunner()
+    executor = make_executor(runner)
+    record = executor.ensure_run(
+        make_request(
+            cycle_run_id="compact-visible-when-steps-hidden",
+            show_agent_steps=False,
+        )
+    )
+    await asyncio.wait_for(record.producer_task, 1)
+
+    events = payloads(record)
+    timeline_kinds = [
+        ev["event"]["kind"]
+        for ev in events
+        if ev.get("type") == "timeline_event" and isinstance(ev.get("event"), dict)
+    ]
+    assert timeline_kinds == ["compact_started", "compact_completed"]
+
+
+@pytest.mark.anyio
+async def test_cycle_passes_allow_auto_compact_false_to_prevent_double_trigger():
+    class AutoCompactAwareRunner(VisibilityRunner):
+        def __init__(self):
+            super().__init__()
+            self.compact_orchestrator = object()
+            self.sessions = {}
+            self.run_stream_auto_compacts = 0
+            self.cycle_compacts = 0
+
+        def _should_auto_compact_session(self, session):
+            return True
+
+        async def _run_compact_then_continue(self, session, trigger):
+            self.cycle_compacts += 1
+            yield 'data: {"type":"timeline_event","event":{"kind":"compact_completed","summary_message_id":"cyc"}}\n\n'
+
+        async def run_stream(
+            self,
+            session_id,
+            message,
+            mode,
+            *,
+            allow_auto_compact: bool = True,
+            **kwargs,
+        ):
+            self.stream_kwargs.append({"allow_auto_compact": allow_auto_compact, **kwargs})
+            kwargs["on_run_registered"](kwargs["admission_stage"], frozenset())
+            self.sessions[session_id] = SimpleNamespace(session_id=session_id)
+            if allow_auto_compact:
+                self.run_stream_auto_compacts += 1
+            yield f'data: {{"type":"session_start","session_id":"{session_id}"}}\n\n'
+            yield 'data: {"type":"content","content":"ok"}\n\n'
+            yield 'data: {"type":"done"}\n\n'
+
+    from backend.config import get_config
+
+    cfg = get_config()
+    saved_min = cfg.compact.cycle_min_steps_between_compacts
+    cfg.compact.cycle_min_steps_between_compacts = 3
+    try:
+        runner = AutoCompactAwareRunner()
+        executor = make_executor(runner)
+        req = CycleStartRequest(
+            cycle_run_id="cycle-no-double-compact",
+            steps=[CycleStepRequest(type="message", message=f"m{i}") for i in range(4)],
+            agent_mode=True,
+            share_context=True,
+        )
+        record = executor.ensure_run(req)
+        await asyncio.wait_for(record.producer_task, 2)
+    finally:
+        cfg.compact.cycle_min_steps_between_compacts = saved_min
+
+    assert runner.run_stream_auto_compacts == 0
+    assert all(kw["allow_auto_compact"] is False for kw in runner.stream_kwargs)
+    # With min_steps=3 across 4 steps (i=1 fires, i=2/3 skipped by throttle):
+    assert runner.cycle_compacts == 1
+
+
+@pytest.mark.anyio
+async def test_repeating_cycle_loop_triggers_auto_compact_on_iteration_2_at_index_zero():
+    class RepeatingLoopCompactRunner(VisibilityRunner):
+        def __init__(self):
+            super().__init__()
+            self.compact_orchestrator = object()
+            self.sessions = {}
+            self.order: list[str] = []
+            self.should_compact_calls = 0
+
+        def _should_auto_compact_session(self, session):
+            self.should_compact_calls += 1
+            return True
+
+        async def _run_compact_then_continue(self, session, trigger):
+            self.order.append("compact")
+            yield 'data: {"type":"timeline_event","event":{"kind":"compact_completed","summary_message_id":"loop-sum"}}\n\n'
+
+        async def run_stream(
+            self,
+            session_id,
+            message,
+            mode,
+            *,
+            allow_auto_compact: bool = True,
+            **kwargs,
+        ):
+            self.stream_kwargs.append({"allow_auto_compact": allow_auto_compact, **kwargs})
+            kwargs["on_run_registered"](kwargs["admission_stage"], frozenset())
+            self.sessions[session_id] = SimpleNamespace(session_id=session_id)
+            self.order.append(f"msg:{message}")
+            yield f'data: {{"type":"session_start","session_id":"{session_id}"}}\n\n'
+            yield 'data: {"type":"content","content":"ok"}\n\n'
+            yield 'data: {"type":"done"}\n\n'
+
+    from backend.config import get_config
+
+    cfg = get_config()
+    saved_min = cfg.compact.cycle_min_steps_between_compacts
+    cfg.compact.cycle_min_steps_between_compacts = 0
+    try:
+        runner = RepeatingLoopCompactRunner()
+        executor = make_executor(runner)
+        req = CycleStartRequest(
+            cycle_run_id="repeating-loop-index-zero-compact",
+            steps=[
+                CycleStepRequest(
+                    type="cycle",
+                    cycle_count=2,
+                    cycle_steps=[
+                        CycleStepRequest(type="message", message="tick"),
+                        CycleStepRequest(type="wait", wait=0),
+                    ],
+                )
+            ],
+            agent_mode=True,
+            share_context=True,
+        )
+        record = executor.ensure_run(req)
+        await asyncio.wait_for(record.producer_task, 2)
+    finally:
+        cfg.compact.cycle_min_steps_between_compacts = saved_min
+
+    # Iteration 1 (i == 0, executed count == 0) skips compact;
+    # Iteration 2 (i == 0, executed count == 1) triggers compact before the second message.
+    assert runner.should_compact_calls == 1
+    assert runner.order == ["msg:tick", "compact", "msg:tick"]
+    assert all(kw["allow_auto_compact"] is False for kw in runner.stream_kwargs)

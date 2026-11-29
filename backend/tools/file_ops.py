@@ -14,6 +14,7 @@ write_file 的指数退避重试逻辑借鉴自 Aider-AI/aider:
 
 import os
 import stat
+import threading
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -43,6 +44,32 @@ _file_operation_policy_context: ContextVar[
 ] = ContextVar(
     "file_operation_policy", default=None
 )
+_path_locks_guard = threading.Lock()
+_path_locks: dict[str, tuple[threading.Lock, int]] = {}
+
+
+@contextmanager
+def _lock_canonical_path(canonical_path: str):
+    """Serialize read-modify-write and overwrite operations per canonical path."""
+    with _path_locks_guard:
+        entry = _path_locks.get(canonical_path)
+        if entry is None:
+            lock = threading.Lock()
+            _path_locks[canonical_path] = (lock, 1)
+        else:
+            lock, count = entry
+            _path_locks[canonical_path] = (lock, count + 1)
+    lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
+        with _path_locks_guard:
+            current_lock, count = _path_locks[canonical_path]
+            if count <= 1:
+                del _path_locks[canonical_path]
+            else:
+                _path_locks[canonical_path] = (current_lock, count - 1)
 
 
 def _get_file_operation_policy() -> PathPolicy:
@@ -269,13 +296,14 @@ def write_file(file_path: str, content: str) -> str:
     except PathPolicyError as error:
         return _policy_failure("文件写入失败", error)
 
-    error = _write_with_retries(
-        policy,
-        target,
-        encoded,
-        require_existing=False,
-        allow_overwrite=policy.allow_overwrite_existing,
-    )
+    with _lock_canonical_path(target.resolved):
+        error = _write_with_retries(
+            policy,
+            target,
+            encoded,
+            require_existing=False,
+            allow_overwrite=policy.allow_overwrite_existing,
+        )
     if error is not None:
         return _policy_failure("文件写入失败", error)
     return f"文件已写入: {file_path} ({len(content)} 字节)"
@@ -322,18 +350,72 @@ def edit_file(file_path: str, search_text: str, replace_text: str) -> str:
     try:
         policy = _get_file_operation_policy()
         target = policy.validate_modify(file_path, "edit")
-        descriptor = policy.open_existing_file(target)
-        with os.fdopen(descriptor, "r", encoding="utf-8", closefd=True) as f:
-            content = f.read()
     except PathPolicyError as error:
         return _policy_failure("编辑失败", error)
 
-    # 追加模式：search_text 为空时直接追加到文件末尾
-    if not search_text or not search_text.strip():
-        append_text = replace_text
-        if _has_literal_escapes(append_text):
-            append_text = _normalize_escape_sequences(append_text)
-        new_content = content + append_text
+    with _lock_canonical_path(target.resolved):
+        try:
+            descriptor = policy.open_existing_file(target)
+            with os.fdopen(
+                descriptor, "r", encoding="utf-8", newline="", closefd=True
+            ) as f:
+                content = f.read()
+        except PathPolicyError as error:
+            return _policy_failure("编辑失败", error)
+        except UnicodeDecodeError as error:
+            return f"编辑失败: 文件 {file_path} 不是有效的 UTF-8 文本 ({error})"
+
+        # 追加模式：search_text 为空时直接追加到文件末尾（原样保留字面转义序列）
+        if not search_text or not search_text.strip():
+            append_text = replace_text
+            new_content = content + append_text
+            try:
+                encoded = policy.validate_content(new_content)
+            except PathPolicyError as error:
+                return _policy_failure("编辑失败", error)
+            error = _write_with_retries(
+                policy,
+                target,
+                encoded,
+                require_existing=True,
+                allow_overwrite=True,
+            )
+            if error is not None:
+                return _policy_failure("编辑失败", error)
+            return f"文件已追加: {file_path} (追加了 {len(append_text)} 字节)"
+
+        pure_crlf = (
+            "\r\n" in content
+            and "\n" not in content.replace("\r\n", "")
+            and "\r" not in search_text
+            and "\r" not in replace_text
+        )
+        match_source = content.replace("\r\n", "\n") if pure_crlf else content
+
+        new_content = replace_most_similar_chunk(match_source, search_text, replace_text)
+
+        # 回退：如果原始文本含有字面转义序列且匹配失败，尝试还原后重新匹配
+        if new_content is None and _has_literal_escapes(search_text):
+            norm_search = _normalize_escape_sequences(search_text)
+            norm_replace = _normalize_escape_sequences(replace_text)
+            if pure_crlf:
+                norm_search = norm_search.replace("\r\n", "\n")
+                norm_replace = norm_replace.replace("\r\n", "\n")
+            new_content = replace_most_similar_chunk(match_source, norm_search, norm_replace)
+
+        if new_content is None:
+            # 匹配失败，尝试给出最相似的片段帮助 LLM 修正
+            similar = find_similar_lines(search_text, match_source)
+            error_msg = f"编辑失败: 在 {file_path} 中未找到匹配的 SEARCH 块。"
+            if similar:
+                error_msg += f"\n\n最相似的代码片段:\n```\n{similar}\n```\n\n请根据上述实际内容修正你的 SEARCH 块后重试。"
+            else:
+                error_msg += "\n文件中没有找到相似内容，请检查文件路径和搜索文本是否正确。"
+            return error_msg
+
+        if pure_crlf:
+            new_content = new_content.replace("\r\n", "\n").replace("\n", "\r\n")
+
         try:
             encoded = policy.validate_content(new_content)
         except PathPolicyError as error:
@@ -347,38 +429,5 @@ def edit_file(file_path: str, search_text: str, replace_text: str) -> str:
         )
         if error is not None:
             return _policy_failure("编辑失败", error)
-        return f"文件已追加: {file_path} (追加了 {len(append_text)} 字节)"
-
-    new_content = replace_most_similar_chunk(content, search_text, replace_text)
-
-    # 回退：如果原始文本含有字面转义序列且匹配失败，尝试还原后重新匹配
-    if new_content is None and _has_literal_escapes(search_text):
-        norm_search = _normalize_escape_sequences(search_text)
-        norm_replace = _normalize_escape_sequences(replace_text)
-        new_content = replace_most_similar_chunk(content, norm_search, norm_replace)
-
-    if new_content is None:
-        # 匹配失败，尝试给出最相似的片段帮助 LLM 修正
-        similar = find_similar_lines(search_text, content)
-        error_msg = f"编辑失败: 在 {file_path} 中未找到匹配的 SEARCH 块。"
-        if similar:
-            error_msg += f"\n\n最相似的代码片段:\n```\n{similar}\n```\n\n请根据上述实际内容修正你的 SEARCH 块后重试。"
-        else:
-            error_msg += "\n文件中没有找到相似内容，请检查文件路径和搜索文本是否正确。"
-        return error_msg
-
-    try:
-        encoded = policy.validate_content(new_content)
-    except PathPolicyError as error:
-        return _policy_failure("编辑失败", error)
-    error = _write_with_retries(
-        policy,
-        target,
-        encoded,
-        require_existing=True,
-        allow_overwrite=True,
-    )
-    if error is not None:
-        return _policy_failure("编辑失败", error)
 
     return f"文件已编辑: {file_path}"

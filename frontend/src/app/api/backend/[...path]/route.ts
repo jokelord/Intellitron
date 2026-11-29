@@ -76,9 +76,11 @@ function buildForwardHeaders(request: Request): Headers {
   return headers;
 }
 
+const FORWARDED_RESPONSE_HEADERS = ['content-type', 'cache-control', 'x-accel-buffering'] as const;
+
 function buildResponseHeaders(response: Response): Headers {
   const headers = new Headers();
-  for (const name of ['content-type', 'cache-control']) {
+  for (const name of FORWARDED_RESPONSE_HEADERS) {
     const value = response.headers.get(name);
     if (value) headers.set(name, value);
   }
@@ -87,7 +89,7 @@ function buildResponseHeaders(response: Response): Headers {
 
 function buildResponseHeadersFromNode(headers: IncomingHttpHeaders): Headers {
   const responseHeaders = new Headers();
-  for (const name of ['content-type', 'cache-control']) {
+  for (const name of FORWARDED_RESPONSE_HEADERS) {
     const value = headers[name];
     if (Array.isArray(value)) {
       responseHeaders.set(name, value.join(', '));

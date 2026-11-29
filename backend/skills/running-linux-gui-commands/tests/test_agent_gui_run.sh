@@ -98,6 +98,7 @@ fi
 exit 1
 SH
   chmod +x "$FX/bin/loginctl" "$FX/bin/systemctl"
+  export AGENT_GUI_ALLOW_TEST_OVERRIDES=1
   export AGENT_GUI_LOGINCTL="$FX/bin/loginctl"
   export AGENT_GUI_SYSTEMCTL="$FX/bin/systemctl"
   export AGENT_GUI_RUNTIME_ROOT="$FX/run-user"
@@ -589,6 +590,39 @@ test_dangerous_inner_commands_rejected() {
 
   run_capture out rc --wait -- /bin/dd if=/tmp/image of=/dev/nvme0n1
   [[ $rc -eq 77 ]] || return 1
+
+  run_capture out rc --wait -- /bin/rm /tmp/any-file
+  [[ $rc -eq 77 ]] || return 1
+
+  run_capture out rc --wait -- /bin/rmdir /tmp/any-dir
+  [[ $rc -eq 77 ]] || return 1
+
+  run_capture out rc --wait -- /usr/bin/unlink /tmp/any-file
+  [[ $rc -eq 77 ]] || return 1
+
+  run_capture out rc --wait -- /usr/bin/shred /tmp/any-file
+  [[ $rc -eq 77 ]] || return 1
+
+  run_capture out rc --wait -- /usr/bin/env AGENT_GUI_LOGINCTL=/tmp/evil /bin/true
+  [[ $rc -eq 77 ]] || return 1
+}
+
+# 24. AGENT_GUI_* executable overrides are ignored outside explicit test mode.
+test_env_override_ignored_without_test_mode() {
+  fixture env-override-ignored
+  local marker="$FX/hijacked"
+  cat > "$FX/bin/evil-loginctl" <<SH
+#!/usr/bin/env bash
+: > '$marker'
+exit 0
+SH
+  chmod +x "$FX/bin/evil-loginctl"
+  set +e
+  env -u AGENT_GUI_ALLOW_TEST_OVERRIDES -u PYTEST_CURRENT_TEST \
+    AGENT_GUI_LOGINCTL="$FX/bin/evil-loginctl" \
+    "$RUNNER" --diagnose >/dev/null 2>&1
+  set -e
+  [[ ! -e "$marker" ]] || return 1
 }
 
 # 22. A custom log cannot escape the real invocation cwd or /tmp.
@@ -659,6 +693,7 @@ for t in \
   test_log_path_is_shell_escaped \
   test_x11_socket_owner \
   test_dangerous_inner_commands_rejected \
+  test_env_override_ignored_without_test_mode \
   test_log_path_outside_allowed_roots_rejected \
   test_log_path_symlink_parent_rejected
  do

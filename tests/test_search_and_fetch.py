@@ -399,6 +399,14 @@ class TestSearchAndFetchImpl:
         assert all("成功抓取 2 个" in result for result in results)
         assert max_active <= 2
 
+    @pytest.mark.parametrize("bad_max", [0, -1, -10])
+    def test_non_positive_max_results_returns_error_without_executor_crash(self, bad_max):
+        from backend.tools.search_and_fetch import search_and_fetch_impl
+
+        result = search_and_fetch_impl("test query", max_results=bad_max)
+        assert "错误" in result
+        assert "max_results" in result
+
     @patch("backend.tools.search_and_fetch._fetch_single")
     @patch("backend.tools.search_and_fetch._do_search_internal")
     def test_empty_search_results(self, mock_search, mock_fetch):

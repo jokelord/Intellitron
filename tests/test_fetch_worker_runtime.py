@@ -5,11 +5,20 @@ import pytest
 
 @pytest.fixture
 def browser_layer(monkeypatch):
+    import socket
     import crawl4ai
     import crawl4ai.async_dispatcher as dispatch_module
     import crawl4ai.utils as utils
     from crawl4ai.models import CrawlResult, MarkdownGenerationResult
     official_many = crawl4ai.AsyncWebCrawler.arun_many
+    real_getaddrinfo = socket.getaddrinfo
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        if isinstance(host, str) and host.rstrip('.').lower().endswith('.example'):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('93.184.216.34', int(port or 443)))]
+        return real_getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, 'getaddrinfo', fake_getaddrinfo)
     state = SimpleNamespace(crawlers=[], configs=[], batches=[], started=[], contexts=[], dispatchers=[],
                             memory=10, hold=False, held_urls=set(), active=0, peak=0,
                             startup_hold=False, startup_entered=False)
@@ -334,3 +343,233 @@ async def shutdown(): await runtime.shutdown()
         assert pool.call('pid', {}, 10) != old
     finally:
         pool.close()
+
+
+def test_crawl4ai_guard_route_blocks_non_http_schemes_and_private_ips(monkeypatch):
+    import socket
+    import crawl4ai
+    import crawl4ai.async_dispatcher as dispatch_module
+    import crawl4ai.utils as utils
+    from crawl4ai.models import CrawlResult, MarkdownGenerationResult
+    from backend.tools.fetch_worker_runtime import CrawlRuntime
+
+    real_getaddrinfo = socket.getaddrinfo
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        if isinstance(host, str) and host.rstrip('.').lower().endswith('.example'):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('93.184.216.34', int(port or 443)))]
+        return real_getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, 'getaddrinfo', fake_getaddrinfo)
+    monkeypatch.setattr(utils, 'get_true_memory_usage_percent', lambda: 10)
+    monkeypatch.setattr(dispatch_module, 'get_true_memory_usage_percent', lambda: 10)
+    official_many = crawl4ai.AsyncWebCrawler.arun_many
+    route_outcomes = []
+
+    class FakeRoute:
+        def __init__(self, req_url, resource_type='fetch'):
+            self.request = SimpleNamespace(url=req_url, resource_type=resource_type)
+            self.action = None
+
+        async def abort(self, reason=None):
+            self.action = ('abort', reason)
+
+        async def continue_(self):
+            self.action = ('continue', None)
+
+    class Context:
+        def __init__(self):
+            self.route_handler = None
+            self.listeners = {}
+
+        async def route(self, pattern, handler):
+            self.route_handler = handler
+
+        def on(self, event, handler):
+            self.listeners.setdefault(event, []).append(handler)
+
+        async def new_page(self):
+            return SimpleNamespace(context=self)
+
+        async def close(self):
+            pass
+
+    class Manager:
+        def __init__(self):
+            self.sessions = {}
+
+        async def create_browser_context(self, config):
+            return Context()
+
+        async def setup_context(self, context, config):
+            pass
+
+    class Crawler:
+        def __init__(self, **kwargs):
+            self.crawler_strategy = SimpleNamespace(browser_manager=Manager())
+
+        async def start(self):
+            pass
+
+        async def close(self):
+            pass
+
+        async def arun_many(self, urls, config, dispatcher):
+            return await official_many(self, urls, config=config, dispatcher=dispatcher)
+
+        async def arun(self, url, config):
+            ctx = self.crawler_strategy.browser_manager.sessions[config.session_id][0]
+            for req_url in (
+                'ws://127.0.0.1:8080/ws',
+                'wss://public.example/ws',
+                'file:///etc/passwd',
+                'http://127.0.0.1/secret',
+                'data:text/plain,hello',
+                'blob:https://public.example/blob-id',
+                'https://public.example/script.js',
+            ):
+                fake_route = FakeRoute(req_url)
+                await ctx.route_handler(fake_route)
+                route_outcomes.append((req_url, fake_route.action[0]))
+            return CrawlResult(
+                url='https://public.example/',
+                html='<p>ok</p>',
+                success=True,
+                markdown=MarkdownGenerationResult(
+                    raw_markdown='ok', markdown_with_citations='', references_markdown=''
+                ),
+                status_code=200,
+            )
+
+    monkeypatch.setattr(crawl4ai, 'AsyncWebCrawler', Crawler)
+
+    async def run():
+        runtime = CrawlRuntime()
+        try:
+            value = await runtime.fetch(payload('https://public.example/'))
+            assert value['status_code'] == 200
+        finally:
+            await runtime.close()
+
+    asyncio.run(run())
+    assert dict(route_outcomes) == {
+        'ws://127.0.0.1:8080/ws': 'abort',
+        'wss://public.example/ws': 'abort',
+        'file:///etc/passwd': 'abort',
+        'http://127.0.0.1/secret': 'abort',
+        'data:text/plain,hello': 'continue',
+        'blob:https://public.example/blob-id': 'continue',
+        'https://public.example/script.js': 'continue',
+    }
+
+
+@pytest.mark.parametrize(
+    'redirect_location',
+    [
+        'http://127.0.0.1:8080/secret',
+        'file:///etc/passwd',
+        'http://rebind.example/secret',
+    ],
+)
+def test_crawl4ai_blocks_subresource_302_redirect_to_private_or_disallowed_target(
+    monkeypatch, redirect_location
+):
+    import socket
+    import crawl4ai
+    import crawl4ai.async_dispatcher as dispatch_module
+    import crawl4ai.utils as utils
+    from crawl4ai.models import CrawlResult, MarkdownGenerationResult
+    from backend.tools.fetch_worker_runtime import CrawlRuntime
+    from backend.tools.web_tools import FetchSecurityError
+
+    real_getaddrinfo = socket.getaddrinfo
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        if isinstance(host, str):
+            clean = host.rstrip('.').lower()
+            if clean == 'rebind.example':
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('127.0.0.1', int(port or 80)))]
+            if clean.endswith('.example'):
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('93.184.216.34', int(port or 443)))]
+        return real_getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, 'getaddrinfo', fake_getaddrinfo)
+    monkeypatch.setattr(utils, 'get_true_memory_usage_percent', lambda: 10)
+    monkeypatch.setattr(dispatch_module, 'get_true_memory_usage_percent', lambda: 10)
+    official_many = crawl4ai.AsyncWebCrawler.arun_many
+
+    class Context:
+        def __init__(self):
+            self.listeners = {}
+
+        async def route(self, pattern, handler):
+            pass
+
+        def on(self, event, handler):
+            self.listeners.setdefault(event, []).append(handler)
+
+        async def new_page(self):
+            async def close():
+                pass
+            return SimpleNamespace(context=self, close=close)
+
+        async def close(self):
+            pass
+
+    class Manager:
+        def __init__(self):
+            self.sessions = {}
+
+        async def create_browser_context(self, config):
+            return Context()
+
+        async def setup_context(self, context, config):
+            pass
+
+    class Crawler:
+        def __init__(self, **kwargs):
+            self.crawler_strategy = SimpleNamespace(browser_manager=Manager())
+
+        async def start(self):
+            pass
+
+        async def close(self):
+            pass
+
+        async def arun_many(self, urls, config, dispatcher):
+            return await official_many(self, urls, config=config, dispatcher=dispatcher)
+
+        async def arun(self, url, config):
+            ctx = self.crawler_strategy.browser_manager.sessions[config.session_id][0]
+            # Simulate an iframe/fetch subresource returning 302 -> private target
+            # while the top-level document URL remains public.
+            sub_resp = SimpleNamespace(
+                url='https://public.example/subresource-redirect',
+                status=302,
+                headers={'Location': redirect_location},
+            )
+            for listener in ctx.listeners.get('response', []):
+                listener(sub_resp)
+            return CrawlResult(
+                url='https://public.example/',
+                html='<p>leaked private iframe body</p>',
+                success=True,
+                markdown=MarkdownGenerationResult(
+                    raw_markdown='leaked private iframe body',
+                    markdown_with_citations='',
+                    references_markdown='',
+                ),
+                status_code=200,
+            )
+
+    monkeypatch.setattr(crawl4ai, 'AsyncWebCrawler', Crawler)
+
+    async def run():
+        runtime = CrawlRuntime()
+        try:
+            with pytest.raises(FetchSecurityError):
+                await runtime.fetch(payload('https://public.example/'))
+        finally:
+            await runtime.close()
+
+    asyncio.run(run())

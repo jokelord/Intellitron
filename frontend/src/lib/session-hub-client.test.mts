@@ -264,3 +264,56 @@ test('attachment registry permanently rejects delayed callbacks from superseded 
   assert.equal(registry.detach(replacement), true);
   assert.equal(registry.isCurrent(replacement), false);
 });
+
+test('reader treats trailing standalone manual compact_completed as terminal on recovery without a synthetic done', async () => {
+  const result = await readSessionHubStream(responseFor([
+    { event_sequence: 1, type: 'request_accepted', request_id: 'req-1', session_id: 'session-1' },
+    { event_sequence: 2, type: 'timeline_event', event: { kind: 'turn_started', turn_index: 1 } },
+    { event_sequence: 3, type: 'done', request_id: 'req-1', session_id: 'session-1' },
+    { event_sequence: 4, type: 'timeline_event', event: { kind: 'compact_started', summary_message_id: 'compact-1', trigger: 'manual', mode: 'agent' } },
+    { event_sequence: 5, type: 'timeline_event', event: { kind: 'compact_completed', summary_message_id: 'compact-1', trigger: 'manual', mode: 'agent', text: 'Manual summary' } },
+  ]), {
+    afterSequence: 0,
+    requestKind: 'Agent',
+    handlers: { onPayload: () => undefined },
+  });
+
+  assert.deepEqual(result, { kind: 'terminal', lastSequence: 5 });
+
+  // Incomplete manual compact (started without completed) remains detached.
+  const incompleteManual = await readSessionHubStream(responseFor([
+    { event_sequence: 1, type: 'done', request_id: 'req-1', session_id: 'session-1' },
+    { event_sequence: 2, type: 'timeline_event', event: { kind: 'compact_started', summary_message_id: 'compact-1', trigger: 'manual', mode: 'chat' } },
+  ]), {
+    afterSequence: 0,
+    requestKind: 'Chat',
+    handlers: { onPayload: () => undefined },
+  });
+  assert.deepEqual(incompleteManual, { kind: 'detached', lastSequence: 2 });
+
+  // Auto compact_completed mid-turn (before done) remains non-terminal.
+  const autoCompact = await readSessionHubStream(responseFor([
+    { event_sequence: 1, type: 'timeline_event', event: { kind: 'turn_started', turn_index: 1 } },
+    { event_sequence: 2, type: 'timeline_event', event: { kind: 'compact_started', summary_message_id: 'compact-auto', trigger: 'auto', mode: 'agent' } },
+    { event_sequence: 3, type: 'timeline_event', event: { kind: 'compact_completed', summary_message_id: 'compact-auto', trigger: 'auto', mode: 'agent', text: 'Auto summary' } },
+  ]), {
+    afterSequence: 0,
+    requestKind: 'Agent',
+    handlers: { onPayload: () => undefined },
+  });
+  assert.deepEqual(autoCompact, { kind: 'detached', lastSequence: 3 });
+
+  // A subsequent ordinary turn after manual compact_completed resets terminal until its own done.
+  const subsequentTurnInFlight = await readSessionHubStream(responseFor([
+    { event_sequence: 1, type: 'done', request_id: 'req-1', session_id: 'session-1' },
+    { event_sequence: 2, type: 'timeline_event', event: { kind: 'compact_started', summary_message_id: 'compact-1', trigger: 'manual', mode: 'agent' } },
+    { event_sequence: 3, type: 'timeline_event', event: { kind: 'compact_completed', summary_message_id: 'compact-1', trigger: 'manual', mode: 'agent', text: 'Manual summary' } },
+    { event_sequence: 4, type: 'request_accepted', request_id: 'req-2', session_id: 'session-1' },
+    { event_sequence: 5, type: 'content', content: 'still running' },
+  ]), {
+    afterSequence: 0,
+    requestKind: 'Agent',
+    handlers: { onPayload: () => undefined },
+  });
+  assert.deepEqual(subsequentTurnInFlight, { kind: 'detached', lastSequence: 5 });
+});

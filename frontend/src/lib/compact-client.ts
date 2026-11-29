@@ -39,18 +39,28 @@ export type CompactClientEvent =
       metadata?: Record<string, unknown>;
     };
 
+function parseCompactSseFrame(frame: string): unknown | null {
+  const dataLines: string[] = [];
+  for (const rawLine of frame.split(/\r?\n/)) {
+    if (rawLine.startsWith(":")) continue;
+    if (rawLine === "data") dataLines.push("");
+    else if (rawLine.startsWith("data:")) dataLines.push(rawLine.slice(5).replace(/^ /, ""));
+  }
+  if (dataLines.length === 0) return null;
+  const payload = dataLines.join("\n").trim();
+  if (payload === "" || payload === "[DONE]") return null;
+  try {
+    return JSON.parse(payload);
+  } catch {
+    return null;
+  }
+}
+
 export function parseCompactSSEEvents(raw: string): CompactClientEvent[] {
   const events: CompactClientEvent[] = [];
-  for (const line of raw.split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith("data:")) continue;
-    const payload = trimmed.slice(5).trim();
-    if (payload === "[DONE]") continue;
-    try {
-      events.push(JSON.parse(payload));
-    } catch {
-      // ignore malformed lines
-    }
+  for (const frame of raw.split(/\r?\n\r?\n/)) {
+    const parsed = parseCompactSseFrame(frame);
+    if (parsed !== null) events.push(parsed as CompactClientEvent);
   }
   return events;
 }
@@ -213,31 +223,26 @@ export async function runCompactSSE(
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
-  // Sentinel avoids splitting the trailing buffer prematurely when the
-  // final block lacks a trailing blank line.
-  buffer += "\n\n";
+  const emitFrame = (frame: string) => {
+    const parsed = parseCompactSseFrame(frame);
+    if (parsed !== null) opts.onEvent(parsed);
+  };
   try {
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
-      let idx: number;
-      while ((idx = buffer.indexOf("\n\n")) !== -1) {
-        const block = buffer.slice(0, idx);
-        buffer = buffer.slice(idx + 2);
-        for (const line of block.split("\n")) {
-          const trimmed = line.trim();
-          if (!trimmed.startsWith("data:")) continue;
-          const payload = trimmed.slice(5).trim();
-          if (payload === "" || payload === "[DONE]") continue;
-          try {
-            opts.onEvent(JSON.parse(payload));
-          } catch {
-            // ignore malformed lines
-          }
-        }
+      while (true) {
+        const boundary = buffer.search(/\r?\n\r?\n/);
+        if (boundary < 0) break;
+        const match = buffer.slice(boundary).match(/^(?:\r?\n){2}/)?.[0] ?? "\n\n";
+        const frame = buffer.slice(0, boundary);
+        buffer = buffer.slice(boundary + match.length);
+        emitFrame(frame);
       }
     }
+    buffer += decoder.decode();
+    if (buffer.trim()) emitFrame(buffer);
   } finally {
     try {
       reader.releaseLock();

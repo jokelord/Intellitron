@@ -93,7 +93,7 @@ import {
   getWebUIMessageTemplateDefaults,
   getWebUIPageHeaderDisplay,
   getWebUIPageTitle,
-  getWebUIVisionWelcomeConfig,
+  getWebUIWelcomeConfig,
   getWebUISkin,
   isAuroraGlowSkin,
   readStoredWebUIMessageTemplateImmediateSend,
@@ -137,7 +137,6 @@ import AgentStepDisplay from '@/components/AgentStepDisplay';
 import AssistantReasoningSection from '@/components/AssistantReasoningSection';
 import MarkdownRenderer from '@/components/MarkdownRenderer';
 import AssistantBubbleActions from '@/components/AssistantBubbleActions';
-import CollapsibleBubbleContent from '@/components/CollapsibleBubbleContent';
 import ChatAvatar from '@/components/ChatAvatar';
 import { getChatMessageBubbleWidthClass } from '@/lib/chat-message-layout';
 import ImageLightbox from '@/components/ImageLightbox';
@@ -320,7 +319,7 @@ import {
 export default function VisionChat() {
   const conversationState = useConversationState();
   const {isManualCompacting, manualCompactRef} = conversationState;
-  const { messages, setMessages, input, setInput, isLoading, setIsLoading, stoppedMessageId, setStoppedMessageId, stoppedTrackedMessageIds, setStoppedTrackedMessageIds, showSettings, setShowSettings, settingsTab, setSettingsTab, pendingSettings, setPendingSettings, agentSessionId, setAgentSessionId, agentToolState, dispatchAgentToolState, agentToolCatalog, setAgentToolCatalog, agentToolNotice, setAgentToolNotice, unknownAgentToolNoticeShownRef, chatSessionId, setChatSessionId, recoveryCandidate, setRecoveryCandidate, attachedRecoverySessionId, setAttachedRecoverySessionId, recoveryError, setRecoveryError, currentRequestId, setCurrentRequestId, settings, setSettings, settingsRef, localMemoryRequestsRef, chatHistoryRequestsRef, connectionStatus, setConnectionStatus, modelName, setModelName, maxContextLength, setMaxContextLength, serverDefaults, setServerDefaults, runtimeContextConfig, setRuntimeContextConfig, webUIConfig, setWebUIConfig, yamlMessageTemplates, setYamlMessageTemplates, messageTemplates, setMessageTemplates, messageTemplateImmediateSend, setMessageTemplateImmediateSend, messageTemplateStorageError, setMessageTemplateStorageError, voiceConfig, setVoiceConfig, dictationMagicSendSettings, setDictationMagicSendSettings, showDictationMagicSendSettings, setShowDictationMagicSendSettings, inputMode, setInputMode, inputModeRef, selectedSkinId, setSelectedSkinId, pendingSkinId, setPendingSkinId, showInputActions, setShowInputActions, runtimeTimeContext, setRuntimeTimeContext, agentEntryAgentName, setAgentEntryAgentName, isLoadingRef, inputRef, abortControllerRef, recoveryCoordinatorRef, bookmarkTransactionsRef, liveChatAttachmentsRef, liveAgentAttachmentsRef, currentRequestIdRef, hasLoadedSettingsRef, pendingKeyboardVoiceReplayRef, releaseVoiceReplayRef, voiceModeTransitionRef, isHydratedRef, skippedInitialSettingsPersistRef, manuallyToggledReasoningIdsRef, stopWasClickedRef, activeAgentRunRef, messagesRef, lightboxSrc, setLightboxSrc, slashMenu, setSlashMenu, collapsedCompact, setCollapsedCompact, newlyCompactMarkedRef } = conversationState;
+  const { messages, setMessages, input, setInput, isLoading, setIsLoading, stoppedMessageId, setStoppedMessageId, stoppedTrackedMessageIds, setStoppedTrackedMessageIds, showSettings, setShowSettings, settingsTab, setSettingsTab, pendingSettings, setPendingSettings, agentSessionId, setAgentSessionId, agentToolState, dispatchAgentToolState, agentToolCatalog, setAgentToolCatalog, agentToolNotice, setAgentToolNotice, unknownAgentToolNoticeShownRef, chatSessionId, setChatSessionId, recoveryCandidate, setRecoveryCandidate, attachedRecoverySessionId, setAttachedRecoverySessionId, recoveryError, setRecoveryError, stopError, setStopError, compactError, setCompactError, activeInteractionModeRef, currentRequestId, setCurrentRequestId, settings, setSettings, settingsRef, localMemoryRequestsRef, chatHistoryRequestsRef, connectionStatus, setConnectionStatus, modelName, setModelName, maxContextLength, setMaxContextLength, serverDefaults, setServerDefaults, runtimeContextConfig, setRuntimeContextConfig, webUIConfig, setWebUIConfig, yamlMessageTemplates, setYamlMessageTemplates, messageTemplates, setMessageTemplates, messageTemplateImmediateSend, setMessageTemplateImmediateSend, messageTemplateStorageError, setMessageTemplateStorageError, voiceConfig, setVoiceConfig, dictationMagicSendSettings, setDictationMagicSendSettings, showDictationMagicSendSettings, setShowDictationMagicSendSettings, inputMode, setInputMode, inputModeRef, selectedSkinId, setSelectedSkinId, pendingSkinId, setPendingSkinId, showInputActions, setShowInputActions, runtimeTimeContext, setRuntimeTimeContext, agentEntryAgentName, setAgentEntryAgentName, isLoadingRef, inputRef, abortControllerRef, recoveryCoordinatorRef, bookmarkTransactionsRef, liveChatAttachmentsRef, liveAgentAttachmentsRef, currentRequestIdRef, hasLoadedSettingsRef, pendingKeyboardVoiceReplayRef, releaseVoiceReplayRef, voiceModeTransitionRef, isHydratedRef, skippedInitialSettingsPersistRef, manuallyToggledReasoningIdsRef, stopWasClickedRef, activeAgentRunRef, messagesRef, lightboxSrc, setLightboxSrc, slashMenu, setSlashMenu, collapsedCompact, setCollapsedCompact, newlyCompactMarkedRef } = conversationState;
 
   const [draftImages, setDraftImages] = useState<VisionDraftImage[]>([]);
   const images = useMemo(() => draftImages.map((image) => image.dataUrl), [draftImages]);
@@ -508,6 +507,7 @@ export default function VisionChat() {
   const resetStreamingState = useCallback(() => {
     abortControllerRef.current = null;
     currentRequestIdRef.current = undefined;
+    activeInteractionModeRef.current = null;
     isLoadingRef.current = false;
     setIsLoading(false);
     setCurrentRequestId(undefined);
@@ -666,7 +666,7 @@ export default function VisionChat() {
   const trackedStoppedMessageIds = new Set(stoppedTrackedMessageIds);
 
 
-  const welcomeConfig = getWebUIVisionWelcomeConfig(webUIConfig);
+  const welcomeConfig = getWebUIWelcomeConfig(webUIConfig, 'vision');
 
   // Slash command popup state
 
@@ -955,6 +955,7 @@ export default function VisionChat() {
     const applyPageMutation = () => {
       stopWasClickedRef.current = false;
       answerNowWasClickedRef.current = false;
+      activeInteractionModeRef.current = settings.agentMode ? 'agent' : 'chat';
       activeAgentRunRef.current = agentRun;
       isLoadingRef.current = true;
       flushSync(() => {
@@ -980,6 +981,8 @@ export default function VisionChat() {
         setCurrentRequestId(requestId);
         setStoppedMessageId(null);
         setStoppedTrackedMessageIds([]);
+        setStopError(null);
+        setCompactError(null);
         setAutomationPageError(null);
       });
       if(pending && pageMutation.replay !== pending.replay) {
@@ -1628,6 +1631,7 @@ turn: { pageMode: 'vision', requestId, controller, interactionMode: 'chat', sess
    */
   const handleStopChat = useCallback(async () => {
     stopWasClickedRef.current = true;
+    setStopError(null);
     try {
       await executeVisionStop({
         mode: 'chat',
@@ -1642,9 +1646,12 @@ turn: { pageMode: 'vision', requestId, controller, interactionMode: 'chat', sess
       setAutomationPageError(null);
     } catch(error) {
       stopWasClickedRef.current = false;
-      if (recoveryCoordinatorRef.current.currentAttachmentToken()) setRecoveryError(classifyAgentSessionRecoveryError(error instanceof Error ? error : new Error(String(error))));
+      const detail = error instanceof Error ? error.message : String(error);
+      if (recoveryCoordinatorRef.current.currentAttachmentToken()) setRecoveryError(classifyAgentSessionRecoveryError(error instanceof Error ? error : new Error(detail)));
       console.error('停止聊天失败:', error);
-      setAutomationPageError(`停止聊天失败，请重试：${error instanceof Error ? error.message : String(error)}`);
+      const visibleError = `停止聊天失败，请重试：${detail}`;
+      setStopError(visibleError);
+      setAutomationPageError(visibleError);
     }
   }, [messages, resetStreamingState, stopStreamingMessage]);
 
@@ -1652,18 +1659,20 @@ turn: { pageMode: 'vision', requestId, controller, interactionMode: 'chat', sess
    * 停止当前 Agent 执行
    */
   const handleStopAgent = useCallback(async () => {
-    console.log('[STOP] handleStopAgent called, agentSessionId:', agentSessionId, 'isLoading:', isLoading);
+    const effectiveAgentSessionId = agentSessionIdRef.current ?? agentSessionId;
+    console.log('[STOP] handleStopAgent called, agentSessionId:', effectiveAgentSessionId, 'isLoading:', isLoading);
     // Legacy recovered journals may have only a session identity. Agent Stop keeps
     // its existing session target and optional expected_request_id contract.
-    if (recoveryCoordinatorRef.current.currentAttachmentToken() && !currentRequestIdRef.current && agentSessionId) {
+    if (recoveryCoordinatorRef.current.currentAttachmentToken() && !currentRequestIdRef.current && effectiveAgentSessionId) {
       await stopOrdinaryConversation(conversationState, 'agent', resetStreamingState);
       return;
     }
     stopWasClickedRef.current = true;
+    setStopError(null);
     try {
       await executeVisionStop({
         mode: 'agent',
-        agentSessionId,
+        agentSessionId: effectiveAgentSessionId,
         terminalEntries: automationTerminalEntriesRef.current,
         requestIdRef: currentRequestIdRef,
         transportRef: abortControllerRef,
@@ -1675,9 +1684,12 @@ turn: { pageMode: 'vision', requestId, controller, interactionMode: 'chat', sess
       setAutomationPageError(null);
     } catch(error) {
       stopWasClickedRef.current = false;
-      if (recoveryCoordinatorRef.current.currentAttachmentToken()) setRecoveryError(classifyAgentSessionRecoveryError(error instanceof Error ? error : new Error(String(error))));
+      const detail = error instanceof Error ? error.message : String(error);
+      if (recoveryCoordinatorRef.current.currentAttachmentToken()) setRecoveryError(classifyAgentSessionRecoveryError(error instanceof Error ? error : new Error(detail)));
       console.error('停止 Agent 失败:', error);
-      setAutomationPageError(`停止 Agent 失败，请重试：${error instanceof Error ? error.message : String(error)}`);
+      const visibleError = `停止 Agent 失败，请重试：${detail}`;
+      setStopError(visibleError);
+      setAutomationPageError(visibleError);
     }
   }, [agentSessionId, isLoading, resetStreamingState, stopStreamingMessage]);
 
@@ -2147,12 +2159,16 @@ turn: { pageMode: 'vision', requestId, controller, interactionMode: 'chat', sess
               <ImageIcon className="w-8 h-8 text-white" />
             </div>
           )}
-          <h2 className="text-xl font-semibold text-gray-900 dark:text-white mb-2">
-            {welcomeConfig.title}
-          </h2>
-          <p className="text-gray-500 dark:text-gray-400 max-w-md mx-auto">
-            {welcomeConfig.description}
-          </p>
+          {welcomeConfig.title && (
+            <h2 className="text-xl font-semibold text-gray-900 dark:text-white mb-2">
+              {welcomeConfig.title}
+            </h2>
+          )}
+          {welcomeConfig.visionTips && (
+            <p className="text-gray-500 dark:text-gray-400 max-w-md mx-auto">
+              {welcomeConfig.visionTips}
+            </p>
+          )}
         </div>
       )} />
 
@@ -2161,7 +2177,7 @@ turn: { pageMode: 'vision', requestId, controller, interactionMode: 'chat', sess
         ? !voiceController.state.pendingTranscript.trim()
         : !input.trim() && images.length === 0) ||
         hasPendingManualMedia || conversationBusy ||
-        connectionStatus === 'error'} input={input} inputRef={inputRef} inputMode={inputMode} voiceController={voiceController} showInputActions={showInputActions} onToggleInputActions={() => setShowInputActions(current => !current)} onInputChange={onInputChange} onKeyDown={handleKeyDown} onSubmit={handleSubmit} onStop={() => { if(settings.agentMode) void handleStopAgent(); else void handleStopChat(); }} onSwitchToKeyboard={() => void handleVoiceModeChange('keyboard')} onOpenDictationSettings={dictationMagicSendSettings ? () => setShowDictationMagicSendSettings(true) : undefined} slashMenu={slashMenu} filteredSlashCommands={filteredSlashCommands} disabledCommandMap={disabledCommandMap} onSelectSlashCommand={handleSelectSlashCommand} onCloseSlashMenu={() => setSlashMenu({ visible: false, query: '', selectedIndex: 0 })} notices={<>{hasPendingManualMedia ? <p role="status" className="text-sm text-gray-500">正在处理图片…</p> : null}{draftRotationError && <p role="alert" className="text-sm text-red-600">{draftRotationError}</p>}{cycleValidationError ? <p role="alert" className="text-sm text-red-600">{cycleValidationError}</p> : null}{cycleRecoveryNotice ? <p role="status" className="text-sm text-amber-700">{cycleRecoveryNotice} </p> : null}</>} actions={visionCapabilityConfirmed ? <ImageUploader
+        connectionStatus === 'error'} input={input} inputRef={inputRef} inputMode={inputMode} voiceController={voiceController} showInputActions={showInputActions} onToggleInputActions={() => setShowInputActions(current => !current)} onInputChange={onInputChange} onKeyDown={handleKeyDown} onSubmit={handleSubmit} onStop={() => { const stopMode = activeInteractionModeRef.current ?? (settings.agentMode ? 'agent' : 'chat'); if (stopMode === 'agent') void handleStopAgent(); else void handleStopChat(); }} onSwitchToKeyboard={() => void handleVoiceModeChange('keyboard')} onOpenDictationSettings={dictationMagicSendSettings ? () => setShowDictationMagicSendSettings(true) : undefined} slashMenu={slashMenu} filteredSlashCommands={filteredSlashCommands} disabledCommandMap={disabledCommandMap} onSelectSlashCommand={handleSelectSlashCommand} onCloseSlashMenu={() => setSlashMenu({ visible: false, query: '', selectedIndex: 0 })} notices={<>{stopError ? <p role="alert" className="text-sm text-red-600">{stopError}</p> : null}{compactError ? <p role="alert" className="text-sm text-red-600">{compactError}</p> : null}{hasPendingManualMedia ? <p role="status" className="text-sm text-gray-500">正在处理图片…</p> : null}{draftRotationError && <p role="alert" className="text-sm text-red-600">{draftRotationError}</p>}{cycleValidationError ? <p role="alert" className="text-sm text-red-600">{cycleValidationError}</p> : null}{cycleRecoveryNotice ? <p role="status" className="text-sm text-amber-700">{cycleRecoveryNotice} </p> : null}</>} actions={visionCapabilityConfirmed ? <ImageUploader
           key={`uploader-${imagesKey}`}
           images={images}
           onImagesChange={handleImagesChange}

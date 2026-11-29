@@ -2161,3 +2161,53 @@ async def test_child_agent_stream_is_unrecoverable_after_manager_trash_disposal(
     assert child.event_hub.journal_size == 0
     assert child_run.child_run_id not in runner.child_agent_runs
     assert child_run.child_run_id not in runner._retained_child_replay_ids
+
+
+def test_abort_child_endpoint_forwards_expected_ids_and_maps_conflict_to_409():
+    from backend.agent.agent_runner import SessionBusyError
+    from backend.agent.tool_configuration import AgentToolConfigurationError
+
+    app = FastAPI()
+    app.include_router(agent_router)
+    mock_runner = MagicMock()
+    mock_runner.abort_child_agent_run = AsyncMock(
+        return_value={
+            "status": "already_terminal",
+            "child_run_id": "child-run-1",
+            "reason": "dispatch_superseded",
+        }
+    )
+    app.state.agent_runner = mock_runner
+    client = TestClient(app)
+
+    response = client.post(
+        "/v1/agent/child/abort",
+        json={
+            "child_run_id": "child-run-1",
+            "expected_dispatch_id": "dispatch-old",
+            "expected_call_id": "call-old",
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["reason"] == "dispatch_superseded"
+    mock_runner.abort_child_agent_run.assert_awaited_once_with(
+        "child-run-1",
+        expected_dispatch_id="dispatch-old",
+        expected_call_id="call-old",
+    )
+
+    mock_runner.abort_child_agent_run = AsyncMock(
+        side_effect=SessionBusyError("child-run-1")
+    )
+    busy_resp = client.post(
+        "/v1/agent/child/abort", json={"child_run_id": "child-run-1"}
+    )
+    assert busy_resp.status_code == 409
+
+    mock_runner.abort_child_agent_run = AsyncMock(
+        side_effect=AgentToolConfigurationError("tool_configuration_locked", "locked")
+    )
+    cfg_resp = client.post(
+        "/v1/agent/child/abort", json={"child_run_id": "child-run-1"}
+    )
+    assert cfg_resp.status_code == 409

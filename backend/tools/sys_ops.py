@@ -94,6 +94,49 @@ def _get_current_agent_session_id(session_id: str | None = None) -> str | None:
         return None
 
 
+def _unwrap_env_segment_argv(argv: tuple[str, ...]) -> tuple[str, ...]:
+    """Unwrap leading `env` wrapper invocations to expose the wrapped command."""
+    current = tuple(argv)
+    while current and Path(current[0]).name.lower() == "env":
+        args = current[1:]
+        index = 0
+        command_index: int | None = None
+        while index < len(args):
+            arg = args[index]
+            if arg == "--":
+                command_index = index + 1
+                break
+            if arg in {
+                "-u",
+                "--unset",
+                "-C",
+                "--chdir",
+                "-P",
+                "--path",
+                "-S",
+                "--split-string",
+            }:
+                index += 2
+                continue
+            if arg.startswith(
+                ("--unset=", "--chdir=", "--path=", "--split-string=")
+            ):
+                index += 1
+                continue
+            if arg in {"-", "-i", "--ignore-environment", "-0", "--null"}:
+                index += 1
+                continue
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", arg, re.DOTALL):
+                index += 1
+                continue
+            command_index = index
+            break
+        if command_index is None or command_index >= len(args):
+            return ()
+        current = tuple(args[command_index:])
+    return current
+
+
 def _validate_playwright_skill_session(
     command: str,
     session_id: str | None,
@@ -104,12 +147,11 @@ def _validate_playwright_skill_session(
     The launcher is a trusted ``exec_command`` executable, so its explicit
     session argument must not become a model-controlled escape hatch into a
     sibling session's browser profile.  The read-only ``--probe-runtime``
-    diagnostic is the sole no-session exception. Legacy ``playwright-cli``
-    commands do not match this path and are rejected by the public exec route.
+    diagnostic is the sole no-session exception (and must be the sole
+    argument).  Legacy ``playwright-cli`` commands do not match this path and
+    are rejected by the public exec route.
     """
-    try:
-        tokens = shlex.split(command, posix=True)
-    except ValueError:
+    if not isinstance(command, str):
         return None
     # These are exact paths already granted by the immutable capability. The
     # basename selects additional binding checks; it never grants execution.
@@ -117,20 +159,49 @@ def _validate_playwright_skill_session(
         executable for executable in allowed_executables
         if Path(executable).is_absolute() and Path(executable).name == "playwright-browser"
     }
-    launcher_indexes = [index for index, token in enumerate(tokens) if token in launchers]
-    if not launcher_indexes:
+    if not launchers:
         return None
 
-    if len(launcher_indexes) != 1:
+    try:
+        tokens = CommandPolicy._shell_tokens(command)
+    except ValueError:
+        return None
+    if not tokens:
+        return None
+
+    segments, _ = CommandPolicy._split_shell_segments(tokens)
+    if not segments:
+        if any(token in launchers for token in tokens):
+            return "命令被安全策略阻断 [invalid_browser_skill_invocation]: malformed shell command containing browser skill launcher"
+        return None
+
+    invocations: list[tuple[str, list[str]]] = []
+    for segment in segments:
+        parsed = CommandPolicy._segment_command(segment)
+        unwrapped = _unwrap_env_segment_argv(parsed[1]) if parsed is not None else ()
+        matched_in_segment = False
+        if unwrapped and unwrapped[0] in launchers:
+            invocations.append((unwrapped[0], list(unwrapped[1:])))
+            matched_in_segment = True
+        for index, token in enumerate(segment):
+            if token in launchers:
+                if matched_in_segment:
+                    # Only skip the first occurrence that corresponds to unwrapped[0].
+                    matched_in_segment = False
+                    continue
+                invocations.append((token, list(segment[index + 1 :])))
+
+    if not invocations:
+        return None
+
+    if len(invocations) != 1:
         return "命令被安全策略阻断 [invalid_browser_skill_invocation]: launcher must appear exactly once"
-    launcher_index = launcher_indexes[0]
-    segment_end = launcher_index + 1
-    while segment_end < len(tokens) and tokens[segment_end] not in _SHELL_BOUNDARY_TOKENS:
-        segment_end += 1
-    launcher_args = tokens[launcher_index + 1 : segment_end]
+
+    _launcher, launcher_args = invocations[0]
     # Runtime probing only imports the pinned Python package and checks the
-    # Chromium executable; it creates no browser context or session state.
-    if "--probe-runtime" in launcher_args:
+    # Chromium executable; it creates no browser context or session state, and
+    # may bypass --session-id only when it is the sole argument.
+    if launcher_args == ["--probe-runtime"]:
         return None
     session_values: list[str] = []
     index = 0
@@ -674,6 +745,10 @@ def browser_command(
     )
 
 
+_CHECK_PROCESS_MAX_OUTPUT_CHARS = 65_536
+_CHECK_PROCESS_MAX_LINES = 200
+
+
 def check_process(
     name: str,
     capability: OperationCapability | None = None,
@@ -689,9 +764,11 @@ def check_process(
         匹配到的进程列表，或"未找到"提示
     """
     try:
-        require_capability(capability, "check_process")
+        bound = require_capability(capability, "check_process")
+        if not isinstance(name, str) or not name.strip() or "\x00" in name:
+            return "进程查询失败: 进程匹配名称不能为空"
         result = subprocess.run(
-            ["pgrep", "-af", name],
+            ["pgrep", "-af", "--", name],
             capture_output=True,
             text=True,
             timeout=10,
@@ -701,9 +778,24 @@ def check_process(
             for line in result.stdout.strip().splitlines()
             if "pgrep" not in line  # 排除 pgrep 自身
         ]
-        if lines:
-            return f"找到 {len(lines)} 个匹配进程:\n" + "\n".join(lines)
-        else:
+        if not lines:
             return f"未找到匹配 '{name}' 的运行中进程"
+
+        total_count = len(lines)
+        max_chars = min(
+            int(getattr(bound, "max_output_bytes", _CHECK_PROCESS_MAX_OUTPUT_CHARS) or _CHECK_PROCESS_MAX_OUTPUT_CHARS),
+            _CHECK_PROCESS_MAX_OUTPUT_CHARS,
+        )
+        truncated = total_count > _CHECK_PROCESS_MAX_LINES
+        shown_lines = lines[:_CHECK_PROCESS_MAX_LINES]
+        header = f"找到 {total_count} 个匹配进程:\n"
+        body = "\n".join(shown_lines)
+        output = header + body
+        if len(output) > max_chars:
+            output = output[:max(len(header), max_chars)]
+            truncated = True
+        if truncated:
+            output = output.rstrip() + "\n[输出已截断]"
+        return output
     except Exception as e:
         return f"进程查询异常: {type(e).__name__}: {e}"

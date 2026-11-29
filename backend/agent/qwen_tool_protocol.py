@@ -69,6 +69,51 @@ def _parameters(schema: dict) -> dict:
     return function.get('parameters', function)
 
 
+def _normalize_nullable_schema(node: Any) -> Any:
+    """Convert OpenAPI 3.0 `nullable: True` annotations into Draft 2020-12 nullability."""
+    if isinstance(node, list):
+        return [_normalize_nullable_schema(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+    out = dict(node)
+    if 'properties' in out and isinstance(out['properties'], dict):
+        out['properties'] = {
+            key: _normalize_nullable_schema(prop)
+            for key, prop in out['properties'].items()
+        }
+    if 'items' in out:
+        out['items'] = _normalize_nullable_schema(out['items'])
+    if 'additionalProperties' in out and isinstance(out['additionalProperties'], dict):
+        out['additionalProperties'] = _normalize_nullable_schema(out['additionalProperties'])
+    for keyword in ('anyOf', 'oneOf', 'allOf'):
+        if keyword in out and isinstance(out[keyword], list):
+            out[keyword] = [_normalize_nullable_schema(branch) for branch in out[keyword]]
+    for defs_key in ('$defs', 'definitions'):
+        if defs_key in out and isinstance(out[defs_key], dict):
+            out[defs_key] = {
+                key: _normalize_nullable_schema(defn)
+                for key, defn in out[defs_key].items()
+            }
+    if out.get('nullable') is True:
+        out.pop('nullable', None)
+        declared = out.get('type')
+        if isinstance(declared, str):
+            if declared != 'null':
+                out['type'] = [declared, 'null']
+        elif isinstance(declared, list):
+            if 'null' not in declared:
+                out['type'] = [*declared, 'null']
+        else:
+            for keyword in ('anyOf', 'oneOf'):
+                if keyword in out and isinstance(out[keyword], list):
+                    if not any(isinstance(b, dict) and b.get('type') == 'null' for b in out[keyword]):
+                        out[keyword] = [*out[keyword], {'type': 'null'}]
+                    break
+        if 'enum' in out and isinstance(out['enum'], list) and None not in out['enum']:
+            out['enum'] = [*out['enum'], None]
+    return out
+
+
 def _types(schema: dict) -> set[str]:
     declared = schema.get('type')
     if isinstance(declared, str):
@@ -142,7 +187,7 @@ def validate_qwen_tool_calls(calls: Sequence[TextToolCall], *,
                 if not types or ('string' in types and types != {'string'}):
                     raise ValueError(f'parameter {key!r} has ambiguous or unspecified text encoding')
                 _strict_value(value)
-            error = next(_Validator(schema).iter_errors(call.arguments), None)
+            error = next(_Validator(_normalize_nullable_schema(schema)).iter_errors(call.arguments), None)
             if error is not None:
                 location = '.'.join(str(piece) for piece in error.absolute_path)
                 raise ValueError(f'{path}.function.arguments' + ('.' + location if location else '') + ': ' + error.message)

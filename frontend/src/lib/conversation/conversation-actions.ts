@@ -1,5 +1,5 @@
 import { llmClient, stopChat, stopAgent } from '../api.ts';
-import { clearRetainedAgentSessionBeforeDelete } from '../agent-session-recovery.ts';
+import { classifyAgentSessionRecoveryError, clearRetainedAgentSessionBeforeDelete } from '../agent-session-recovery.ts';
 import { clearChatTranscript } from '../chat-transcript-storage.ts';
 import { resolveSessionHubClearTarget, clearSessionHubRecoveryState, type SessionHubLiveAttachmentRegistry } from '../session-hub-recovery.ts';
 import { finalizeStreamingAssistantMessage } from '../answer-now-ui.ts';
@@ -55,6 +55,7 @@ export async function stopOrdinaryConversation(state: ConversationState, mode: '
     state.setRecoveryError({ kind: 'transient', message: 'Cannot stop recovered request before its current request identity is available. Please retry.' });
     return;
   }
+  state.setStopError?.(null);
   finalizeConversationStop(state, mode);
   abortStoppedConversation(state.abortControllerRef.current);
   reset();
@@ -68,6 +69,12 @@ export async function stopOrdinaryConversation(state: ConversationState, mode: '
   }
   catch (error) {
     console.error('停止请求失败:', error);
+    const detail = error instanceof Error ? error.message : String(error);
+    const label = mode === 'agent' ? '停止 Agent 失败' : '停止聊天失败';
+    state.setStopError?.(`${label}，请重试：${detail}`);
+    if (recovered) {
+      state.setRecoveryError?.(classifyAgentSessionRecoveryError(error instanceof Error ? error : new Error(detail)));
+    }
   }
 }
 export function clearConversation(options: {
@@ -87,6 +94,9 @@ export function clearConversation(options: {
   state.chatHistoryRequestsRef.current.clear();
   clearChatTranscript(pageMode);
   state.setRecoveryError(null);
+  state.setStopError?.(null);
+  state.setCompactError?.(null);
+  state.activeInteractionModeRef.current = null;
   const paired = state.agentToolState.pairedSessionId;
   const detached = options.detachSession?.() ?? state.agentSessionId;
   const target = paired ?? resolveSessionHubClearTarget({

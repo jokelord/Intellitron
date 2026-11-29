@@ -204,3 +204,37 @@ def test_direct_loopback_backend_or_old_next_proxy_is_never_admin(headers):
     with TestClient(app, base_url='http://127.0.0.1:8090', client=('127.0.0.1',12345)) as direct:
         assert direct.get('/business', headers=headers).status_code == 403
     assert app.state.effects == 0
+
+
+@pytest.mark.parametrize('origin', ['null', 'https://evil.example', 'https://192.168.1.88'])
+def test_gateway_get_rejects_foreign_origin_header(origin):
+    app, client, _, _ = app_client(ip='192.168.1.20')
+    response = client.get('/business', headers={'origin': origin})
+    assert response.status_code == 403
+    assert response.json() == {'error': 'origin_rejected'}
+    assert app.state.effects == 0
+
+
+def test_relogin_revokes_prior_session_without_leaking_per_ip_capacity():
+    app, client, _, _ = app_client(ip='192.168.1.21')
+    obj, _ = runtime(mutate=lambda d: d['sessions'].update(max_total=1, max_per_ip=1))
+    app.state.access_security_runtime = obj
+
+    first = login(client)
+    assert first.status_code == 200
+    first_cookie = client.cookies.get('__Host-llm_access')
+    assert first_cookie
+
+    # Failed re-login must NOT revoke the existing valid session.
+    failed = client.post('/auth/login', headers=ORIGIN, json={'id': ACCOUNT_ID, 'token': 'wrong'})
+    assert failed.status_code == 401
+    assert obj.admit('192.168.1.21', first_cookie).authenticated
+
+    # Successful re-login with prior cookie replaces the prior session cleanly without hitting 503.
+    second = login(client)
+    assert second.status_code == 200
+    second_cookie = client.cookies.get('__Host-llm_access')
+    assert second_cookie and second_cookie != first_cookie
+    assert not obj.admit('192.168.1.21', first_cookie).authenticated
+    assert obj.admit('192.168.1.21', second_cookie).authenticated
+    assert len(obj._sessions) == 1

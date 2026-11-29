@@ -225,6 +225,7 @@ export async function dispatchAgentSessionPayload(
       orchestration_update: {
         call_id: payload.call_id as string,
         status: payload.status as OrchestrationUpdate['status'],
+        error: payload.error as string | undefined,
         result_preview: payload.result_preview as string | undefined,
         duration_ms: payload.duration_ms as number | undefined,
       },
@@ -358,6 +359,7 @@ export interface OrchestrationTool {
   name: string;
   args: Record<string, unknown>;
   status: 'pending' | 'running' | 'completed' | 'failed' | 'skipped' | 'timeout';
+  error?: string;
   result_preview?: string;
   duration_ms?: number;
 }
@@ -366,6 +368,7 @@ export interface OrchestrationTool {
 export interface OrchestrationUpdate {
   call_id: string;
   status: 'running' | 'completed' | 'failed' | 'skipped' | 'timeout';
+  error?: string;
   result_preview?: string;
   duration_ms?: number;
 }
@@ -533,10 +536,29 @@ export interface ConfigResponse {
         assistant_image_path?: string;
         size_px?: number;
       };
+      welcome?: {
+        title?: string;
+        vision_tips?: string;
+        icon_image_path?: string;
+      };
       vision_welcome?: {
         title?: string;
         description?: string;
+        vision_tips?: string;
         icon_image_path?: string;
+      };
+      message_bubble?: {
+        user_background_color?: string;
+        user_text_color?: string;
+      };
+      component_titles?: {
+        thought?: string;
+        tool_call?: string;
+        observation?: string;
+        orchestration?: string;
+        thinking_chain?: string;
+        reasoning_collapsed?: string;
+        reasoning_expanded?: string;
       };
       agent_steps?: {
         fold_after_final_answer?: boolean;
@@ -832,23 +854,37 @@ export class LLMClient {
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
     const timeoutMs = this.streamIdleTimeouts[kind] * 1000;
 
-    const clear = () => {
+    const clearTimer = () => {
       if (timeoutId !== undefined) {
         clearTimeout(timeoutId);
         timeoutId = undefined;
       }
     };
 
+    const onAbort = () => {
+      clearTimer();
+    };
+
+    const clear = () => {
+      controller.signal.removeEventListener('abort', onAbort);
+      clearTimer();
+    };
+
     const refresh = () => {
-      clear();
-      if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      clearTimer();
+      if (controller.signal.aborted || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
         return;
       }
       timeoutId = setTimeout(() => {
+        timeoutId = undefined;
         onTimeout?.();
         controller.abort();
       }, timeoutMs);
     };
+
+    if (!controller.signal.aborted) {
+      controller.signal.addEventListener('abort', onAbort, { once: true });
+    }
 
     refresh();
 
@@ -1122,7 +1158,8 @@ export class LLMClient {
               const accepted = parseRequestAcceptedEvent(payload, options.request_id);
               if (accepted !== null) await lifecycleCallbacks?.onRequestAccepted?.(accepted);
             },
-            onPayload: async (payload) => {
+            onPayload: async (payload, context) => {
+              if (!context.matchesExpectedRequest) return;
               if (payload.type === 'request_accepted') return;
               if (payload.type === 'timeline_event'
                 && typeof payload.event === 'object'
@@ -1189,59 +1226,79 @@ export class LLMClient {
       const decoder = new TextDecoder();
       let buffer = '';
 
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        inactivityTimeout.refresh();
-
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines[lines.length - 1];
-
-        for (let i = 0; i < lines.length - 1; i++) {
-          const line = lines[i].trim();
-          if (!line || line === ':ping') continue;
-
-          if (line.startsWith('data: ')) {
-            const data = line.slice(6);
-            if (data === '[DONE]') {
-              onComplete();
-              try {
-                void Promise.resolve(reader.cancel()).catch(() => undefined);
-              } catch {
-                // Completion and lifecycle polling do not depend on stream cancellation.
-              }
-               await this.reportStableTerminal(
-                options.request_id,
-                requestController.signal,
-                 lifecycleCallbacks,
-               );
-               lifecycleFinished = true;
-               return;
-            }
-
-            let json: any;
-            try {
-              json = JSON.parse(data);
-            } catch (error) {
-              console.warn('Failed to parse SSE message:', error);
-              continue;
-            }
-            const accepted = parseRequestAcceptedEvent(json, options.request_id);
-            if (accepted !== null) {
-              await lifecycleCallbacks?.onRequestAccepted?.(accepted);
-            } else if (typeof json.kind === 'string' && json.kind.startsWith('compact_')) {
-              inactivityTimeout.refresh();
-              onTimelineEvent?.(json as TimelineEvent);
-            } else if (json.choices?.[0]?.delta?.content !== undefined || json.choices?.[0]?.delta?.reasoning_content !== undefined) {
-              inactivityTimeout.refresh();
-              onChunk(
-                json.choices[0].delta.content || '',
-                json.choices[0].delta.reasoning_content,
-              );
-            }
+      const consumeFrame = async (frame: string): Promise<boolean> => {
+        const dataLines: string[] = [];
+        for (const rawLine of frame.split(/\r?\n/)) {
+          if (rawLine.startsWith(':')) continue;
+          if (rawLine === 'data') dataLines.push('');
+          else if (rawLine.startsWith('data:')) dataLines.push(rawLine.slice(5).replace(/^ /, ''));
+        }
+        if (dataLines.length === 0) return false;
+        const data = dataLines.join('\n');
+        if (data === '[DONE]') {
+          onComplete();
+          try {
+            void Promise.resolve(reader.cancel()).catch(() => undefined);
+          } catch {
+            // Completion and lifecycle polling do not depend on stream cancellation.
           }
+          await this.reportStableTerminal(
+            options.request_id,
+            requestController.signal,
+            lifecycleCallbacks,
+          );
+          lifecycleFinished = true;
+          return true;
+        }
+
+        let json: any;
+        try {
+          json = JSON.parse(data);
+        } catch (error) {
+          console.warn('Failed to parse SSE message:', error);
+          return false;
+        }
+        const accepted = parseRequestAcceptedEvent(json, options.request_id);
+        if (accepted !== null) {
+          await lifecycleCallbacks?.onRequestAccepted?.(accepted);
+        } else if (typeof json.kind === 'string' && json.kind.startsWith('compact_')) {
+          inactivityTimeout.refresh();
+          onTimelineEvent?.(json as TimelineEvent);
+        } else if (json.choices?.[0]?.delta?.content !== undefined || json.choices?.[0]?.delta?.reasoning_content !== undefined) {
+          inactivityTimeout.refresh();
+          onChunk(
+            json.choices[0].delta.content || '',
+            json.choices[0].delta.reasoning_content,
+          );
+        }
+        return false;
+      };
+
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+
+          if (value.byteLength > 0) inactivityTimeout.refresh();
+
+          buffer += decoder.decode(value, { stream: true });
+          while (true) {
+            const boundary = buffer.search(/\r?\n\r?\n/);
+            if (boundary < 0) break;
+            const match = buffer.slice(boundary).match(/^(?:\r?\n){2}/)?.[0] ?? '\n\n';
+            const frame = buffer.slice(0, boundary);
+            buffer = buffer.slice(boundary + match.length);
+            if (await consumeFrame(frame)) return;
+          }
+        }
+
+        buffer += decoder.decode();
+        if (buffer.trim() && await consumeFrame(buffer)) return;
+      } finally {
+        try {
+          reader.releaseLock();
+        } catch {
+          // already released
         }
       }
 
@@ -1328,7 +1385,8 @@ export class LLMClient {
             const accepted = parseRequestAcceptedEvent(payload, request.request_id);
             if (accepted !== null) await lifecycleCallbacks?.onRequestAccepted?.(accepted);
           },
-          onPayload: async (payload) => {
+          onPayload: async (payload, context) => {
+            if (!context.matchesExpectedRequest) return;
             onSessionEvent?.(payload);
             if (payload.type === 'request_accepted') return;
             await dispatchAgentSessionPayload(payload, {
@@ -1474,18 +1532,26 @@ export class LLMClient {
     if (!Number.isInteger(afterSequence) || afterSequence < 0) {
       throw new RangeError('afterSequence must be a non-negative integer');
     }
-    const response = await authenticatedFetch(
-      `${this.baseUrl}/v1/session/${encodeURIComponent(sessionId)}/events?after_sequence=${afterSequence}`,
-      { method: 'GET', headers: { Accept: 'text/event-stream' }, signal: controller?.signal },
-    );
-    if (response.status === 404) {
-      throw new Error('Session is unavailable or expired');
+    const requestController = controller ?? new AbortController();
+    const streamKind: StreamKind = requestKind === 'Chat' ? 'chat' : 'agent';
+    const inactivityTimeout = this.createInactivityTimeout(requestController, streamKind);
+    try {
+      const response = await authenticatedFetch(
+        `${this.baseUrl}/v1/session/${encodeURIComponent(sessionId)}/events?after_sequence=${afterSequence}`,
+        { method: 'GET', headers: { Accept: 'text/event-stream' }, signal: requestController.signal },
+      );
+      if (response.status === 404) {
+        throw new Error('Session is unavailable or expired');
+      }
+      return await readSessionHubStream(response, {
+        afterSequence,
+        requestKind,
+        handlers,
+        onActivity: inactivityTimeout.refresh,
+      });
+    } finally {
+      inactivityTimeout.clear();
     }
-    return readSessionHubStream(response, {
-      afterSequence,
-      requestKind,
-      handlers,
-    });
   }
 
   async chatSessionEvents(
@@ -1564,11 +1630,17 @@ export class LLMClient {
     }
   }
 
-  async abortChildAgentRun(childRunId: string): Promise<{ status: string; child_run_id: string }> {
+  async abortChildAgentRun(
+    childRunId: string,
+    options?: { expectedDispatchId?: string; expectedCallId?: string },
+  ): Promise<{ status: string; child_run_id: string }> {
+    const body: Record<string, string> = { child_run_id: childRunId };
+    if (options?.expectedDispatchId) body.expected_dispatch_id = options.expectedDispatchId;
+    if (options?.expectedCallId) body.expected_call_id = options.expectedCallId;
     const response = await authenticatedFetch(`${this.baseUrl}/v1/agent/child/abort`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ child_run_id: childRunId }),
+      body: JSON.stringify(body),
     });
     if (!response.ok) {
       throw new Error(`Failed to abort child agent: ${response.statusText}`);
@@ -1706,7 +1778,7 @@ export class LLMClient {
             await lifecycleCallbacks?.onRequestAccepted?.(event);
             await sessionHandlers?.onRequestAccepted?.(event);
           },
-          onPayload: async (payload) => {
+          onPayload: async (payload, context) => {
             if (payload.type === 'request_accepted') return;
             await dispatchAgentSessionPayload(payload, {
               onSessionStart: async (eventSessionId) => {
@@ -1724,12 +1796,13 @@ export class LLMClient {
                 const terminalSessionId = startedSessionId || eventSessionId;
                 if (!replacementAccepted) {
                   bufferedOriginalTerminalSessionId = terminalSessionId;
-                } else if (typeof payload.request_id !== 'string' || payload.request_id === requestId) {
+                } else if (context.matchesExpectedRequest) {
                   await sessionHandlers?.onDone?.(terminalSessionId);
                   replacementTerminalSessionId = terminalSessionId;
                 }
               },
               onPayloadError: async (error) => {
+                if (!context.matchesExpectedRequest) return;
                 onError?.(error);
                 await sessionHandlers?.onPayloadError?.(error);
               },
@@ -1936,25 +2009,57 @@ export class LLMClient {
   ): Promise<boolean> {
     const reader = body.getReader();
     const decoder = new TextDecoder();
+    const idleController = new AbortController();
+    let timedOut = false;
+    const inactivityTimeout = this.createInactivityTimeout(idleController, 'cycle', () => {
+      timedOut = true;
+      void Promise.resolve(reader.cancel()).catch(() => undefined);
+    });
+    const onExternalAbort = () => {
+      inactivityTimeout.clear();
+    };
+    if (signal?.aborted) onExternalAbort();
+    else signal?.addEventListener('abort', onExternalAbort, { once: true });
     let buffer = '';
+    const consumeFrame = (frame: string): boolean => {
+      const dataLines: string[] = [];
+      for (const rawLine of frame.split(/\r?\n/)) {
+        if (rawLine.startsWith(':')) continue;
+        if (rawLine === 'data') dataLines.push('');
+        else if (rawLine.startsWith('data:')) dataLines.push(rawLine.slice(5).replace(/^ /, ''));
+      }
+      if (dataLines.length === 0) return false;
+      const data = dataLines.join('\n');
+      if (data === '[DONE]') return true;
+      try { onEvent(JSON.parse(data)); } catch { console.warn('Failed to parse Cycle SSE message'); }
+      return false;
+    };
     try {
-      while (!signal?.aborted) {
+      while (!signal?.aborted && !timedOut) {
         const { done, value } = await reader.read();
         if (done) break;
+        if (value && value.byteLength > 0) inactivityTimeout.refresh();
         buffer += decoder.decode(value, { stream: true });
-        buffer = buffer.replace(/\r\n/g, '\n');
-        const frames = buffer.split('\n\n');
-        buffer = frames.pop() ?? '';
-        for (const frame of frames) {
-          const line = frame.split('\n').find((part) => part.startsWith('data: '));
-          if (!line) continue; // heartbeat comments are transport-only.
-          const data = line.slice(6);
-          if (data === '[DONE]') return true;
-          try { onEvent(JSON.parse(data)); } catch { console.warn('Failed to parse Cycle SSE message'); }
+        while (true) {
+          const boundary = buffer.search(/\r?\n\r?\n/);
+          if (boundary < 0) break;
+          const match = buffer.slice(boundary).match(/^(?:\r?\n){2}/)?.[0] ?? '\n\n';
+          const frame = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + match.length);
+          if (consumeFrame(frame)) return true;
         }
+      }
+      if (timedOut) {
+        throw new Error('Cycle stream idle timeout');
+      }
+      if (!signal?.aborted) {
+        buffer += decoder.decode();
+        if (buffer.trim() && consumeFrame(buffer)) return true;
       }
       return false;
     } finally {
+      signal?.removeEventListener('abort', onExternalAbort);
+      inactivityTimeout.clear();
       void Promise.resolve(reader.cancel()).catch(() => undefined);
     }
   }

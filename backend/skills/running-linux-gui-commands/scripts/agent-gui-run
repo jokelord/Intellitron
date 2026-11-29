@@ -18,15 +18,41 @@ SESSION_SPEC=''
 LOG_SPEC=''
 DEBUG=0
 
-LOGINCTL="${AGENT_GUI_LOGINCTL:-$(command -v loginctl 2>/dev/null || true)}"
-SYSTEMCTL="${AGENT_GUI_SYSTEMCTL:-$(command -v systemctl 2>/dev/null || true)}"
-RUNUSER="${AGENT_GUI_RUNUSER:-$(command -v runuser 2>/dev/null || true)}"
-SETPRIV="${AGENT_GUI_SETPRIV:-$(command -v setpriv 2>/dev/null || true)}"
-SETSID="${AGENT_GUI_SETSID:-$(command -v setsid 2>/dev/null || true)}"
-NOHUP="${AGENT_GUI_NOHUP:-$(command -v nohup 2>/dev/null || true)}"
-RUNTIME_ROOT="${AGENT_GUI_RUNTIME_ROOT:-/run/user}"
-X11_SOCKET_DIR="${AGENT_GUI_X11_SOCKET_DIR:-/tmp/.X11-unix}"
 HELPER_PATH='/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
+_gui_resolve_system_bin() {
+  PATH="$HELPER_PATH" command -v "$1" 2>/dev/null || true
+}
+_gui_valid_test_override_path() {
+  local value=$1
+  [[ -n "$value" && "$value" == /* && "$value" != *$'\n'* && "$value" != *$'\r'* ]]
+}
+_gui_test_overrides_enabled() {
+  [[ "${AGENT_GUI_ALLOW_TEST_OVERRIDES:-}" == "1" || -n "${PYTEST_CURRENT_TEST:-}" ]]
+}
+
+LOGINCTL=$(_gui_resolve_system_bin loginctl)
+SYSTEMCTL=$(_gui_resolve_system_bin systemctl)
+RUNUSER=$(_gui_resolve_system_bin runuser)
+SETPRIV=$(_gui_resolve_system_bin setpriv)
+SETSID=$(_gui_resolve_system_bin setsid)
+NOHUP=$(_gui_resolve_system_bin nohup)
+RUNTIME_ROOT='/run/user'
+X11_SOCKET_DIR='/tmp/.X11-unix'
+
+if _gui_test_overrides_enabled; then
+  if _gui_valid_test_override_path "${AGENT_GUI_LOGINCTL:-}"; then
+    LOGINCTL="$AGENT_GUI_LOGINCTL"
+  fi
+  if _gui_valid_test_override_path "${AGENT_GUI_SYSTEMCTL:-}"; then
+    SYSTEMCTL="$AGENT_GUI_SYSTEMCTL"
+  fi
+  if _gui_valid_test_override_path "${AGENT_GUI_RUNTIME_ROOT:-}"; then
+    RUNTIME_ROOT="$AGENT_GUI_RUNTIME_ROOT"
+  fi
+  if _gui_valid_test_override_path "${AGENT_GUI_X11_SOCKET_DIR:-}"; then
+    X11_SOCKET_DIR="$AGENT_GUI_X11_SOCKET_DIR"
+  fi
+fi
 
 CURRENT_UID=$(id -u)
 CURRENT_USER=$(id -un 2>/dev/null || printf '%s' "$CURRENT_UID")
@@ -103,6 +129,7 @@ reject_inner_command() {
 
 protected_runtime_env_name() {
   case "$1" in
+    AGENT_GUI_*|\
     HOME|PATH|NVM_DIR|PYTHONHOME|PYTHONPATH|UV_PROJECT_ENVIRONMENT|VIRTUAL_ENV|\
     BASH_ENV|ENV|LD_PRELOAD|LD_LIBRARY_PATH|LD_AUDIT|DYLD_INSERT_LIBRARIES|\
     DYLD_LIBRARY_PATH|NODE_OPTIONS|PYTHONSTARTUP|PYTHONINSPECT|PERL5OPT|\
@@ -184,6 +211,8 @@ validate_inner_command() {
   name=${inner[0]##*/}
   name=${name,,}
   case "$name" in
+    rm|rmdir|unlink|shred)
+      reject_inner_command "file and directory deletion is unavailable" ;;
     sudo|doas|pkexec|su)
       reject_inner_command "privilege escalation is unavailable" ;;
     mkfs|mkfs.*)

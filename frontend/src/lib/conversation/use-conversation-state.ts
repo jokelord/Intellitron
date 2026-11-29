@@ -70,6 +70,9 @@ export function useConversationState() {
   const [recoveryCandidate, setRecoveryCandidate] = useState<SessionHubRecoveryCandidate | null>(null);
   const [attachedRecoverySessionId, setAttachedRecoverySessionId] = useState<string | null>(null);
   const [recoveryError, setRecoveryError] = useState<ReturnType<typeof classifyAgentSessionRecoveryError> | null>(null);
+  const [stopError, setStopError] = useState<string | null>(null);
+  const [compactError, setCompactError] = useState<string | null>(null);
+  const activeInteractionModeRef = useRef<'chat' | 'agent' | null>(null);
   const recoveryCoordinatorRef = useRef(new SessionHubRecoveryCoordinator());
   const bookmarkTransactionsRef = useRef(new SessionHubBookmarkTransactionRegistry());
   const liveChatAttachmentsRef = useRef(new SessionHubLiveAttachmentRegistry());
@@ -184,6 +187,11 @@ export function useConversationState() {
     setAttachedRecoverySessionId,
     recoveryError,
     setRecoveryError,
+    stopError,
+    setStopError,
+    compactError,
+    setCompactError,
+    activeInteractionModeRef,
     recoveryCoordinatorRef,
     bookmarkTransactionsRef,
     liveChatAttachmentsRef,

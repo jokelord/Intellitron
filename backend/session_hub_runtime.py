@@ -265,6 +265,8 @@ class SessionProducerPublisher:
                 self._reservation_token
             )
             if self.entry.hub.capture_active_producer() is self._producer_token:
+                if self.entry.hub.close("abandoned", producer_token=self._producer_token):
+                    self._hub_closed = True
                 self._producer_released = self.entry.hub.release_producer(
                     self._producer_token
                 )

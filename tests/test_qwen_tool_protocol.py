@@ -225,3 +225,83 @@ def test_native_partial_control_after_completed_inline_span_does_not_leak():
     assert gate.push('Use `read_file`\n<') == 'Use `read_file`\n'
     assert gate.push('tool_call><function=run><parameter=code>x</parameter></function></tool_call>') == ''
     assert gate.finish() == ''
+
+
+def test_native_openapi_nullable_parameters_accept_explicit_null_and_reject_invalid():
+    from copy import deepcopy
+
+    p = protocol()
+    schemas = {
+        'read_file': {
+            'type': 'function',
+            'function': {
+                'name': 'read_file',
+                'parameters': {
+                    'type': 'object',
+                    'properties': {
+                        'file_path': {'type': 'string'},
+                        'start_line': {'type': 'integer', 'nullable': True, 'minimum': 1},
+                        'end_line': {'type': 'integer', 'nullable': False},
+                    },
+                    'required': ['file_path'],
+                    'additionalProperties': False,
+                },
+            },
+        },
+        'glob': {
+            'type': 'object',
+            'properties': {
+                'pattern': {'type': 'string'},
+                'path': {'type': 'string', 'nullable': True},
+            },
+            'required': ['pattern'],
+            'additionalProperties': False,
+        },
+        'exec_command': {
+            'type': 'object',
+            'properties': {
+                'command': {'type': 'string'},
+                'timeout': {'type': 'number', 'nullable': True},
+                'extra': {'type': 'object', 'nullable': True},
+            },
+            'required': ['command'],
+            'additionalProperties': False,
+        },
+    }
+    snapshot = deepcopy(schemas)
+
+    calls = [
+        TextToolCall('read_file', {'file_path': '/tmp/a.py', 'start_line': None}),
+        TextToolCall('glob', {'pattern': '**/*.py', 'path': None}),
+        TextToolCall('exec_command', {'command': 'ls', 'timeout': None, 'extra': None}),
+    ]
+    validated = p.validate_qwen_tool_calls(calls, tool_schemas=schemas)
+    assert validated.calls == tuple(calls)
+    # Original schema dict must not be mutated.
+    assert schemas == snapshot
+
+    # XML codec accepts null for nullable non-string parameters.
+    parsed = p.parse_qwen_protocol(
+        xml([('file_path', '/tmp/a.py'), ('start_line', 'null')], name='read_file'),
+        tool_schemas=schemas,
+    )
+    assert parsed.calls[0].arguments == {'file_path': '/tmp/a.py', 'start_line': None}
+
+    # Non-nullable parameter still rejects explicit None.
+    with pytest.raises(TextToolProtocolError):
+        p.validate_qwen_tool_calls(
+            [TextToolCall('read_file', {'file_path': '/tmp/a.py', 'end_line': None})],
+            tool_schemas=schemas,
+        )
+
+    # Nullable parameter still enforces non-null type and numeric constraints.
+    with pytest.raises(TextToolProtocolError):
+        p.validate_qwen_tool_calls(
+            [TextToolCall('read_file', {'file_path': '/tmp/a.py', 'start_line': 0})],
+            tool_schemas=schemas,
+        )
+    with pytest.raises(TextToolProtocolError):
+        p.validate_qwen_tool_calls(
+            [TextToolCall('read_file', {'file_path': '/tmp/a.py', 'start_line': True})],
+            tool_schemas=schemas,
+        )

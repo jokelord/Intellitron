@@ -52,16 +52,21 @@ def _patch_orchestrator(monkeypatch, llm_stub):
     from backend.main import app
     cfg = get_config()
     # auto_trigger is True by default; do not mutate enabled (tests may override).
-    cfg.compact.auto_trigger = True
-    cfg.compact.strategy = "performance"
-    cfg.compact.performance_ratio = 0.5
-    cfg.compact.validation_min_summary_chars = 1
-    cfg.compact.validation_min_summary_prompt_ratio = 0.0
-    cfg.compact.validation_require_summary_sections = False
-    app.state.compact_orchestrator = CompactOrchestrator(
-        llm_service=llm_stub,
-        config=cfg.compact,
-        prompts=cfg.agent_prompts.compaction,
+    monkeypatch.setattr(cfg.compact, "auto_trigger", True)
+    monkeypatch.setattr(cfg.compact, "strategy", "performance")
+    monkeypatch.setattr(cfg.compact, "performance_ratio", 0.5)
+    monkeypatch.setattr(cfg.compact, "validation_min_summary_chars", 1)
+    monkeypatch.setattr(cfg.compact, "validation_min_summary_prompt_ratio", 0.0)
+    monkeypatch.setattr(cfg.compact, "validation_require_summary_sections", False)
+    monkeypatch.setattr(
+        app.state,
+        "compact_orchestrator",
+        CompactOrchestrator(
+            llm_service=llm_stub,
+            config=cfg.compact,
+            prompts=cfg.agent_prompts.compaction,
+        ),
+        raising=False,
     )
 
 
@@ -321,3 +326,116 @@ async def test_chat_auto_compact_passes_next_turn_focus_and_excludes_current_use
     assert "new task after compact" in req.custom_instructions
     assert all("new task after compact" not in str(m.content) for m in req.body_messages)
     assert all("new task after compact" not in str(m.content) for m in req.cache_first_body_messages)
+
+
+@pytest.mark.asyncio
+async def test_chat_stop_during_auto_compact_cancels_compact_and_never_commits_memory(monkeypatch):
+    import asyncio
+    from backend.api.chat import (
+        ChatStopRequest,
+        _ChatStreamTerminal,
+        _generate_stream_response,
+        stop_chat,
+    )
+    from backend.llm_service import unregister_request
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    main_calls = []
+    compact_rids = []
+    compacted_calls = []
+
+    class _GatedCompactLLM:
+        active_backend = "mock"
+        config = SimpleNamespace(model=SimpleNamespace(max_image_dimension=4096))
+
+        async def chat_stream_async(self, messages, request_id=None, **kwargs):
+            if request_id and str(request_id).startswith("compact-"):
+                compact_rids.append(request_id)
+                entered.set()
+                await release.wait()
+                yield {"content": "<summary>Should never commit</summary>"}
+            else:
+                main_calls.append(messages)
+                yield {"content": "Should never run"}
+
+    class _MemoryTurnSpy:
+        record = None
+
+        def admit_bootstrap(self):
+            pass
+
+        def compacted(self, *args, **kwargs):
+            compacted_calls.append((args, kwargs))
+
+        async def prepare(self, *args, **kwargs):
+            return args[1]
+
+        def commit(self):
+            return None
+
+    cfg = get_config()
+    monkeypatch.setattr(cfg.compact, "validation_min_summary_chars", 1)
+    monkeypatch.setattr(cfg.compact, "validation_min_summary_prompt_ratio", 0.0)
+    monkeypatch.setattr(cfg.compact, "validation_require_summary_sections", False)
+    llm = _GatedCompactLLM()
+    orchestrator = CompactOrchestrator(
+        llm_service=llm,
+        config=cfg.compact,
+        prompts=cfg.agent_prompts.compaction,
+    )
+    raw_request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(compact_orchestrator=orchestrator))
+    )
+    original_chat_messages = [
+        SimpleNamespace(role="system", content="SYS", metadata=None),
+        SimpleNamespace(role="user", content="old question", metadata=None),
+        SimpleNamespace(role="assistant", content="old answer", metadata=None),
+        SimpleNamespace(role="user", content="new question", metadata=None),
+    ]
+    messages = [Message(role=m.role, content=m.content) for m in original_chat_messages]
+    chat_request_id = "chat-req-stop-during-auto-compact"
+    aborted_rids = []
+
+    def _record_abort(rid, *_args, **_kwargs):
+        aborted_rids.append(rid)
+        return True
+
+    chunks = []
+    try:
+        with (
+            patch("backend.api.chat._should_auto_compact_chat", return_value=True),
+            patch("backend.llm_service.abort_request_by_id", side_effect=_record_abort),
+        ):
+            stream = _generate_stream_response(
+                service=llm,
+                messages=messages,
+                model="qwen3-next",
+                max_tokens=None,
+                temperature=None,
+                top_p=None,
+                request_id=chat_request_id,
+                raw_request=raw_request,
+                original_chat_messages=original_chat_messages,
+                memory_turn=_MemoryTurnSpy(),
+            )
+
+            async def _drain():
+                async for item in stream:
+                    chunks.append(item)
+
+            task = asyncio.create_task(_drain())
+            await asyncio.wait_for(entered.wait(), timeout=2)
+            stop_result = await stop_chat(ChatStopRequest(request_id=chat_request_id))
+            assert stop_result["status"] == "stopped"
+            release.set()
+            await asyncio.wait_for(task, timeout=2)
+    finally:
+        unregister_request(chat_request_id)
+
+    assert len(compact_rids) == 1
+    assert compact_rids[0] in aborted_rids
+    assert compacted_calls == []
+    assert main_calls == []
+    assert any(isinstance(c, _ChatStreamTerminal) and c.status == "aborted" for c in chunks)
+    assert any('"reason": "aborted"' in c for c in chunks if isinstance(c, str))

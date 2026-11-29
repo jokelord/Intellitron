@@ -90,7 +90,7 @@ class AccessSecurityMiddleware:
                 ip = canonical_client_ipv4(_single(headers,b'x-llm-client-ip'))
                 if not (is_allowed_lan(runtime.config,ip) or is_local_admin_source(runtime.config,ip)) or not valid_host(runtime.config,_single(headers,b'host')):
                     raise AccessDenied(403, 'gateway_rejected')
-                if origin_required and not valid_origin(runtime.config,_single(headers,b'origin')):
+                if (origin_required or b'origin' in headers) and not valid_origin(runtime.config,_single(headers,b'origin')):
                     raise AccessDenied(403,'origin_rejected')
                 cookie = _cookie(headers)
             admission = runtime.admit(ip,cookie)

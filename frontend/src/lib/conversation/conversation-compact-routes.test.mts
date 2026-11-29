@@ -113,3 +113,28 @@ test('Vision unmount aborts its standalone Compact transport', async t => {
 
   assert.equal(request.signal?.aborted,true);
 });
+
+for (const pageMode of ['text', 'vision'] as const) {
+  test(`${pageMode} manual Compact failure removes provisional summary and displays an explicit error notice`, async t => {
+    const h = routeHarness(t, pageMode, false);
+    await h.settle();
+    await h.submit('Task before failed compact');
+    await h.submitKeyboard('/compact');
+    h.emitCompact(0, started('compact-fail-1'));
+    h.emitCompact(0, { kind: 'compact_delta', summary_message_id: 'compact-fail-1', text: 'Temporary draft', partial: true });
+    await h.settle();
+    assert.match(h.text(), /Temporary draft/);
+
+    h.emitCompact(0, {
+      kind: 'compact_failed',
+      summary_message_id: 'compact-fail-1',
+      metadata: { reason: 'summary_validation_failed', error: 'Model output invalid' },
+    });
+    h.closeCompact(0);
+    await h.settle();
+
+    assert.doesNotMatch(h.text(), /Temporary draft/);
+    assert.match(h.text(), /压缩失败：Model output invalid/);
+    assert.match(h.text(), /Task before failed compact/);
+  });
+}

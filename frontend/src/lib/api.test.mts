@@ -12,6 +12,8 @@ import { CycleRecoveryError, dispatchAgentSessionPayload, getApiBaseUrl, LLMClie
 import {
   applyChildTranscriptEvent,
   childAgentStreamEventToStep,
+  markChildTranscriptDisconnected,
+  markChildTranscriptFailed,
   mergeChildTranscriptStep,
 } from './child-agent-transcript.ts';
 import { MediaSourceRegistry } from './vision-automation/media-source-registry.ts';
@@ -793,8 +795,17 @@ test('child agent route subscribes to replay-live child stream', async () => {
   assert.match(source, /AgentStepDisplay/);
   assert.match(source, /Abort child/);
   assert.match(source, /window\.confirm/);
-  assert.match(source, /abortChildAgentRun\(params\.childRunId\)/);
+  assert.match(source, /abortChildAgentRun\(params\.childRunId,\s*abortOptions\)/);
   assert.match(source, /disabled=\{isAborting\}/);
+  assert.match(source, /onDetached:/);
+  assert.match(source, /markChildTranscriptFailed/);
+  assert.match(source, /Reconnect/);
+  assert.match(source, /Refresh \/ Follow/);
+  assert.match(source, /turnComplete=\{turn\.status !== 'running'\}/);
+  assert.ok(
+    source.indexOf('const runningTurn =') < source.indexOf('window.confirm('),
+    'abort target identity must be captured before window.confirm',
+  );
 });
 
 test('child transcript keeps every reused child context turn visible', () => {
@@ -1055,11 +1066,13 @@ test('camera startup deduplicates repeated requests for the same device behavior
 });
 
 test('vision pending image thumbnails open the shared lightbox', async () => {
-  const source = await readFile(path.join(testDir, '../app/vision/page.tsx'), 'utf8');
+  const pageSource = await readFile(path.join(testDir, '../app/vision/page.tsx'), 'utf8');
+  const stripSource = await readFile(path.join(testDir, '../components/VisionDraftImageStrip.tsx'), 'utf8');
 
+  assert.match(pageSource, /<VisionDraftImageStrip[\s\S]*onPreview=\{setLightboxSrc\}/);
   assert.match(
-    source,
-    /alt={`待发送图片 \$\{idx \+ 1\}`}[^>]*onClick=\{\(\) => setLightboxSrc\(img\)\}/,
+    stripSource,
+    /onClick=\{\(\) => onPreview\(image\.dataUrl\)\}[\s\S]*alt=\{`待发送图片 \$\{number\}`\}/,
   );
 });
 
@@ -1112,14 +1125,18 @@ test('chat message avatars support configured center-cropped square images', asy
   assert.match(visionPage, /<ConversationMessageList[^\n]*webUIConfig=\{webUIConfig\}/);
 });
 
-test('vision welcome screen uses configurable text and icon image', async () => {
+test('text and vision welcome screens use configurable title, icon image, and vision tips', async () => {
+  const textPage = await readFile(path.join(testDir, '../app/page.tsx'), 'utf8');
   const visionPage = await readFile(path.join(testDir, '../app/vision/page.tsx'), 'utf8');
 
-  assert.match(visionPage, /getWebUIVisionWelcomeConfig/);
-  assert.match(visionPage, /welcomeConfig\.title/);
-  assert.match(visionPage, /welcomeConfig\.description/);
-  assert.match(visionPage, /welcomeConfig\.iconImagePath/);
-  assert.match(visionPage, /object-contain/);
+  for (const page of [textPage, visionPage]) {
+    assert.match(page, /getWebUIWelcomeConfig/);
+    assert.match(page, /welcomeConfig\.title/);
+    assert.match(page, /welcomeConfig\.iconImagePath/);
+    assert.match(page, /object-contain/);
+  }
+  assert.match(visionPage, /welcomeConfig\.visionTips/);
+  assert.doesNotMatch(textPage, /welcomeConfig\.visionTips/);
 });
 
 test('child transcript merges orchestration updates into the rendered plan step', () => {
@@ -2423,3 +2440,248 @@ for (const source of ['model_text', 'provider_payload'] as const) {
     assert.equal(continued[0].raw_tool_call, raw);
   });
 }
+
+test('chatStream and agentChatStream reject foreign request_id live SSE payloads', async (t) => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  const encoder = new TextEncoder();
+
+  globalThis.fetch = async () => new Response(new ReadableStream({
+    start(controller) {
+      for (const payload of [
+        { event_sequence: 1, type: 'request_accepted', request_id: 'chat-req-current', session_id: 'chat-s1', status: 'accepted' },
+        { event_sequence: 2, type: 'timeline_event', request_id: 'chat-req-foreign', event: { kind: 'message_delta', source: 'chat', display: 'chat_bubble', text: 'stale-text', partial: true } },
+        { event_sequence: 3, type: 'error', request_id: 'chat-req-foreign', error: 'stale-error' },
+        { event_sequence: 4, type: 'done', request_id: 'chat-req-foreign', session_id: 'chat-s1' },
+        { event_sequence: 5, type: 'timeline_event', request_id: 'chat-req-current', event: { kind: 'message_delta', source: 'chat', display: 'chat_bubble', text: 'fresh-text', partial: true } },
+        { event_sequence: 6, type: 'done', request_id: 'chat-req-current', session_id: 'chat-s1', status: 'completed' },
+      ]) controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
+      controller.close();
+    },
+  }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+
+  const chatEvents: string[] = [];
+  await new LLMClient('/api/backend').chatStream(
+    [{ role: 'user', content: 'hi' }],
+    { request_id: 'chat-req-current', session_id: 'chat-s1' },
+    (content) => chatEvents.push(`chunk:${content}`),
+    () => chatEvents.push('complete'),
+    (error) => chatEvents.push(`error:${error.message}`),
+  );
+  assert.deepEqual(chatEvents, ['chunk:fresh-text', 'complete']);
+
+  globalThis.fetch = async () => new Response(new ReadableStream({
+    start(controller) {
+      for (const payload of [
+        { event_sequence: 1, type: 'request_accepted', request_id: 'agent-req-current', session_id: 'agent-s1', status: 'accepted' },
+        { event_sequence: 2, type: 'content', request_id: 'agent-req-foreign', content: 'stale-content' },
+        { event_sequence: 3, type: 'agent_step', request_id: 'agent-req-foreign', step_type: 'thought', content: 'stale-step' },
+        { event_sequence: 4, type: 'error', request_id: 'agent-req-foreign', error: 'stale-agent-error' },
+        { event_sequence: 5, type: 'done', request_id: 'agent-req-foreign', session_id: 'agent-s1' },
+        { event_sequence: 6, type: 'content', request_id: 'agent-req-current', content: 'fresh-content' },
+        { event_sequence: 7, type: 'done', request_id: 'agent-req-current', session_id: 'agent-s1' },
+      ]) controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
+      controller.close();
+    },
+  }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+
+  const agentEvents: string[] = [];
+  const rawSeqs: number[] = [];
+  await new LLMClient('/api/backend').agentChatStream(
+    { session_id: 'agent-s1', message: 'hi', request_id: 'agent-req-current' },
+    (step) => agentEvents.push(`step:${step.content}`),
+    (content) => agentEvents.push(`content:${content}`),
+    () => agentEvents.push('complete'),
+    (error) => agentEvents.push(`error:${error.message}`),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    (event) => { if (typeof event.event_sequence === 'number') rawSeqs.push(event.event_sequence); },
+  );
+  assert.deepEqual(agentEvents, ['content:fresh-content', 'complete']);
+  assert.deepEqual(rawSeqs, [1, 6, 7]);
+});
+
+test('answerNowStream ignores foreign request_id error payloads while delivering matching errors', async (t) => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  const encoder = new TextEncoder();
+  globalThis.fetch = async () => new Response(new ReadableStream({
+    start(controller) {
+      for (const payload of [
+        { event_sequence: 1, type: 'request_accepted', request_id: 'answer-now-request-0002', session_id: 'session-1' },
+        { event_sequence: 2, type: 'error', request_id: 'prior-request-0001', error: 'foreign error' },
+        { event_sequence: 3, type: 'done', request_id: 'prior-request-0001', session_id: 'session-1' },
+        { event_sequence: 4, type: 'content', request_id: 'answer-now-request-0002', content: 'replacement' },
+        { event_sequence: 5, type: 'done', request_id: 'answer-now-request-0002', session_id: 'session-1' },
+      ]) controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
+      controller.close();
+    },
+  }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+
+  const calls: string[] = [];
+  await new LLMClient('/api/backend').answerNowStream(
+    'session-1',
+    'answer-now-request-0002',
+    (content) => calls.push(`content:${content}`),
+    () => calls.push('complete'),
+    (error) => calls.push(`error:${error.message}`),
+    undefined,
+    undefined,
+    undefined,
+    {
+      onPayloadError: (error) => calls.push(`shared-error:${error.message}`),
+      onDone: () => calls.push('shared-done'),
+    },
+  );
+  assert.deepEqual(calls, ['content:replacement', 'shared-done', 'complete']);
+});
+
+test('sessionHubEvents aborts a stalled recovery stream after configured idle timeout', async (t) => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  const client = new LLMClient('/api/backend');
+  client.setStreamIdleTimeouts({ agent: 0.02, chat: 0.02 });
+
+  let observedSignal: AbortSignal | undefined;
+  globalThis.fetch = async (_url, init) => {
+    observedSignal = init?.signal ?? undefined;
+    return new Response(new ReadableStream({
+      start(controller) {
+        init?.signal?.addEventListener('abort', () => {
+          controller.error(new DOMException('Idle timeout', 'AbortError'));
+        }, { once: true });
+      },
+    }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+  };
+
+  const result = await client.sessionHubEvents('session-stalled', 0, {}, undefined, 'Agent');
+  assert.equal(observedSignal?.aborted, true);
+  assert.equal(result.kind, 'detached');
+  assert.ok(result.error);
+});
+
+test('attachCycle aborts a stalled Cycle stream after configured cycle idle timeout', async (t) => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  const client = new LLMClient('/api/backend');
+  client.setStreamIdleTimeouts({ cycle: 0.02 });
+
+  globalThis.fetch = async () => new Response(new ReadableStream({
+    start() {
+      // Intentionally stall with no events or heartbeats.
+    },
+  }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+
+  const errors: string[] = [];
+  await client.attachCycle('cycle-stalled', 'fp-1', 0, () => undefined, () => undefined, (err) => {
+    errors.push(err.message);
+  });
+  assert.deepEqual(errors, ['Cycle stream idle timeout']);
+});
+
+test('abortChildAgentRun sends expected_dispatch_id and expected_call_id when provided', async (t) => {
+  const client = new LLMClient('/api/backend');
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  let capturedBody: Record<string, unknown> | null = null;
+  globalThis.fetch = async (_url, init) => {
+    capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    return Response.json({ status: 'aborted', child_run_id: 'child-1' });
+  };
+
+  await client.abortChildAgentRun('child-1', {
+    expectedDispatchId: 'dispatch-turn-1',
+    expectedCallId: 'call-turn-1',
+  });
+
+  assert.deepEqual(capturedBody, {
+    child_run_id: 'child-1',
+    expected_dispatch_id: 'dispatch-turn-1',
+    expected_call_id: 'call-turn-1',
+  });
+});
+
+test('child transcript records dispatchId/callId and finalizes partial thoughts on terminal and disconnect', () => {
+  const running = [
+    { type: 'manager_assigned_task', child_name: 'worker', task: 'Turn 1', dispatch_id: 'disp-1', call_id: 'call-1' },
+    { type: 'agent_step', step_type: 'thought', content: 'still thinking', partial: true },
+  ].reduce(applyChildTranscriptEvent, {
+    childName: 'Child agent', turns: [], truncationNotice: null,
+    status: 'connecting' as const, error: null,
+  });
+
+  assert.equal(running.turns[0].dispatchId, 'disp-1');
+  assert.equal(running.turns[0].callId, 'call-1');
+  assert.equal(running.turns[0].steps[0].partial, true);
+
+  for (const terminal of [
+    { type: 'done', final_report: 'finished' },
+    { type: 'error', error: 'boom' },
+    { type: 'aborted', error: 'cancelled' },
+  ]) {
+    const settled = applyChildTranscriptEvent(running, terminal);
+    assert.equal(settled.turns[0].steps[0].partial, false, `partial thought must finalize on ${terminal.type}`);
+  }
+
+  const disconnected = markChildTranscriptDisconnected(running);
+  assert.equal(disconnected.status, 'disconnected');
+  assert.equal(disconnected.turns[0].status, 'disconnected');
+  assert.equal(disconnected.turns[0].steps[0].partial, false);
+  assert.ok(disconnected.error);
+
+  const failed = markChildTranscriptFailed(running, 'Idle timeout aborted stream');
+  assert.equal(failed.status, 'failed');
+  assert.equal(failed.error, 'Idle timeout aborted stream');
+  assert.equal(failed.turns[0].status, 'failed');
+  assert.equal(failed.turns[0].error, 'Idle timeout aborted stream');
+  assert.equal(failed.turns[0].steps[0].partial, false);
+});
+
+test('stateless chatStream and Cycle SSE parser handle CRLF, multiline data, and trailing EOF buffer', async (t) => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  const encoder = new TextEncoder();
+
+  globalThis.fetch = async () => new Response(new ReadableStream({
+    start(controller) {
+      // Split a multi-byte UTF-8 character across chunks, use CRLF and multiline data:, and omit trailing \n\n before EOF.
+      const chineseBytes = encoder.encode('你好');
+      const prefix = encoder.encode('data: {"choices":[{"delta":{"content":"');
+      const middle = new Uint8Array(prefix.length + 2);
+      middle.set(prefix, 0);
+      middle.set(chineseBytes.slice(0, 2), prefix.length);
+      const rest = encoder.encode('"}}]}\r\n\r\ndata: {"choices":[{"delta":\r\ndata: {"content":"世界"}}]}\r\n\r\ndata: [DONE]');
+      const second = new Uint8Array(chineseBytes.length - 2 + rest.length);
+      second.set(chineseBytes.slice(2), 0);
+      second.set(rest, chineseBytes.length - 2);
+      controller.enqueue(middle);
+      controller.enqueue(second);
+      controller.close();
+    },
+  }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+
+  const chunks: string[] = [];
+  let completed = false;
+  await new LLMClient('/api/backend').chatStream(
+    [{ role: 'user', content: 'hi' }],
+    {},
+    (content) => chunks.push(content),
+    () => { completed = true; },
+    (error) => { throw error; },
+  );
+  assert.deepEqual(chunks, ['你好', '世界']);
+  assert.equal(completed, true);
+
+  globalThis.fetch = async () => new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(encoder.encode('data: {"type":"cycle_started",\r\ndata: "event_sequence":1}\r\n\r\ndata: {"type":"cycle_completed","event_sequence":2}'));
+      controller.close();
+    },
+  }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+
+  const cycleEvents: string[] = [];
+  await new LLMClient('/api/backend').attachCycle('cycle-1', 'fp-1', 0, (ev) => cycleEvents.push(ev.type), () => undefined);
+  assert.deepEqual(cycleEvents, ['cycle_started', 'cycle_completed']);
+});

@@ -82,3 +82,30 @@ test("streaming bubbles show the latest line beyond the collapse limit and resto
   assert.equal(renderer.text(body()), 'old line');
   renderer.unmount();
 });
+
+test("CollapsibleBubbleContent skips Array.from when streaming or within limit", () => {
+  const originalArrayFrom = Array.from;
+  let arrayFromCalls = 0;
+  Array.from = ((...args: Parameters<typeof Array.from>) => {
+    arrayFromCalls += 1;
+    return originalArrayFrom(...args);
+  }) as typeof Array.from;
+  try {
+    const renderer = createRenderer(React.createElement(
+      CollapsibleBubbleContent,
+      { content: 'long streaming content exceeding limit', limit: 5, streaming: true },
+      (text: string) => React.createElement('pre', null, text),
+    ));
+    assert.equal(arrayFromCalls, 0, 'streaming content must skip Array.from');
+
+    renderer.update(React.createElement(
+      CollapsibleBubbleContent,
+      { content: 'short', limit: 10, streaming: false },
+      (text: string) => React.createElement('pre', null, text),
+    ));
+    assert.equal(arrayFromCalls, 0, 'content within code-unit limit must skip Array.from');
+    renderer.unmount();
+  } finally {
+    Array.from = originalArrayFrom;
+  }
+});

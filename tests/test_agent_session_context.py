@@ -1471,7 +1471,19 @@ def test_step_stream_rejects_malformed_second_block_before_execution(agent_runne
 
 def test_step_stream_emits_secondary_handoff_without_control_text(agent_runner):
     raw = "<<SWITCH_AGENT>> basic_agent"
-    agent, memory_step = _prepare_protocol_step(agent_runner, raw)
+    agent = agent_runner._build_profile_agent(
+        "coordinator_2", tool_protocol_override="legacy_text"
+    )
+    memory_step = ActionStep(
+        step_number=1,
+        timing=Timing(start_time=0.0, end_time=0.1),
+    )
+    agent.model.generate_stream = MagicMock(return_value=iter(()))
+    agent.model.get_stream_state = MagicMock(
+        return_value={"content": raw, "reasoning": ""}
+    )
+    agent.model.llm_service.get_stream_usage.return_value = None
+    agent.process_tool_calls = MagicMock(return_value=iter(()))
 
     with patch.object(agent, "write_memory_to_messages", return_value=[]):
         outputs = list(agent._step_stream(memory_step))
@@ -4511,3 +4523,422 @@ async def test_run_basic_stream_streams_sse_without_backend_live(agent_runner):
     assert any('"type": "content"' in event for event in events)
     mock_live.assert_not_called()
     assert agent.model.llm_service.discard_stream_usage.call_count == 1
+
+
+@pytest.mark.anyio
+async def test_agent_auto_compact_stop_aborts_without_replacing_memory_and_restores_request_id(
+    agent_runner,
+):
+    from backend.agent.agent_runner import session_request_manager
+    from backend.compact.types import CompactEvent
+    from smolagents.memory import TaskStep
+
+    agent = agent_runner._build_agent("tool_calling")
+    original_steps = [TaskStep(task="keep this history intact", task_images=None)]
+    agent.memory.steps = list(original_steps)
+    session = AgentSession(
+        session_id="compact-abort-session",
+        agent=agent,
+        mode="tool_calling",
+        current_agent_name="basic_agent",
+        active_agent=agent,
+    )
+    agent_runner.sessions.put(session)
+    agent_runner.config.compact.validation_min_summary_chars = 1
+    agent_runner.config.compact.validation_min_summary_prompt_ratio = 0.0
+    agent_runner.config.compact.validation_require_summary_sections = False
+
+    session_request_manager.set(session.session_id, "prior-req-id")
+    seen_during_compact: list[str | None] = []
+    captured_ctor_kwargs: dict = {}
+
+    class ContractOrchestrator:
+        def __init__(self, llm_service, config, prompts, apply_compaction=None, **kwargs):
+            captured_ctor_kwargs.update(kwargs)
+            self._apply = apply_compaction
+            self._is_aborted = kwargs.get("is_aborted")
+            self._on_request_id = kwargs.get("on_request_id")
+
+        async def run_compact(self, req):
+            yield CompactEvent.started("compact-abort-1", trigger=req.trigger, mode=req.mode)
+            if self._on_request_id:
+                self._on_request_id("compact-req-1")
+            try:
+                seen_during_compact.append(session_request_manager.get(session.session_id))
+                # Simulate user clicking Stop mid-flight during auto-compact.
+                agent_runner.abort_session(session.session_id)
+                assert self._is_aborted is not None and self._is_aborted() is True
+                # Even if an orchestrator attempted to invoke apply_compaction after abort,
+                # _apply MUST refuse to replace session memory.
+                if self._apply is not None:
+                    self._apply(req, "compact-abort-1", "<summary>Must not apply</summary>")
+                yield CompactEvent.failed("compact-abort-1", "aborted")
+            finally:
+                if self._on_request_id:
+                    self._on_request_id(None)
+
+    try:
+        with patch("backend.compact.orchestrator.CompactOrchestrator", ContractOrchestrator):
+            events = [
+                ev
+                async for ev in agent_runner._run_compact_then_continue(
+                    session, trigger="auto", next_turn_user_message="next"
+                )
+            ]
+    finally:
+        restored_req = session_request_manager.get(session.session_id)
+        session_request_manager.cleanup(session.session_id)
+
+    assert seen_during_compact == ["compact-req-1"]
+    assert restored_req == "prior-req-id"
+    assert captured_ctor_kwargs["is_aborted"] == session.check_aborted
+    assert callable(captured_ctor_kwargs["on_request_id"])
+    assert session.agent.memory.steps == original_steps
+    assert session.compaction_archive == []
+    payloads = [json.loads(ev[6:]) for ev in events if ev.startswith("data: ")]
+    kinds = [p["event"]["kind"] for p in payloads]
+    assert "compact_failed" in kinds
+    assert "compact_completed" not in kinds
+
+
+@pytest.mark.anyio
+async def test_run_compact_for_session_rejects_child_session(agent_runner):
+    from backend.compact.types import CompactEventKind
+    from smolagents.memory import TaskStep
+
+    agent = agent_runner._build_agent("tool_calling")
+    agent.memory.steps = [TaskStep(task="child work", task_images=None)]
+    child = AgentSession(
+        session_id="child-compact-unsupported",
+        agent=agent,
+        mode="tool_calling",
+        current_agent_name="basic_agent",
+        active_agent=agent,
+        is_child_context=True,
+    )
+    agent_runner.sessions.put(child)
+
+    events = [ev async for ev in agent_runner.run_compact_for_session(child.session_id)]
+    assert len(events) == 1
+    assert events[0].kind == CompactEventKind.FAILED
+    assert events[0].metadata.get("reason") == "child_session_unsupported"
+    assert len(child.agent.memory.steps) == 1
+
+
+@pytest.mark.anyio
+async def test_run_compact_for_session_publishes_boundary_to_event_hub(agent_runner):
+    from backend.compact.types import CompactEvent, CompactEventKind
+    from smolagents.memory import TaskStep
+
+    agent = agent_runner._build_agent("tool_calling")
+    agent.memory.steps = [TaskStep(task="conversation to compact", task_images=None)]
+    session = AgentSession(
+        session_id="manual-compact-hub-session",
+        agent=agent,
+        mode="tool_calling",
+        current_agent_name="basic_agent",
+        active_agent=agent,
+    )
+    agent_runner.sessions.put(session)
+
+    class CompletedOrchestrator:
+        def __init__(self, llm_service, config, prompts, apply_compaction=None, **kwargs):
+            self._apply = apply_compaction
+
+        async def run_compact(self, req):
+            yield CompactEvent.started("sum-hub-1", trigger=req.trigger, mode=req.mode)
+            if self._apply is not None:
+                self._apply(req, "sum-hub-1", "Compacted summary")
+            yield CompactEvent.completed(
+                "sum-hub-1",
+                "Compacted summary",
+                metadata={"trigger": req.trigger, "mode": req.mode},
+            )
+
+    with patch("backend.compact.orchestrator.CompactOrchestrator", CompletedOrchestrator):
+        events = [
+            ev
+            async for ev in agent_runner.run_compact_for_session(
+                session.session_id, mode="agent", trigger="manual"
+            )
+        ]
+
+    assert any(ev.kind == CompactEventKind.COMPLETED for ev in events)
+    assert session.event_hub.has_active_producer is False
+    replayed = [record.payload async for record in session.event_hub.subscribe(0)]
+    assert [p["type"] for p in replayed] == ["timeline_event", "timeline_event"]
+    assert [p["event"]["kind"] for p in replayed] == ["compact_started", "compact_completed"]
+    assert replayed[0]["event"]["trigger"] == "manual"
+    assert replayed[0]["event"]["mode"] == "agent"
+    assert replayed[1]["event"]["trigger"] == "manual"
+    assert replayed[1]["event"]["mode"] == "agent"
+    assert replayed[1]["event"]["text"] == "Compacted summary"
+
+
+def test_compact_event_to_sse_flattens_top_level_metadata():
+    from backend.compact.types import CompactEvent
+
+    ev = CompactEvent.completed(
+        "sum-flat-1",
+        "summary text",
+        metadata={
+            "trigger": "auto",
+            "mode": "agent",
+            "original_tokens": 12000,
+            "threshold": 10000,
+            "strategy": "cache_first_tail",
+        },
+    )
+    sse = AgentRunner._compact_event_to_sse(ev)
+    payload = json.loads(sse[6:])
+    assert payload["type"] == "timeline_event"
+    event = payload["event"]
+    assert event["trigger"] == "auto"
+    assert event["mode"] == "agent"
+    assert event["original_tokens"] == 12000
+    assert event["threshold"] == 10000
+    assert event["strategy"] == "cache_first_tail"
+
+
+def test_compact_and_release_clear_computer_use_history_omission_stage_and_auto_check_non_mutating(
+    agent_runner,
+):
+    from smolagents.memory import TaskStep
+
+    agent = agent_runner._build_agent("tool_calling")
+    agent.memory.steps = [TaskStep(task="step 1", task_images=None)]
+    session = AgentSession(
+        session_id="cu-stage-clear-session",
+        agent=agent,
+        mode="tool_calling",
+        current_agent_name="basic_agent",
+        active_agent=agent,
+    )
+    session.computer_use_history_omission_stage = object()
+
+    agent_runner._replace_agent_memory(session, "summary", "sum-cu-1")
+    assert session.computer_use_history_omission_stage is None
+
+    session.computer_use_history_omission_stage = object()
+    AgentRunner._release_session_resources(session, set(), release_hub=False)
+    assert session.computer_use_history_omission_stage is None
+
+    # Verify _should_auto_compact_session passes non-mutating write_memory_to_messages flags.
+    agent_runner.compact_orchestrator = object()
+    agent_runner.config.compact.enabled = True
+    agent_runner.config.compact.auto_trigger = True
+    observed_kwargs = {}
+    original_write = agent.write_memory_to_messages
+
+    def spy_write(
+        summary_mode=False,
+        *,
+        computer_use_history_stage="SENTINEL",
+        consume_tool_images=True,
+        committed_results_only=False,
+        task_projection=None,
+    ):
+        observed_kwargs["computer_use_history_stage"] = computer_use_history_stage
+        observed_kwargs["consume_tool_images"] = consume_tool_images
+        observed_kwargs["committed_results_only"] = committed_results_only
+        return original_write(
+            summary_mode=summary_mode,
+            computer_use_history_stage=computer_use_history_stage,
+            consume_tool_images=consume_tool_images,
+            committed_results_only=committed_results_only,
+            task_projection=task_projection,
+        )
+
+    agent.write_memory_to_messages = spy_write
+    agent_runner._should_auto_compact_session(session)
+    assert observed_kwargs == {
+        "computer_use_history_stage": None,
+        "consume_tool_images": False,
+        "committed_results_only": True,
+    }
+
+
+@pytest.mark.anyio
+async def test_agent_auto_compact_stop_cancels_real_compact_orchestrator_in_flight(
+    agent_runner,
+):
+    from backend.agent.agent_runner import session_request_manager
+    from smolagents.memory import TaskStep
+
+    agent = agent_runner._build_agent("tool_calling")
+    original_steps = [TaskStep(task="real compact abort history", task_images=None)]
+    agent.memory.steps = list(original_steps)
+    session = AgentSession(
+        session_id="real-compact-abort-session",
+        agent=agent,
+        mode="tool_calling",
+        current_agent_name="basic_agent",
+        active_agent=agent,
+    )
+    agent_runner.sessions.put(session)
+    agent_runner.config.compact.validation_min_summary_chars = 1
+    agent_runner.config.compact.validation_min_summary_prompt_ratio = 0.0
+    agent_runner.config.compact.validation_require_summary_sections = False
+
+    observed_req_ids: list[str | None] = []
+    yielded_after_abort = False
+
+    async def slow_stream(**kwargs):
+        nonlocal yielded_after_abort
+        observed_req_ids.append(session_request_manager.get(session.session_id))
+        yield {"content": "<summary>partial "}
+        agent_runner.abort_session(session.session_id)
+        yield {"content": "should stop</summary>"}
+        yielded_after_abort = True
+
+    agent_runner.llm_service.chat_stream_async = slow_stream
+    events = [
+        ev
+        async for ev in agent_runner._run_compact_then_continue(
+            session, trigger="auto", next_turn_user_message="next"
+        )
+    ]
+
+    assert observed_req_ids and observed_req_ids[0] is not None
+    assert session_request_manager.get(session.session_id) is None
+    assert yielded_after_abort is False
+    assert session.agent.memory.steps == original_steps
+    payloads = [json.loads(ev[6:]) for ev in events if ev.startswith("data: ")]
+    assert payloads[-1]["event"]["kind"] == "compact_failed"
+    assert payloads[-1]["event"]["metadata"]["reason"] == "aborted"
+
+
+@pytest.mark.anyio
+async def test_manual_compact_succeeds_after_stop_cancels_auto_or_manual_compact(
+    agent_runner,
+):
+    from backend.compact.types import CompactEventKind
+    from smolagents.memory import TaskStep
+
+    agent = agent_runner._build_agent("tool_calling")
+    agent.memory.steps = [TaskStep(task="initial conversation", task_images=None)]
+    session = AgentSession(
+        session_id="manual-after-stop-compact",
+        agent=agent,
+        mode="tool_calling",
+        current_agent_name="basic_agent",
+        active_agent=agent,
+    )
+    agent_runner.sessions.put(session)
+    agent_runner.config.compact.validation_min_summary_chars = 1
+    agent_runner.config.compact.validation_min_summary_prompt_ratio = 0.0
+    agent_runner.config.compact.validation_require_summary_sections = False
+
+    # (a) Stop during auto-compact leaves session.aborted == True for the outer caller;
+    # a subsequent manual /compact on the idle session must clear stale abort and succeed.
+    async def abort_mid_stream(**kwargs):
+        yield {"content": "<summary>half"}
+        agent_runner.abort_session(session.session_id)
+        yield {"content": "way</summary>"}
+
+    agent_runner.llm_service.chat_stream_async = abort_mid_stream
+    auto_events = [
+        ev
+        async for ev in agent_runner._run_compact_then_continue(
+            session, trigger="auto", next_turn_user_message="next"
+        )
+    ]
+    assert json.loads(auto_events[-1][6:])["event"]["kind"] == "compact_failed"
+    assert session.check_aborted() is True
+    assert len(session.agent.memory.steps) == 1
+
+    async def ok_stream(**kwargs):
+        yield {"content": "<summary>Recovered manual summary 1</summary>"}
+
+    agent_runner.llm_service.chat_stream_async = ok_stream
+    manual_after_auto = [
+        ev
+        async for ev in agent_runner.run_compact_for_session(
+            session.session_id, mode="agent", trigger="manual"
+        )
+    ]
+    assert any(ev.kind == CompactEventKind.COMPLETED for ev in manual_after_auto)
+    assert session.check_aborted() is False
+    assert "Recovered manual summary 1" in session.agent.memory.steps[0].task
+
+    # (b) Stop during manual /compact aborts cleanly, clears abort in finally,
+    # leaves memory untouched, and allows a subsequent manual /compact to succeed.
+    prev_task = session.agent.memory.steps[0].task
+    agent_runner.llm_service.chat_stream_async = abort_mid_stream
+    aborted_manual = [
+        ev
+        async for ev in agent_runner.run_compact_for_session(
+            session.session_id, mode="agent", trigger="manual"
+        )
+    ]
+    assert aborted_manual[-1].kind == CompactEventKind.FAILED
+    assert aborted_manual[-1].metadata.get("reason") == "aborted"
+    assert session.check_aborted() is False
+    assert session.agent.memory.steps[0].task == prev_task
+
+    async def ok_stream_2(**kwargs):
+        yield {"content": "<summary>Recovered manual summary 2</summary>"}
+
+    agent_runner.llm_service.chat_stream_async = ok_stream_2
+    manual_after_manual = [
+        ev
+        async for ev in agent_runner.run_compact_for_session(
+            session.session_id, mode="agent", trigger="manual"
+        )
+    ]
+    assert any(ev.kind == CompactEventKind.COMPLETED for ev in manual_after_manual)
+    assert "Recovered manual summary 2" in session.agent.memory.steps[0].task
+
+
+@pytest.mark.anyio
+async def test_compact_on_request_id_recheck_aborts_registered_request_on_concurrent_stop(
+    agent_runner,
+):
+    from backend.agent.agent_runner import session_request_manager
+    from backend.compact.types import CompactEvent
+    from smolagents.memory import TaskStep
+
+    agent = agent_runner._build_agent("tool_calling")
+    agent.memory.steps = [TaskStep(task="race test history", task_images=None)]
+    session = AgentSession(
+        session_id="compact-on-rid-race-session",
+        agent=agent,
+        mode="tool_calling",
+        current_agent_name="basic_agent",
+        active_agent=agent,
+    )
+    agent_runner.sessions.put(session)
+    agent_runner.llm_service.active_backend = "sglang"
+    agent_runner.llm_service.sglang_api_url = "http://127.0.0.1:30000"
+
+    class RacingOrchestrator:
+        def __init__(self, llm_service, config, prompts, apply_compaction=None, **kwargs):
+            self._on_request_id = kwargs["on_request_id"]
+
+        async def run_compact(self, req):
+            yield CompactEvent.started("compact-race-123", trigger=req.trigger, mode=req.mode)
+            # Simulate Stop arriving immediately before on_request_id registers the compact ID.
+            agent_runner.abort_session(session.session_id)
+            self._on_request_id("compact-race-123")
+            try:
+                yield CompactEvent.failed("compact-race-123", "aborted")
+            finally:
+                self._on_request_id(None)
+
+    with patch("backend.compact.orchestrator.CompactOrchestrator", RacingOrchestrator), patch(
+        "backend.llm_service.abort_request_by_id"
+    ) as mock_abort_by_id:
+        events = [
+            ev
+            async for ev in agent_runner._run_compact_then_continue(
+                session, trigger="auto", next_turn_user_message="next"
+            )
+        ]
+
+    mock_abort_by_id.assert_called_once_with(
+        "compact-race-123",
+        sglang_url="http://127.0.0.1:30000",
+        fallback_to_abort_all=False,
+    )
+    assert session_request_manager.get(session.session_id) is None
+    assert json.loads(events[-1][6:])["event"]["kind"] == "compact_failed"

@@ -89,3 +89,29 @@ def test_validate_accepts_required_sections():
     result = validate_compact_summary(VALID_SUMMARY, prompt_chars=1000, config=_cfg())
     assert result.ok is True
     assert result.reason is None
+
+
+def test_validate_accepts_title_case_required_sections():
+    title_case_summary = (
+        VALID_SUMMARY
+        .replace("Errors and fixes", "Errors and Fixes")
+        .replace("All user messages", "All User Messages")
+    )
+    result = validate_compact_summary(title_case_summary, prompt_chars=1000, config=_cfg())
+    assert result.ok is True
+    assert result.reason is None
+
+
+@pytest.mark.parametrize(
+    "marker_output",
+    [
+        "<tool_call>\n<function=read_file>\n<parameter=path>a.py</parameter>\n</function>\n</tool_call>",
+        "Leaked closing </tool_call> tag",
+        "Leaked native <function=grep> call",
+        "Leaked closing </function> tag",
+    ],
+)
+def test_validate_rejects_qwen35_native_xml_tool_markers(marker_output):
+    result = validate_compact_summary(marker_output, prompt_chars=1000, config=_cfg())
+    assert result.ok is False
+    assert result.reason == "routing_or_tool_output"

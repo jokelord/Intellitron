@@ -42,13 +42,13 @@ def perfect_replace(whole_lines, part_lines, replace_lines):
 def perfect_or_whitespace(whole_lines, part_lines, replace_lines):
     """依次尝试精确匹配和空白归一化匹配"""
     res = perfect_replace(whole_lines, part_lines, replace_lines)
-    if res:
+    if res is not None:
         return res
 
     res = replace_part_with_missing_leading_whitespace(
         whole_lines, part_lines, replace_lines
     )
-    if res:
+    if res is not None:
         return res
 
 
@@ -205,7 +205,7 @@ def replace_most_similar_chunk(whole, part, replace):
 
     # 策略 1: 精确匹配 + 空白归一化
     res = perfect_or_whitespace(whole_lines, part_lines, replace_lines)
-    if res:
+    if res is not None:
         return res
 
     # 策略 2: 跳过 LLM 偶尔添加的首行空行
@@ -214,20 +214,20 @@ def replace_most_similar_chunk(whole, part, replace):
         res = perfect_or_whitespace(
             whole_lines, skip_blank_line_part_lines, replace_lines
         )
-        if res:
+        if res is not None:
             return res
 
     # 策略 3: 处理 ... 省略行
     try:
         res = try_dotdotdots(whole, part, replace)
-        if res:
+        if res is not None:
             return res
     except ValueError:
         pass
 
     # 策略 4: 模糊匹配
     res = replace_closest_edit_distance(whole_lines, part, part_lines, replace_lines)
-    if res:
+    if res is not None:
         return res
 
     return None

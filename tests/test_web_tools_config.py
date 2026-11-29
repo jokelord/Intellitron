@@ -288,6 +288,7 @@ class TestParseWebToolsConfig:
         assert searxng["timeout"] > 0
         assert searxng["format"] == "json"
         assert web_tools["fetch_proxy"] is None
+        assert web_tools["allow_private_network_fetch"] is False
         assert web_tools["fetch_transport"] == "curl"
         assert web_tools["fetch_fallback_transport"] == "crawl4ai"
         assert web_tools["fetch_content_fallback"] == "searxng_snippet"

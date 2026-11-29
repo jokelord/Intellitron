@@ -4,7 +4,7 @@ from __future__ import annotations
 import uuid
 from dataclasses import replace
 from smolagents import Tool
-from backend.mcp.contracts import MCPInvocationBinding, thaw
+from backend.mcp.contracts import MCPInvocationBinding, MCPToolInvocationResult, thaw
 from backend.mcp.config import MCPDisclosureConfig
 from backend.mcp.catalog import validate_instance
 from backend.mcp.disclosure import (
@@ -206,6 +206,71 @@ class MCPReadTool(MCPGatewayTool):
             return disclosure_failure('mcp_protocol_error', str(exc))
 
 
+def _bound_call_result(
+    result: MCPToolInvocationResult, max_observation_bytes: int
+) -> MCPToolInvocationResult:
+    """Enforce max_observation_bytes on call_mcp_tool observations without losing status metadata."""
+    budget = max(1, int(max_observation_bytes))
+    raw_observation = result.observation
+    original_bytes = len(raw_observation.encode('utf-8'))
+    if original_bytes <= budget:
+        return result
+
+    suffix = ' ... [truncated to max_observation_bytes]'
+    metadata = {
+        'truncated': True,
+        'original_bytes': original_bytes,
+        'max_observation_bytes': budget,
+    }
+
+    def _build(preview_text: str | None) -> MCPToolInvocationResult:
+        content = (
+            ({'type': 'text', 'text': preview_text},)
+            if preview_text is not None
+            else ()
+        )
+        return MCPToolInvocationResult(
+            status=result.status,
+            content=content,
+            structured_content=metadata,
+            is_error=result.is_error,
+            error_code=result.error_code,
+            error=result.error,
+            server_name=result.server_name,
+            tool_name=result.tool_name,
+        )
+
+    # Check if metadata + empty text block fits; if so, binary-search the longest
+    # UTF-8-safe prefix of raw_observation that fits within budget.
+    if len(_build(suffix).observation.encode('utf-8')) <= budget:
+        low, high = 0, min(len(raw_observation), budget)
+        best = suffix
+        while low <= high:
+            mid = (low + high) // 2
+            candidate_text = raw_observation[:mid] + suffix
+            if len(_build(candidate_text).observation.encode('utf-8')) <= budget:
+                best = candidate_text
+                low = mid + 1
+            else:
+                high = mid - 1
+        return _build(best)
+
+    minimal = _build(None)
+    if len(minimal.observation.encode('utf-8')) <= budget:
+        return minimal
+
+    return MCPToolInvocationResult(
+        status=result.status,
+        content=(),
+        structured_content={'truncated': True},
+        is_error=result.is_error,
+        error_code=result.error_code,
+        error=None,
+        server_name=result.server_name,
+        tool_name=result.tool_name,
+    )
+
+
 class MCPCallTool(MCPGatewayTool):
     name = 'call_mcp_tool'
     description = GATEWAY_SCHEMAS[2]['function']['description']
@@ -237,7 +302,10 @@ class MCPCallTool(MCPGatewayTool):
                                            scope, call_id, server, grant.catalog_revision,
                                            capability, uuid.uuid4().hex)
             result = self._runtime.invoke(binding, name, arguments)
-            return replace(result, server_name=server, tool_name=name)
+            return _bound_call_result(
+                replace(result, server_name=server, tool_name=name),
+                self._disclosure.max_observation_bytes,
+            )
         except MCPDisclosureError as exc:
             return disclosure_failure(exc.code, str(exc), server=server, name=name)
 

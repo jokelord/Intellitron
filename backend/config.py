@@ -323,9 +323,9 @@ class WebUIConfig:
     page_header: dict[str, object] = field(
         default_factory=lambda: {
             "display": False,
-            "text_title": "LLM-Test",
-            "vision_title": "LLM-Test 视觉模式",
-            "subtitle": "NVIDIA Jetson Thor",
+            "text_title": "",
+            "vision_title": "",
+            "subtitle": "",
         }
     )
     message_avatar: dict[str, object] = field(
@@ -335,11 +335,28 @@ class WebUIConfig:
             "size_px": 32,
         }
     )
-    vision_welcome: dict[str, str] = field(
+    welcome: dict[str, str] = field(
         default_factory=lambda: {
-            "title": "欢迎使用视觉聊天",
-            "description": "上传图片或使用摄像头拍照，询问关于图片的问题。",
+            "title": "",
+            "vision_tips": "",
             "icon_image_path": "",
+        }
+    )
+    message_bubble: dict[str, str] = field(
+        default_factory=lambda: {
+            "user_background_color": "#3b82f6",
+            "user_text_color": "#ffffff",
+        }
+    )
+    component_titles: dict[str, str] = field(
+        default_factory=lambda: {
+            "thought": "",
+            "tool_call": "",
+            "observation": "",
+            "orchestration": "",
+            "thinking_chain": "",
+            "reasoning_collapsed": "",
+            "reasoning_expanded": "",
         }
     )
     effects: dict[str, dict[str, object]] = field(
@@ -523,6 +540,8 @@ class WebToolsConfig:
     # Optional proxy for direct webpage/Wikipedia fetches. SearXNG has its own
     # container-side outgoing proxy configuration and is always contacted directly.
     fetch_proxy: Optional[str] = None
+    # SSRF guard: block loopback/private/link-local/CGNAT fetch targets by default.
+    allow_private_network_fetch: bool = False
 
     # SearXNG provider settings
     searxng_base_url: str = "http://127.0.0.1:8080"
@@ -1409,6 +1428,13 @@ class ConfigLoader:
         normalized = str(value).strip()
         return normalized or default
 
+    @staticmethod
+    def _coerce_optional_text(value) -> str:
+        """Coerce an optional display-text value; None or blank yields ''."""
+        if value is None:
+            return ""
+        return str(value).strip()
+
     def _get_str_list(
         self, section: str, key: str, default: Optional[List[str]] = None
     ) -> List[str]:
@@ -1751,7 +1777,19 @@ class ConfigLoader:
         mermaid = components.get("mermaid") or {}
         page_header = components.get("page_header") or {}
         message_avatar = components.get("message_avatar") or {}
-        vision_welcome = components.get("vision_welcome") or {}
+        welcome_raw = components.get("welcome")
+        legacy_welcome_raw = components.get("vision_welcome")
+        welcome = (
+            welcome_raw
+            if isinstance(welcome_raw, dict)
+            else (legacy_welcome_raw if isinstance(legacy_welcome_raw, dict) else {})
+        )
+        message_bubble_raw = components.get("message_bubble")
+        message_bubble = message_bubble_raw if isinstance(message_bubble_raw, dict) else {}
+        component_titles_raw = components.get("component_titles")
+        component_titles = (
+            component_titles_raw if isinstance(component_titles_raw, dict) else {}
+        )
 
         default_config = WebUIConfig()
         parsed_content = WebUIContentConfig(
@@ -1788,9 +1826,9 @@ class ConfigLoader:
         page_header_defaults = default_config.page_header
         parsed_page_header = {
             "display": self._coerce_bool(page_header.get("display"), page_header_defaults["display"]),
-            "text_title": self._coerce_str(page_header.get("text_title"), page_header_defaults["text_title"]),
-            "vision_title": self._coerce_str(page_header.get("vision_title"), page_header_defaults["vision_title"]),
-            "subtitle": self._coerce_str(page_header.get("subtitle"), page_header_defaults["subtitle"]),
+            "text_title": self._coerce_optional_text(page_header.get("text_title")),
+            "vision_title": self._coerce_optional_text(page_header.get("vision_title")),
+            "subtitle": self._coerce_optional_text(page_header.get("subtitle")),
         }
 
         message_avatar_defaults = default_config.message_avatar
@@ -1809,17 +1847,36 @@ class ConfigLoader:
             ),
         }
 
-        vision_welcome_defaults = default_config.vision_welcome
-        parsed_vision_welcome = {
-            "title": self._coerce_str(vision_welcome.get("title"), vision_welcome_defaults["title"]),
-            "description": self._coerce_str(
-                vision_welcome.get("description"),
-                vision_welcome_defaults["description"],
-            ),
+        welcome_defaults = default_config.welcome
+        vision_tips_raw = (
+            welcome.get("vision_tips")
+            if "vision_tips" in welcome
+            else welcome.get("description")
+        )
+        parsed_welcome = {
+            "title": self._coerce_optional_text(welcome.get("title")),
+            "vision_tips": self._coerce_optional_text(vision_tips_raw),
             "icon_image_path": self._coerce_str(
-                vision_welcome.get("icon_image_path"),
-                vision_welcome_defaults["icon_image_path"],
+                welcome.get("icon_image_path"),
+                welcome_defaults["icon_image_path"],
             ),
+        }
+
+        message_bubble_defaults = default_config.message_bubble
+        parsed_message_bubble = {
+            "user_background_color": self._coerce_str(
+                message_bubble.get("user_background_color"),
+                message_bubble_defaults["user_background_color"],
+            ),
+            "user_text_color": self._coerce_str(
+                message_bubble.get("user_text_color"),
+                message_bubble_defaults["user_text_color"],
+            ),
+        }
+
+        parsed_component_titles = {
+            key: self._coerce_optional_text(component_titles.get(key))
+            for key in default_config.component_titles
         }
 
         effects = web_ui.get("effects") or {}
@@ -1906,7 +1963,9 @@ class ConfigLoader:
             mermaid=parsed_mermaid,
             page_header=parsed_page_header,
             message_avatar=parsed_message_avatar,
-            vision_welcome=parsed_vision_welcome,
+            welcome=parsed_welcome,
+            message_bubble=parsed_message_bubble,
+            component_titles=parsed_component_titles,
             effects=parsed_effects,
             agent_steps=parsed_agent_steps,
             message_templates=parsed_message_templates,
@@ -2395,6 +2454,12 @@ class ConfigLoader:
             provider=provider,
             enable_wikipedia=self._get_bool("web_tools", "enable_wikipedia", True),
             fetch_proxy=self._get("web_tools", "fetch_proxy", None),
+            allow_private_network_fetch=(
+                False
+                if self._get_bool("web_tools", "allow_private_network_fetch", False)
+                is None
+                else self._get_bool("web_tools", "allow_private_network_fetch", False)
+            ),
             searxng_base_url=self._coerce_str(
                 searxng.get("base_url"), "http://127.0.0.1:8080"
             ),

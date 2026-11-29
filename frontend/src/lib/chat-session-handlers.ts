@@ -19,6 +19,7 @@ export interface ChatSessionHandlersOptions {
 
 export interface ChatSessionHandlers {
   onPayload(payload: SessionHubPayload): void | Promise<void>;
+  onDetached(): void;
   getMessages(): readonly Message[];
 }
 
@@ -106,7 +107,7 @@ export function createChatSessionHandlers(
   options: ChatSessionHandlersOptions = {},
 ): ChatSessionHandlers {
   let messages = [...(options.initialMessages ?? [])];
-  const appliedSequences = new Set<number>();
+  let lastAppliedSequence = 0;
   const now = options.now ?? (() => new Date());
   const defaultReasoningCollapsed = options.defaultReasoningCollapsed ?? true;
   let activeAssistantId: string | undefined;
@@ -226,29 +227,77 @@ export function createChatSessionHandlers(
     )));
   };
 
-  const onDone = () => {
-    if (!activeAssistantId) return;
+  const finalizeActiveAssistant = () => {
+    const hasTarget = messages.some((message) => (
+      message.role === 'assistant' && (message.id === activeAssistantId || message.isStreaming)
+    ));
+    if (!hasTarget) {
+      activeAssistantId = undefined;
+      return;
+    }
     publish(messages.map((message) => (
-      message.id === activeAssistantId && message.role === 'assistant'
+      message.role === 'assistant' && (message.id === activeAssistantId || message.isStreaming)
         ? {
             ...finalizeAssistantReasoning(message, { defaultReasoningCollapsed }),
             isStreaming: false,
           }
         : message
     )));
+    activeAssistantId = undefined;
+  };
+
+  const onPayloadError = (payload: SessionHubPayload) => {
+    const errorMessage = typeof payload.error === 'string' && payload.error.length > 0
+      ? payload.error
+      : typeof payload.content === 'string' && payload.content.length > 0
+        ? payload.content
+        : 'Unknown error';
+    if (activeAssistantId) {
+      publish(messages.map((message) => {
+        if (message.id !== activeAssistantId || message.role !== 'assistant') return message;
+        const finalized = finalizeAssistantReasoning(message, { defaultReasoningCollapsed });
+        const content = typeof finalized.content === 'string' ? finalized.content : '';
+        return {
+          ...finalized,
+          isStreaming: false,
+          content: content.trim().length > 0
+            ? `${content}\n\n[流式中断: ${errorMessage}]`
+            : `抱歉，发生了错误: ${errorMessage}`,
+        };
+      }));
+      activeAssistantId = undefined;
+      return;
+    }
+    publish([...messages, {
+      id: `chat-error-${payload.event_sequence}`,
+      role: 'assistant',
+      timestamp: now(),
+      isStreaming: false,
+      ...createAssistantReasoningState({ defaultReasoningCollapsed }),
+      content: `抱歉，发生了错误: ${errorMessage}`,
+    }]);
+  };
+
+  const onDone = () => {
+    finalizeActiveAssistant();
   };
 
   return {
     async onPayload(payload) {
-      if (appliedSequences.has(payload.event_sequence)) return;
+      if (payload.event_sequence <= lastAppliedSequence) return;
       if (payload.type === 'timeline_event'
         && typeof payload.event === 'object'
         && payload.event !== null) {
         onTimelineEvent(payload.event as TimelineEvent);
+      } else if (payload.type === 'error') {
+        onPayloadError(payload);
       } else if (payload.type === 'done') {
         onDone();
       }
-      appliedSequences.add(payload.event_sequence);
+      lastAppliedSequence = payload.event_sequence;
+    },
+    onDetached() {
+      finalizeActiveAssistant();
     },
     getMessages: () => messages,
   };

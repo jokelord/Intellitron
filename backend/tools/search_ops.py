@@ -28,6 +28,15 @@ class SearchSettings:
     grep_default_head_limit: int
     grep_max_head_limit: int
     grep_max_columns: int
+    max_file_bytes: int = 16_777_216
+
+
+_MAX_GLOB_EXPANSIONS = 256
+_DEFAULT_MAX_SEARCH_FILE_BYTES = 16_777_216
+
+
+class _GlobExpansionLimitError(ValueError):
+    """Raised when brace or globstar expansion exceeds the safe pattern cap."""
 
 
 _DEFAULT_EXCLUDE_GLOBS = (
@@ -82,10 +91,12 @@ def _get_search_settings(
     if capability is not None:
         bound = require_capability(capability, "search")
         whitelist_roots = _normalize_paths(bound.search_roots)
+        raw_max_file_bytes = bound.max_file_bytes
     else:
         whitelist_roots = _normalize_paths(
             getattr(agent_cfg, "search_whitelist_paths", None) or []
         )
+        raw_max_file_bytes = getattr(agent_cfg, "max_file_bytes", None)
     exclude_globs = tuple(
         str(item).strip()
         for item in (getattr(agent_cfg, "search_exclude_globs", None) or [])
@@ -112,6 +123,9 @@ def _get_search_settings(
         ),
         grep_max_columns=_coerce_positive_int(
             getattr(agent_cfg, "grep_max_columns", None), 400
+        ),
+        max_file_bytes=_coerce_positive_int(
+            raw_max_file_bytes, _DEFAULT_MAX_SEARCH_FILE_BYTES
         ),
     )
 
@@ -206,20 +220,36 @@ def _normalize_offset(offset: int) -> int:
         return 0
 
 
-def _expand_braces(pattern: str) -> list[str]:
-    match = re.search(r"\{([^{}]+)\}", pattern)
-    if not match:
-        return [pattern]
+def _expand_braces(
+    pattern: str, *, max_expansions: int = _MAX_GLOB_EXPANSIONS
+) -> list[str]:
+    queue = [pattern]
     expanded: list[str] = []
-    prefix = pattern[: match.start()]
-    suffix = pattern[match.end() :]
-    for part in match.group(1).split(","):
-        for candidate in _expand_braces(prefix + part.strip() + suffix):
-            expanded.append(candidate)
+    while queue:
+        current = queue.pop(0)
+        match = re.search(r"\{([^{}]+)\}", current)
+        if not match:
+            expanded.append(current)
+            if len(expanded) > max_expansions:
+                raise _GlobExpansionLimitError(
+                    f"错误: glob 模式展开数量超过上限（{max_expansions}），请简化大括号或通配符。"
+                )
+            continue
+        prefix = current[: match.start()]
+        suffix = current[match.end() :]
+        parts = match.group(1).split(",")
+        if len(expanded) + len(queue) + len(parts) > max_expansions:
+            raise _GlobExpansionLimitError(
+                f"错误: glob 模式展开数量超过上限（{max_expansions}），请简化大括号或通配符。"
+            )
+        for part in parts:
+            queue.append(prefix + part.strip() + suffix)
     return expanded
 
 
-def _expand_globstar_zero_depth(pattern: str) -> list[str]:
+def _expand_globstar_zero_depth(
+    pattern: str, *, max_expansions: int = _MAX_GLOB_EXPANSIONS
+) -> list[str]:
     variants = [pattern]
     while True:
         expanded = False
@@ -231,6 +261,10 @@ def _expand_globstar_zero_depth(pattern: str) -> list[str]:
                 expanded = True
             else:
                 next_variants.append(variant)
+            if len(next_variants) > max_expansions:
+                raise _GlobExpansionLimitError(
+                    f"错误: glob 模式展开数量超过上限（{max_expansions}），请减少连续的 `**/` 段。"
+                )
         variants = next_variants
         if not expanded:
             break
@@ -264,20 +298,36 @@ def _split_glob_parts(argument: str | None) -> tuple[str, ...]:
 
     expanded: list[str] = []
     for part in parts:
-        for candidate in _expand_braces(part):
+        remaining = _MAX_GLOB_EXPANSIONS - len(expanded)
+        if remaining <= 0:
+            raise _GlobExpansionLimitError(
+                f"错误: glob 模式展开数量超过上限（{_MAX_GLOB_EXPANSIONS}），请简化模式。"
+            )
+        for candidate in _expand_braces(part, max_expansions=remaining):
             if candidate:
                 expanded.append(candidate)
+                if len(expanded) > _MAX_GLOB_EXPANSIONS:
+                    raise _GlobExpansionLimitError(
+                        f"错误: glob 模式展开数量超过上限（{_MAX_GLOB_EXPANSIONS}），请简化模式。"
+                    )
     return tuple(dict.fromkeys(expanded))
 
 
 def _split_glob_argument(argument: str | None) -> tuple[str, ...]:
     expanded: list[str] = []
     for part in _split_glob_parts(argument):
-        expanded.extend(
-            glob_candidate
-            for glob_candidate in _expand_globstar_zero_depth(part)
-            if glob_candidate
-        )
+        remaining = _MAX_GLOB_EXPANSIONS - len(expanded)
+        if remaining <= 0:
+            raise _GlobExpansionLimitError(
+                f"错误: glob 模式展开数量超过上限（{_MAX_GLOB_EXPANSIONS}），请简化模式。"
+            )
+        for glob_candidate in _expand_globstar_zero_depth(part, max_expansions=remaining):
+            if glob_candidate:
+                expanded.append(glob_candidate)
+                if len(expanded) > _MAX_GLOB_EXPANSIONS:
+                    raise _GlobExpansionLimitError(
+                        f"错误: glob 模式展开数量超过上限（{_MAX_GLOB_EXPANSIONS}），请简化模式。"
+                    )
     return tuple(dict.fromkeys(expanded))
 
 
@@ -330,7 +380,14 @@ def _is_probably_binary(file_path: Path) -> bool:
         return True
 
 
-def _read_text(file_path: Path) -> str | None:
+def _read_text(file_path: Path, *, max_file_bytes: int | None = None) -> str | None:
+    if max_file_bytes is not None:
+        try:
+            st = file_path.lstat()
+            if not stat.S_ISREG(st.st_mode) or st.st_size > max_file_bytes:
+                return None
+        except OSError:
+            return None
     if _is_probably_binary(file_path):
         return None
     try:
@@ -348,7 +405,10 @@ def _read_text(file_path: Path) -> str | None:
             errors="replace",
             closefd=True,
         ) as handle:
-            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            st = os.fstat(handle.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            if max_file_bytes is not None and st.st_size > max_file_bytes:
                 return None
             return handle.read()
     except OSError:
@@ -514,6 +574,7 @@ def _discover_matches_with_ripgrep(
     multiline: bool,
     timeout_seconds: int,
     check_abort: Callable[[], bool] | None = None,
+    max_file_bytes: int | None = None,
 ) -> tuple[list[Path] | None, str | None]:
     if not _has_ripgrep():
         return None, None
@@ -526,6 +587,8 @@ def _discover_matches_with_ripgrep(
             "--hidden",
             "--no-ignore-vcs",
         ]
+        if max_file_bytes is not None and max_file_bytes > 0:
+            command.extend(["--max-filesize", str(max_file_bytes)])
         if case_insensitive:
             command.append("-i")
         if multiline:
@@ -584,6 +647,7 @@ def _discover_matches_with_python(
     case_insensitive: bool,
     multiline: bool,
     check_abort: Callable[[], bool] | None = None,
+    max_file_bytes: int | None = None,
 ) -> tuple[list[Path] | None, str | None]:
     try:
         regex = _compile_regex(pattern, case_insensitive, multiline)
@@ -603,7 +667,7 @@ def _discover_matches_with_python(
                 return None, "错误: 搜索已被用户中止"
             if include_patterns and not _matches_glob_patterns(relative_path, include_patterns):
                 continue
-            text = _read_text(file_path)
+            text = _read_text(file_path, max_file_bytes=max_file_bytes)
             if text is None:
                 continue
             if regex.search(text):
@@ -622,6 +686,7 @@ def _discover_matching_files(
     multiline: bool,
     timeout_seconds: int,
     check_abort: Callable[[], bool] | None = None,
+    max_file_bytes: int | None = None,
 ) -> tuple[list[Path] | None, str | None]:
     matches, error = _discover_matches_with_ripgrep(
         pattern=pattern,
@@ -632,6 +697,7 @@ def _discover_matching_files(
         multiline=multiline,
         timeout_seconds=timeout_seconds,
         check_abort=check_abort,
+        max_file_bytes=max_file_bytes,
     )
     if matches is not None or error is not None:
         return matches, error
@@ -643,6 +709,7 @@ def _discover_matching_files(
         case_insensitive=case_insensitive,
         multiline=multiline,
         check_abort=check_abort,
+        max_file_bytes=max_file_bytes,
     )
 
 
@@ -727,8 +794,10 @@ def _glob_with_python(
     return _sort_paths(_dedupe_paths(matches)), None
 
 
-def _count_matches_in_file(file_path: Path, regex: re.Pattern) -> int:
-    text = _read_text(file_path)
+def _count_matches_in_file(
+    file_path: Path, regex: re.Pattern, *, max_file_bytes: int | None = None
+) -> int:
+    text = _read_text(file_path, max_file_bytes=max_file_bytes)
     if text is None:
         return 0
     return sum(1 for _ in regex.finditer(text))
@@ -771,8 +840,9 @@ def _render_content_lines(
     context_before: int,
     context_after: int,
     max_columns: int,
+    max_file_bytes: int | None = None,
 ) -> list[str]:
-    text = _read_text(file_path)
+    text = _read_text(file_path, max_file_bytes=max_file_bytes)
     if text is None:
         return []
 
@@ -871,20 +941,23 @@ def glob_files(
     effective_limit = _clamp_limit(limit, settings.glob_default_limit, settings.glob_max_limit)
     exclude_patterns = _expand_exclude_globs(settings.exclude_globs)
 
-    matches, error = _glob_with_ripgrep(
-        targets=targets,
-        pattern=pattern,
-        exclude_patterns=exclude_patterns,
-        timeout_seconds=settings.ripgrep_timeout_seconds,
-        check_abort=check_abort,
-    )
-    if matches is None and error is None:
-        matches, error = _glob_with_python(
+    try:
+        matches, error = _glob_with_ripgrep(
             targets=targets,
             pattern=pattern,
             exclude_patterns=exclude_patterns,
+            timeout_seconds=settings.ripgrep_timeout_seconds,
             check_abort=check_abort,
         )
+        if matches is None and error is None:
+            matches, error = _glob_with_python(
+                targets=targets,
+                pattern=pattern,
+                exclude_patterns=exclude_patterns,
+                check_abort=check_abort,
+            )
+    except _GlobExpansionLimitError as exc:
+        return str(exc)
     if error:
         return error
 
@@ -1016,7 +1089,10 @@ def grep_search(
     if error:
         return error
 
-    include_patterns = _split_glob_argument(include)
+    try:
+        include_patterns = _split_glob_argument(include)
+    except _GlobExpansionLimitError as exc:
+        return str(exc)
     exclude_patterns = _expand_exclude_globs(settings.exclude_globs)
     effective_head_limit = _clamp_limit(
         head_limit,
@@ -1044,11 +1120,13 @@ def grep_search(
         multiline=multiline,
         timeout_seconds=settings.ripgrep_timeout_seconds,
         check_abort=check_abort,
+        max_file_bytes=settings.max_file_bytes,
     )
     if error:
         return error
 
     matched_files = matched_files or []
+    collection_cap = effective_offset + effective_head_limit + 1
 
     if output_mode == "files_with_matches":
         paged = matched_files[effective_offset : effective_offset + effective_head_limit]
@@ -1079,10 +1157,17 @@ def grep_search(
         return "\n".join(lines)
 
     if output_mode == "count":
-        count_entries = [
-            (file_path, _count_matches_in_file(file_path, regex)) for file_path in matched_files
-        ]
-        count_entries = [(file_path, count) for file_path, count in count_entries if count > 0]
+        count_entries: list[tuple[Path, int]] = []
+        for file_path in matched_files:
+            if check_abort and check_abort():
+                return "错误: 搜索已被用户中止"
+            count = _count_matches_in_file(
+                file_path, regex, max_file_bytes=settings.max_file_bytes
+            )
+            if count > 0:
+                count_entries.append((file_path, count))
+                if len(count_entries) >= collection_cap:
+                    break
         paged = count_entries[effective_offset : effective_offset + effective_head_limit]
         lines = [
             "Grep search summary",
@@ -1090,7 +1175,7 @@ def grep_search(
             f"- output_mode: {output_mode}",
             f"- searched roots: {len(targets)}",
             *_format_searched_root_lines(targets),
-            f"- matched files: {len(count_entries)}",
+            f"- matched files: {len(matched_files)}",
             f"- showing files: {len(paged)}",
             f"- offset: {effective_offset}",
             "",
@@ -1112,6 +1197,8 @@ def grep_search(
 
     content_lines: list[str] = []
     for file_path in matched_files:
+        if check_abort and check_abort():
+            return "错误: 搜索已被用户中止"
         content_lines.extend(
             _render_content_lines(
                 file_path,
@@ -1120,8 +1207,11 @@ def grep_search(
                 context_before=context_before,
                 context_after=context_after,
                 max_columns=settings.grep_max_columns,
+                max_file_bytes=settings.max_file_bytes,
             )
         )
+        if len(content_lines) >= collection_cap:
+            break
 
     paged = content_lines[effective_offset : effective_offset + effective_head_limit]
     lines = [

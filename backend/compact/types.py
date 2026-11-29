@@ -24,6 +24,9 @@ class CompactRequest:
     trigger: Trigger = "manual"
     custom_instructions: Optional[str] = None
     tools: Optional[list[dict]] = None
+    original_tokens: Optional[int] = None
+    threshold: Optional[int] = None
+    strategy: Optional[str] = None
 
 
 class CompactEventKind(str, enum.Enum):

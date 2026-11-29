@@ -291,9 +291,11 @@ def search_and_fetch_impl(
     started_at = time.monotonic()
     deadline = started_at + timeout
 
-    # --- Empty query guard ---
+    # --- Empty query & max_results guards ---
     if not query or not query.strip():
         return "错误: 搜索查询不能为空"
+    if isinstance(max_results, bool) or not isinstance(max_results, int) or max_results <= 0:
+        return "错误: max_results 必须为正整数"
 
     # --- Step 1 & 2: Stream search results into the fetch pool ---
     search_results: list[dict] = []

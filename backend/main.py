@@ -945,7 +945,7 @@ def _web_ui_asset_registry(current_config) -> dict[str, Path]:
     paths = [
         current_config.web_ui.message_avatar.get("user_image_path"),
         current_config.web_ui.message_avatar.get("assistant_image_path"),
-        current_config.web_ui.vision_welcome.get("icon_image_path"),
+        current_config.web_ui.welcome.get("icon_image_path"),
     ]
     registry: dict[str, Path] = {}
     for value in paths:
@@ -981,7 +981,7 @@ def _web_ui_asset_url(value: object, registry: dict[str, Path]) -> object:
 def _serialize_web_ui_components(current_config) -> dict:
     registry = _web_ui_asset_registry(current_config)
     avatars = dict(current_config.web_ui.message_avatar)
-    welcome = dict(current_config.web_ui.vision_welcome)
+    welcome = dict(current_config.web_ui.welcome)
     for key in ("user_image_path", "assistant_image_path"):
         if key in avatars:
             avatars[key] = _web_ui_asset_url(avatars[key], registry)
@@ -993,7 +993,9 @@ def _serialize_web_ui_components(current_config) -> dict:
         "mermaid": current_config.web_ui.mermaid,
         "page_header": current_config.web_ui.page_header,
         "message_avatar": avatars,
-        "vision_welcome": welcome,
+        "welcome": welcome,
+        "message_bubble": current_config.web_ui.message_bubble,
+        "component_titles": current_config.web_ui.component_titles,
         "agent_steps": current_config.web_ui.agent_steps,
         "message_templates": {
             "items": current_config.web_ui.message_templates,

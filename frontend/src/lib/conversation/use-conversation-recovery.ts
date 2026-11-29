@@ -106,7 +106,13 @@ export function useConversationRecovery(options: ConversationRecoveryOptions) {
         if (settledTerminal) candidate.commitMigration();
         else {
           s.setAttachedRecoverySessionId(null);
-          if (result.kind === 'detached' && result.error) s.setRecoveryError(classifyAgentSessionRecoveryError(result.error));
+          if (result.kind === 'detached') {
+            if (!s.stopWasClickedRef.current) {
+              s.setRecoveryError(classifyAgentSessionRecoveryError(
+                result.error ?? new Error('Session stream disconnected before completion.'),
+              ));
+            }
+          }
           else if (result.kind === 'rejected') s.setRecoveryError(classifyAgentSessionRecoveryError(new Error(result.rejection.message)));
         }
       },
@@ -114,11 +120,15 @@ export function useConversationRecovery(options: ConversationRecoveryOptions) {
         if (!busy && ownedController && s.abortControllerRef.current !== ownedController) return;
         s.isLoadingRef.current = busy;
         s.setIsLoading(busy);
-        if (!busy) {
+        if (busy) {
+          s.activeInteractionModeRef.current = bookmark.interactionMode;
+        } else {
           if (!settledTerminal) s.setAttachedRecoverySessionId(null);
           publishRequest(undefined);
+          s.activeInteractionModeRef.current = null;
           if (s.abortControllerRef.current === ownedController) s.abortControllerRef.current = null;
           if (bookmark.interactionMode === 'agent') recoveryHandlers.onDetached();
+          else chatHandlers.onDetached();
         }
       },
     });

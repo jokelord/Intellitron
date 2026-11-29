@@ -10,6 +10,7 @@ import contextvars
 
 from backend.agent.mcp_tools import MCPGatewayTool, MCPCallTool, build_mcp_gateway_tools
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -1166,6 +1167,20 @@ class SmartToolCallingAgent(ToolCallingAgent):
         # fallback Live when this is None, otherwise Rich freezes one rendered
         # snapshot per step and duplicates terminal output.
         self._cli_live = None
+        self._wrap_handoff_as_final_answer = False
+
+    def _run_stream(
+        self,
+        task: str,
+        max_steps: int,
+        images=None,
+    ):
+        previous = getattr(self, "_wrap_handoff_as_final_answer", False)
+        self._wrap_handoff_as_final_answer = True
+        try:
+            yield from super()._run_stream(task, max_steps, images=images)
+        finally:
+            self._wrap_handoff_as_final_answer = previous
 
     @property
     def native_tool_protocol(self) -> bool:
@@ -1668,8 +1683,11 @@ class SmartToolCallingAgent(ToolCallingAgent):
 
     def _handoff_limit_reached(self) -> bool:
         session = getattr(self, "_agent_session", None)
-        return bool(self.native_tool_protocol and session is not None
-                    and getattr(session, "turn_switch_count", 0) >= getattr(session, "max_agent_switches_per_turn", 2))
+        return bool(
+            session is not None
+            and getattr(session, "turn_switch_count", 0)
+            >= getattr(session, "max_agent_switches_per_turn", 2)
+        )
 
     def _retain_native_output(self, memory_step, raw_content: str) -> None:
         memory_step.raw_model_output = raw_content
@@ -1775,17 +1793,25 @@ class SmartToolCallingAgent(ToolCallingAgent):
                 ]
                 if self._handoff_limit_reached():
                     from smolagents.agents import ActionOutput
-                    memory_step.canonical_tool_results = [CanonicalToolResult(tool_call.id, "basic_agent",
-                        "Handoff request rejected: Agent switch limit reached", "failed")]
+                    if self.native_tool_protocol:
+                        memory_step.canonical_tool_results = [CanonicalToolResult(tool_call.id, "basic_agent",
+                            "Handoff request rejected: Agent switch limit reached", "failed")]
+                    else:
+                        memory_step.observations = "Handoff request rejected: Agent switch limit reached"
                     yield ActionOutput(output=None, is_final_answer=False)
                     return
-                yield SecondaryHandoffRequest(
+                handoff = SecondaryHandoffRequest(
                     target_agent="basic_agent",
                     task=(task if self.native_tool_protocol else str(task).strip())
                     if isinstance(task, str) and task.strip()
                     else None,
                     additional_args=additional_args or None,
                 )
+                if getattr(self, "_wrap_handoff_as_final_answer", False):
+                    from smolagents.agents import ActionOutput
+                    yield ActionOutput(output=handoff, is_final_answer=True)
+                else:
+                    yield handoff
                 return
 
         dispatch_name = "dispatching_parallel_agent"
@@ -2469,6 +2495,7 @@ class SmartToolCallingAgent(ToolCallingAgent):
                     raw_tool_call,
                     provider_tool_calls,
                     self.tools_and_managed_agents,
+                    allowed_agent_names=self._allowed_switch_targets,
                 )
         except TextToolProtocolError as exc:
             from smolagents.utils import AgentParsingError
@@ -2479,6 +2506,7 @@ class SmartToolCallingAgent(ToolCallingAgent):
             raise AgentParsingError(str(exc), self.logger) from exc
 
         if resolution.switch_agent is not None:
+            call = None
             if self.native_tool_protocol:
                 self._retain_native_output(memory_step, raw_tool_call)
                 call = resolution.control_call
@@ -2490,13 +2518,20 @@ class SmartToolCallingAgent(ToolCallingAgent):
                 if memory_step.model_output_message is not None:
                     memory_step.model_output_message.content = None
             if self._handoff_limit_reached():
-                memory_step.canonical_tool_results = [CanonicalToolResult(call.id, "switch_agent",
-                    "Handoff request rejected: Agent switch limit reached", "failed")]
+                if self.native_tool_protocol and call is not None:
+                    memory_step.canonical_tool_results = [CanonicalToolResult(call.id, "switch_agent",
+                        "Handoff request rejected: Agent switch limit reached", "failed")]
+                else:
+                    memory_step.observations = "Handoff request rejected: Agent switch limit reached"
                 yield ActionOutput(output=None, is_final_answer=False)
                 return
-            yield SecondaryHandoffRequest(
+            handoff = SecondaryHandoffRequest(
                 target_agent=resolution.switch_agent.target_agent
             )
+            if getattr(self, "_wrap_handoff_as_final_answer", False):
+                yield ActionOutput(output=handoff, is_final_answer=True)
+            else:
+                yield handoff
             return
 
         if resolution.tool_calls:
@@ -2512,8 +2547,16 @@ class SmartToolCallingAgent(ToolCallingAgent):
                 memory_step.model_output = None
                 if memory_step.model_output_message is not None:
                     memory_step.model_output_message.content = None
+            yielded_handoff = False
             for output in self.process_tool_calls(chat_message, memory_step):
+                if isinstance(output, SecondaryHandoffRequest) or (
+                    isinstance(output, ActionOutput)
+                    and isinstance(output.output, SecondaryHandoffRequest)
+                ):
+                    yielded_handoff = True
                 yield output
+            if yielded_handoff:
+                return
             yield ActionOutput(output=None, is_final_answer=False)
             return
 
@@ -3376,9 +3419,15 @@ class AgentRunner:
         safe_parent = safe_parent or "manager"
         safe_child = re.sub(r"[^A-Za-z0-9_.:-]+", "-", child_name).strip("-._:")
         safe_child = safe_child or "child"
-        identity = f"{safe_parent}-{parent_digest}-child-{safe_child}"
-        if len(identity) <= 128:
-            return identity
+        if safe_child == child_name:
+            identity = f"{safe_parent}-{parent_digest}-child-{safe_child}"
+            if len(identity) <= 128:
+                return identity
+        else:
+            child_digest = hashlib.sha256(child_name.encode("utf-8")).hexdigest()[:12]
+            identity = f"{safe_parent}-{parent_digest}-child-{safe_child}-{child_digest}"
+            if len(identity) <= 128:
+                return identity
 
         # Keep the existing readable identity for normal inputs.  At the
         # dispatch contract maximum, reserve enough room for deterministic
@@ -3568,10 +3617,13 @@ class AgentRunner:
         session: AgentSession, event: dict[str, Any]
     ) -> None:
         for loop, queue in list(session.timeline_event_sinks):
-            loop.call_soon_threadsafe(
-                queue.put_nowait,
-                {"type": "timeline_event", "event": event},
-            )
+            try:
+                loop.call_soon_threadsafe(
+                    queue.put_nowait,
+                    {"type": "timeline_event", "event": event},
+                )
+            except RuntimeError:
+                pass
 
     def _append_manager_child_update(
         self,
@@ -3739,16 +3791,18 @@ class AgentRunner:
     ) -> bool:
         if child_run.assignment_anchor_visible:
             return True
-        return bool(
-            child_session.event_hub.find_payloads_by_fields(
-                {
-                    "type": "manager_assigned_task",
-                    "child_run_id": child_run.child_run_id,
-                    "child_name": child_run.child_name,
-                    "call_id": child_run.call_id,
-                    "task": child_run.assigned_task,
-                }
-            )
+        matches = child_session.event_hub.find_payloads_by_fields(
+            {
+                "type": "manager_assigned_task",
+                "child_run_id": child_run.child_run_id,
+                "child_name": child_run.child_name,
+                "call_id": child_run.call_id,
+                "task": child_run.assigned_task,
+            }
+        )
+        return any(
+            record.payload.get("dispatch_id") in (None, child_run.dispatch_id)
+            for record in matches
         )
 
     def _rollback_child_admission(
@@ -3958,12 +4012,27 @@ class AgentRunner:
         while pending_scope_ids.intersection(child_session.capture_active_run_scopes()):
             await asyncio.sleep(0.01)
 
-    async def abort_child_agent_run(self, child_run_id: str) -> dict[str, str]:
+    async def abort_child_agent_run(
+        self,
+        child_run_id: str,
+        *,
+        expected_dispatch_id: str | None = None,
+        expected_call_id: str | None = None,
+    ) -> dict[str, str]:
         """Abort one child and reset its model context after worker cleanup."""
         with self._child_agent_lock:
             child_run = self.child_agent_runs.get(child_run_id)
-        if child_run is None:
-            raise KeyError(child_run_id)
+            if child_run is None:
+                raise KeyError(child_run_id)
+            if (
+                (expected_dispatch_id is not None and child_run.dispatch_id != expected_dispatch_id)
+                or (expected_call_id is not None and child_run.call_id != expected_call_id)
+            ):
+                return {
+                    "status": "already_terminal",
+                    "child_run_id": child_run_id,
+                    "reason": "dispatch_superseded",
+                }
 
         child_session = self.sessions.get(child_run.child_run_id)
         explicit_terminal_abort = (
@@ -4260,6 +4329,7 @@ class AgentRunner:
                 child_run,
                 {
                     "type": "manager_assigned_task",
+                    "dispatch_id": child_run.dispatch_id,
                     "child_run_id": child_run.child_run_id,
                     "child_name": child_id,
                     "call_id": call_id,
@@ -4586,8 +4656,13 @@ class AgentRunner:
             "mcp_gateway_instructions": tool_snapshot.mcp_gateway_instructions,
             "tool_protocol": tool_protocol,
             "native_tool_protocol_prompt": self.config.agent_prompts.native_tool_protocol_prompt,
-            "allowed_switch_targets": ({"basic_agent"} if profile_name == "coordinator_2"
-                                       else set(self.config.agent.enabled_agent_profiles) if profile_name == "coordinator_1" else set()),
+            "allowed_switch_targets": (
+                {"basic_agent"}
+                if profile_name == "coordinator_2"
+                else (set(self.config.agent.enabled_agent_profiles) - {"coordinator_1"})
+                if profile_name == "coordinator_1"
+                else set()
+            ),
         }
         if profile_name == "manager_agent":
             kwargs["manager_agent_max_parallel_children"] = (
@@ -4729,7 +4804,7 @@ class AgentRunner:
                 "raw_task": raw_task,
                 "allowed_switch_targets": sorted(
                     getattr(getattr(session, "agent", None), "_allowed_switch_targets", ())
-                    or self.config.agent.enabled_agent_profiles
+                    or (set(self.config.agent.enabled_agent_profiles) - {"coordinator_1"})
                 ),
             },
         ).strip()
@@ -5571,8 +5646,8 @@ class AgentRunner:
                 content or "",
                 getattr(chat_message, "tool_calls", None),
                 (),
-                allowed_agent_names=set(
-                    self.config.agent.enabled_agent_profiles
+                allowed_agent_names=(
+                    set(self.config.agent.enabled_agent_profiles) - {"coordinator_1"}
                 ),
             )
         except TextToolProtocolError as exc:
@@ -5583,11 +5658,16 @@ class AgentRunner:
                 "kind": "invalid",
                 "error": "Coordinator must return a direct answer or switch_agent command",
             }
-        if resolution.switch_agent is not None and session is not None and model.native_tool_protocol:
+        if resolution.switch_agent is not None and session is not None:
             maximum = getattr(session, "max_agent_switches_per_turn", self.config.agent.max_agent_switches_per_turn)
             if session.turn_switch_count >= maximum:
-                return {"kind": "invalid", "error": "Agent switch limit reached", "status": "failed",
-                        "target_agent": resolution.switch_agent.target_agent, "control_call": resolution.control_call}
+                return {
+                    "kind": "invalid",
+                    "error": "Agent switch limit reached",
+                    "status": "failed",
+                    "target_agent": resolution.switch_agent.target_agent,
+                    **({"control_call": resolution.control_call} if resolution.control_call is not None else {}),
+                }
         if resolution.switch_agent is not None:
             return {
                 "kind": "switch",
@@ -5740,7 +5820,7 @@ class AgentRunner:
     def _activate_profile_agent(
         self, session: AgentSession, profile_name: str, user_goal: str | None = None
     ) -> MultiStepAgent:
-        if getattr(session, "tool_protocol", "legacy_text") == "qwen35-native" and session.turn_switch_count >= getattr(
+        if session.turn_switch_count >= getattr(
                 session, "max_agent_switches_per_turn", self.config.agent.max_agent_switches_per_turn):
             raise ValueError("Agent switch limit reached")
         prior_agent = self._get_runtime_agent(session)
@@ -6212,6 +6292,8 @@ class AgentRunner:
                                 _emit_pending_final_content_if_needed()
 
                         elif isinstance(step_output, FinalAnswerStep):
+                            if isinstance(step_output.output, SecondaryHandoffRequest):
+                                continue
                             _flush_pending_streamed_thought()
                             output_str = (
                                 str(step_output.output)
@@ -7446,6 +7528,7 @@ class AgentRunner:
         session.vision_automation_binding = None
         session.vision_automation_cleanup_token = None
         session.vision_automation_image_omission_sticky = False
+        session.computer_use_history_omission_stage = None
         with session.vision_event_asset_lock:
             session.vision_event_image_assets.clear()
             session.vision_event_turn_assets.clear()
@@ -7983,7 +8066,25 @@ class AgentRunner:
             from ..compact.tokenizer import TokenCounter
             from ..llm_service import resolve_backend_context_length
 
-            chat_messages = list(session.agent.write_memory_to_messages())
+            write_memory_fn = session.agent.write_memory_to_messages
+            write_kwargs: dict[str, Any] = {}
+            try:
+                write_params = inspect.signature(write_memory_fn).parameters
+                accepts_var_kw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in write_params.values()
+                )
+            except (TypeError, ValueError):
+                write_params = {}
+                accepts_var_kw = False
+            for key, value in (
+                ("computer_use_history_stage", None),
+                ("consume_tool_images", False),
+                ("committed_results_only", True),
+            ):
+                if accepts_var_kw or key in write_params:
+                    write_kwargs[key] = value
+            chat_messages = list(write_memory_fn(**write_kwargs))
             messages = _chat_messages_to_backend_messages(chat_messages)
             backend = self.llm_service.active_backend or "sglang"
             max_ctx = resolve_backend_context_length(cfg, backend) or 0
@@ -8035,6 +8136,7 @@ class AgentRunner:
         session.last_compactable_llm_tools = None
         session.last_compactable_memory_steps = None
         session.last_compactable_agent_name = None
+        session.computer_use_history_omission_stage = None
 
     def _build_compact_body_messages(
         self, session, prompts_cfg
@@ -8232,6 +8334,89 @@ class AgentRunner:
         )
         return body_messages
 
+    def _build_transient_compact_orchestrator(
+        self,
+        session,
+        prompts_cfg,
+        apply_compaction,
+    ):
+        from ..compact.orchestrator import CompactOrchestrator
+
+        previous_request_id = session_request_manager.get(session.session_id)
+        active_compact_request_id: list[str | None] = [None]
+
+        def _on_request_id(request_id: str | None) -> None:
+            if request_id:
+                active_compact_request_id[0] = request_id
+                session_request_manager.set(session.session_id, request_id)
+                if session.check_aborted() is True:
+                    from ..llm_service import abort_request_by_id
+
+                    sglang_url = None
+                    if getattr(self.llm_service, "active_backend", None) == "sglang":
+                        candidate_url = getattr(self.llm_service, "sglang_api_url", None)
+                        if isinstance(candidate_url, str) and candidate_url:
+                            sglang_url = candidate_url
+                        elif hasattr(self.config, "sglang"):
+                            sglang_url = (
+                                f"http://{self.config.sglang.host}:{self.config.sglang.port}"
+                            )
+                    try:
+                        abort_request_by_id(
+                            request_id,
+                            sglang_url=sglang_url,
+                            fallback_to_abort_all=False,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Targeted compact abort failed session_id=%s request_id=%s: %s",
+                            session.session_id,
+                            request_id,
+                            exc,
+                        )
+            else:
+                if active_compact_request_id[0] is not None:
+                    session_request_manager.clear(
+                        session.session_id, active_compact_request_id[0]
+                    )
+                    active_compact_request_id[0] = None
+                if (
+                    previous_request_id is not None
+                    and session_request_manager.get(session.session_id) is None
+                ):
+                    session_request_manager.set(session.session_id, previous_request_id)
+
+        def _cleanup_request_id() -> None:
+            _on_request_id(None)
+
+        orchestrator_kwargs: dict[str, Any] = {
+            "llm_service": self.llm_service,
+            "config": self.config.compact,
+            "prompts": prompts_cfg,
+            "apply_compaction": apply_compaction,
+        }
+        try:
+            ctor = (
+                CompactOrchestrator.__init__
+                if isinstance(CompactOrchestrator, type)
+                else CompactOrchestrator
+            )
+            ctor_params = inspect.signature(ctor).parameters
+            accepts_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in ctor_params.values()
+            )
+        except (TypeError, ValueError):
+            ctor_params = {}
+            accepts_var_kw = False
+        if accepts_var_kw or "is_aborted" in ctor_params:
+            orchestrator_kwargs["is_aborted"] = session.check_aborted
+        if accepts_var_kw or "on_request_id" in ctor_params:
+            orchestrator_kwargs["on_request_id"] = _on_request_id
+
+        transient = CompactOrchestrator(**orchestrator_kwargs)
+        return transient, _cleanup_request_id
+
     async def _run_compact_then_continue(
         self,
         session,
@@ -8248,7 +8433,13 @@ class AgentRunner:
         On completion, replaces session memory.
         """
         from ..compact.custom_focus import build_next_turn_focus_instruction
-        from ..compact.types import CompactRequest, CompactEventKind
+        from ..compact.types import CompactEvent, CompactRequest, CompactEventKind
+
+        if session.check_aborted() is True:
+            yield self._compact_event_to_sse(
+                CompactEvent.failed(CompactEvent.new_summary_id(), "aborted")
+            )
+            return
 
         prompts_cfg = self.config.agent_prompts.compaction
         # v2 path: reuse the exact same message list that the prior chat calls
@@ -8263,7 +8454,6 @@ class AgentRunner:
         try:
             cache_first_body_messages = self._build_cache_first_compact_body_messages(session)
         except NativeCompactSourceError as exc:
-            from ..compact.types import CompactEvent
             yield self._compact_event_to_sse(CompactEvent.failed(
                 CompactEvent.new_summary_id(), "source_reconciliation_failed", str(exc)))
             return
@@ -8279,24 +8469,33 @@ class AgentRunner:
         )
 
         def _apply(req, summary_id, text):
+            if session.check_aborted() is True:
+                return
             self._replace_agent_memory(session, text, summary_id)
 
         # Build a transient orchestrator with the per-call apply hook
-        from ..compact.orchestrator import CompactOrchestrator
-        transient = CompactOrchestrator(
-            llm_service=self.llm_service,
-            config=self.config.compact,
-            prompts=prompts_cfg,
-            apply_compaction=_apply,
+        transient, cleanup_request_id = AgentRunner._build_transient_compact_orchestrator(
+            self, session, prompts_cfg, _apply
         )
-        async for ev in transient.run_compact(req):
-            yield self._compact_event_to_sse(ev)
-            if ev.kind == CompactEventKind.FAILED:
-                # Skip on failure; main run continues
-                return
-            if ev.kind == CompactEventKind.COMPLETED:
-                # The apply_compaction callback already ran and replaced memory.steps
-                return
+        try:
+            async for ev in transient.run_compact(req):
+                if session.check_aborted() is True:
+                    if ev.kind == CompactEventKind.FAILED:
+                        yield self._compact_event_to_sse(ev)
+                    else:
+                        yield self._compact_event_to_sse(
+                            CompactEvent.failed(ev.summary_message_id, "aborted")
+                        )
+                    return
+                yield self._compact_event_to_sse(ev)
+                if ev.kind == CompactEventKind.FAILED:
+                    # Skip on failure; main run continues
+                    return
+                if ev.kind == CompactEventKind.COMPLETED:
+                    # The apply_compaction callback already ran and replaced memory.steps
+                    return
+        finally:
+            cleanup_request_id()
 
     async def run_compact_for_session(
         self,
@@ -8332,23 +8531,36 @@ class AgentRunner:
         session = None
         compact_scope_id = None
         session_busy = False
+        is_child_context = False
         with self._agent_admission_lock:
             session = self.sessions.get(session_id)
             if session is not None:
-                session_busy = (
-                    session_id in self._pending_agent_admissions
-                    or self._is_session_disposal_active(session_id)
-                    or session.run_in_progress
-                    or session.answering_now
-                    or bool(session.capture_active_run_scopes())
-                )
-                if not session_busy:
-                    compact_scope_id = session.begin_run()
+                is_child_context = bool(getattr(session, "is_child_context", False))
+                if not is_child_context:
+                    session_busy = (
+                        session_id in self._pending_agent_admissions
+                        or self._is_session_disposal_active(session_id)
+                        or session.run_in_progress
+                        or session.answering_now
+                        or bool(session.capture_active_run_scopes())
+                    )
+                    if not session_busy:
+                        session.clear_abort()
+                        abort_manager.clear(session.session_id)
+                        compact_scope_id = session.begin_run()
         if session is None:
             sid = CompactEvent.new_summary_id()
             yield CompactEvent.failed(
                 sid, "no_session",
                 f"No agent session found for session_id={session_id!r}",
+            )
+            return
+        if is_child_context:
+            sid = CompactEvent.new_summary_id()
+            yield CompactEvent.failed(
+                sid,
+                "child_session_unsupported",
+                f"Child agent session {session_id!r} cannot be compacted directly",
             )
             return
         if session_busy:
@@ -8360,7 +8572,12 @@ class AgentRunner:
             )
             return
 
+        cleanup_request_id = None
         try:
+            if session.check_aborted() is True:
+                yield CompactEvent.failed(CompactEvent.new_summary_id(), "aborted")
+                return
+
             # Delegate to the same generator used by the auto-compact path.
             # We can't simply call _run_compact_then_continue because it
             # yields SSE-formatted strings (timeline_event wrapper), whereas
@@ -8381,8 +8598,9 @@ class AgentRunner:
             except NativeCompactSourceError as exc:
                 yield CompactEvent.failed(CompactEvent.new_summary_id(), "source_reconciliation_failed", str(exc))
                 return
+            effective_mode = mode or "agent"
             req = CompactRequest(
-                mode=mode or "agent",
+                mode=effective_mode,
                 session_id=session.session_id,
                 # Bug 2 fix (2026-06-12): same override as
                 # _run_compact_then_continue — replace the active agent's
@@ -8398,30 +8616,72 @@ class AgentRunner:
             )
 
             def _apply(req, summary_id, text):
+                if session.check_aborted() is True:
+                    return
                 self._replace_agent_memory(session, text, summary_id)
 
-            from ..compact.orchestrator import CompactOrchestrator
-            transient = CompactOrchestrator(
-                llm_service=self.llm_service,
-                config=self.config.compact,
-                prompts=prompts_cfg,
-                apply_compaction=_apply,
+            transient, cleanup_request_id = AgentRunner._build_transient_compact_orchestrator(
+                self, session, prompts_cfg, _apply
             )
+            started_event = None
             async for ev in transient.run_compact(req):
+                if session.check_aborted() is True:
+                    if ev.kind == CompactEventKind.FAILED:
+                        yield ev
+                    else:
+                        yield CompactEvent.failed(ev.summary_message_id, "aborted")
+                    return
+                if ev.kind == CompactEventKind.STARTED:
+                    started_event = ev
+                if ev.kind == CompactEventKind.COMPLETED:
+                    hub = getattr(session, "event_hub", None)
+                    if hub is not None and not getattr(hub, "released", False):
+                        producer_token = hub.claim_producer()
+                        if producer_token is not None:
+                            try:
+                                started_payload = self._compact_event_to_timeline_payload(
+                                    started_event
+                                    or CompactEvent.started(
+                                        ev.summary_message_id,
+                                        trigger=trigger,
+                                        mode=effective_mode,
+                                    )
+                                )
+                                completed_payload = self._compact_event_to_timeline_payload(ev)
+                                started_payload["event"].setdefault("trigger", trigger)
+                                started_payload["event"].setdefault("mode", effective_mode)
+                                completed_payload["event"].setdefault("trigger", trigger)
+                                completed_payload["event"].setdefault("mode", effective_mode)
+                                hub.append(started_payload, producer_token=producer_token)
+                                hub.append(completed_payload, producer_token=producer_token)
+                                hub.close("compact_completed", producer_token=producer_token)
+                            except Exception as exc:
+                                logger.warning(
+                                    "Failed to publish manual compact boundary to session hub session_id=%s: %s",
+                                    session.session_id,
+                                    exc,
+                                )
+                            finally:
+                                hub.release_producer(producer_token)
                 yield ev
                 if ev.kind == CompactEventKind.FAILED:
                     return
                 if ev.kind == CompactEventKind.COMPLETED:
                     return
         finally:
+            if cleanup_request_id is not None:
+                cleanup_request_id()
+            if session.check_aborted() is True:
+                session.clear_abort()
+                abort_manager.clear(session.session_id)
             session.finish_run(compact_scope_id)
 
     @staticmethod
-    def _compact_event_to_sse(ev) -> str:
-        """Convert a CompactEvent to an SSE timeline_event line for the agent endpoint."""
-        import json as _json
+    def _compact_event_to_timeline_payload(ev) -> dict[str, Any]:
+        """Convert a CompactEvent to a timeline_event payload dict with flattened metadata."""
         kind = ev.kind.value if hasattr(ev.kind, "value") else str(ev.kind)
-        event = {
+        meta = ev.metadata or {}
+        event: dict[str, Any] = {
             "kind": kind,
             "source": "compactor",
             "summary_message_id": ev.summary_message_id,
@@ -8429,7 +8689,16 @@ class AgentRunner:
             "partial": ev.partial,
             "metadata": ev.metadata,
         }
-        return f"data: {_json.dumps({'type': 'timeline_event', 'event': event}, ensure_ascii=False)}\n\n"
+        for key in ("trigger", "mode", "original_tokens", "threshold", "strategy"):
+            if key in meta and meta[key] is not None:
+                event[key] = meta[key]
+        return {"type": "timeline_event", "event": event}
+
+    @staticmethod
+    def _compact_event_to_sse(ev) -> str:
+        """Convert a CompactEvent to an SSE timeline_event line for the agent endpoint."""
+        import json as _json
+        return f"data: {_json.dumps(AgentRunner._compact_event_to_timeline_payload(ev), ensure_ascii=False)}\n\n"
 
     def _omit_historical_tool_feedback(self, session) -> None:
         """Explicit prefix boundary owned only by accepted ordinary user runs."""
@@ -8543,7 +8812,7 @@ class AgentRunner:
             paths = []
             if routing:
                 targets = sorted(getattr(agent, "_allowed_switch_targets", ())
-                    or self.config.agent.enabled_agent_profiles)
+                    or (set(self.config.agent.enabled_agent_profiles) - {"coordinator_1"}))
                 paths = [(target,) for target in targets]
                 if "coordinator_2" in targets and "basic_agent" in self.config.agent.enabled_agent_profiles:
                     paths.append(("coordinator_2", "basic_agent"))
@@ -8693,6 +8962,7 @@ class AgentRunner:
         on_run_registered: Callable[
             [AgentRequestAdmissionStage, frozenset[str]], None
         ] | None = None,
+        allow_auto_compact: bool = True,
     ) -> AsyncGenerator[str, None]:
         """
         执行 Agent 并以 SSE 事件流返回步骤和结果。
@@ -8727,13 +8997,19 @@ class AgentRunner:
 
             # Auto-compact runs only after staged admission is accepted and
             # remains under the outer run-scope cleanup owner.
-            if self._should_auto_compact_session(session):
+            if allow_auto_compact and self._should_auto_compact_session(session):
                 async for ev in self._run_compact_then_continue(
                     session,
                     trigger="auto",
                     next_turn_user_message=message,
                 ):
                     yield ev
+                if session.check_aborted() or run_abort_manager.is_aborted(run_scope_id):
+                    session.clear_abort()
+                    abort_manager.clear(session.session_id)
+                    yield f"data: {json.dumps({'type': 'aborted', 'session_id': session.session_id})}\n\n"
+                    yield f"data: {json.dumps({'type': 'done', 'session_id': session.session_id})}\n\n"
+                    return
 
             logger.info(
                 f"[CYCLE-DIAG] run_stream called: input_session_id={session_id}, "

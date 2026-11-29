@@ -271,3 +271,172 @@ def test_read_file_missing_file_returns_error_string(tmp_path):
     assert isinstance(out, str)
     assert out  # non-empty
     assert "does_not_exist" in out or "not found" in out.lower() or "errno" in out.lower()
+
+
+# ----------------------------- edit_file regressions ------------------------
+
+
+def _make_edit_policy_and_cap(root):
+    import sys
+    from backend.security.capabilities import OperationCapability
+    from backend.security.path_policy import PathPolicy
+
+    policy = PathPolicy(file_operation_roots=[root], max_file_bytes=1024 * 1024)
+    root_str = str(policy.file_operation_roots[0])
+    session_base = str(policy.session_base_dir)
+    capability = OperationCapability(
+        session_id="edit-regression-session",
+        read_roots=(root_str,),
+        search_roots=(root_str,),
+        file_operation_roots=tuple(str(item) for item in policy.file_operation_roots),
+        image_input_roots=(),
+        session_temp_base_dir=session_base,
+        command_mode="argv",
+        allowed_executables=("python",),
+        max_exec_timeout_seconds=60,
+        max_output_bytes=4096,
+        max_file_bytes=policy.max_file_bytes,
+        allow_overwrite_existing=True,
+        allow_browser=False,
+        exec_timeout=1,
+        termination_grace_seconds=0,
+        work_dir=root_str,
+        python_executable=sys.executable,
+        nvm_dir=session_base,
+        environment_allowlist=(),
+    )
+    return policy, capability
+
+
+def test_edit_file_concurrent_appends_have_zero_lost_updates(tmp_path):
+    """20 rounds of concurrent appends to the same file must never drop edits."""
+    import threading
+
+    root = tmp_path / "concurrent"
+    root.mkdir()
+    target = root / "shared.log"
+    target.write_text("", encoding="utf-8")
+    policy, capability = _make_edit_policy_and_cap(root)
+
+    workers_per_round = 4
+    rounds = 20
+    expected_lines = []
+
+    for round_idx in range(rounds):
+        barrier = threading.Barrier(workers_per_round)
+        errors = []
+
+        def worker(worker_idx: int, r: int = round_idx):
+            line = f"r{r:02d}-w{worker_idx}\n"
+            try:
+                barrier.wait(timeout=5)
+                with file_ops.use_file_operation_policy(policy, capability=capability):
+                    res = file_ops.edit_file(str(target), "", line)
+                if "文件已追加" not in res:
+                    errors.append(res)
+            except BaseException as exc:
+                errors.append(repr(exc))
+
+        threads = [
+            threading.Thread(target=worker, args=(w,))
+            for w in range(workers_per_round)
+        ]
+        for w in range(workers_per_round):
+            expected_lines.append(f"r{round_idx:02d}-w{w}")
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+        assert not errors, f"round {round_idx} errors: {errors}"
+        assert all(not t.is_alive() for t in threads)
+
+    actual_lines = target.read_text(encoding="utf-8").splitlines()
+    assert len(actual_lines) == rounds * workers_per_round
+    assert set(actual_lines) == set(expected_lines)
+
+
+def test_edit_file_preserves_crlf_line_endings(tmp_path):
+    """Both replace and append modes must preserve CRLF bytes on CRLF files."""
+    root = tmp_path / "crlf"
+    root.mkdir()
+    target = root / "windows.txt"
+    target.write_bytes(b"line1\r\nline2\r\nline3\r\n")
+    policy, capability = _make_edit_policy_and_cap(root)
+
+    with file_ops.use_file_operation_policy(policy, capability=capability):
+        res_replace = file_ops.edit_file(str(target), "line2", "LINE2")
+    assert "文件已编辑" in res_replace
+    assert target.read_bytes() == b"line1\r\nLINE2\r\nline3\r\n"
+
+    with file_ops.use_file_operation_policy(policy, capability=capability):
+        res_append = file_ops.edit_file(str(target), "", "line4\r\n")
+    assert "文件已追加" in res_append
+    assert target.read_bytes() == b"line1\r\nLINE2\r\nline3\r\nline4\r\n"
+
+
+def test_edit_file_non_utf8_returns_readable_error_without_corrupting(tmp_path):
+    root = tmp_path / "binary"
+    root.mkdir()
+    target = root / "raw.bin"
+    raw = b"\xff\xfe\x80\x81invalid-utf8"
+    target.write_bytes(raw)
+    policy, capability = _make_edit_policy_and_cap(root)
+
+    with file_ops.use_file_operation_policy(policy, capability=capability):
+        res = file_ops.edit_file(str(target), "invalid", "fixed")
+
+    assert "编辑失败" in res
+    assert "UTF-8" in res
+    assert target.read_bytes() == raw
+
+
+def test_edit_file_append_mode_preserves_literal_escape_sequences(tmp_path):
+    """Appending code/regexes containing literal \\n, \\t, \\r must stay verbatim."""
+    root = tmp_path / "escapes"
+    root.mkdir()
+    target = root / "regex.py"
+    target.write_text("import re\n", encoding="utf-8")
+    policy, capability = _make_edit_policy_and_cap(root)
+
+    payload = r'PATTERN = re.compile(r"\n\t\r")' + "\n"
+    with file_ops.use_file_operation_policy(policy, capability=capability):
+        res = file_ops.edit_file(str(target), "", payload)
+
+    assert "文件已追加" in res
+    assert target.read_text(encoding="utf-8") == "import re\n" + payload
+
+
+def test_edit_file_and_editblock_allow_replacing_entire_content_with_empty_string(tmp_path):
+    from backend.tools.editblock_utils import replace_most_similar_chunk
+
+    assert replace_most_similar_chunk("only line\n", "only line\n", "") == ""
+    assert replace_most_similar_chunk("    indented\n", "indented\n", "") == ""
+
+    root = tmp_path / "empty_replace"
+    root.mkdir()
+    target = root / "clear_me.txt"
+    target.write_text("delete everything\n", encoding="utf-8")
+    policy, capability = _make_edit_policy_and_cap(root)
+
+    with file_ops.use_file_operation_policy(policy, capability=capability):
+        res = file_ops.edit_file(str(target), "delete everything\n", "")
+
+    assert "文件已编辑" in res
+    assert target.read_text(encoding="utf-8") == ""
+
+
+def test_edit_file_pure_crlf_literal_crlf_escape_fallback_does_not_double_cr(tmp_path):
+    """Pure-CRLF files edited via literal \\r\\n escape fallback must never emit \\r\\r\\n."""
+    root = tmp_path / "crlf_escape"
+    root.mkdir()
+    target = root / "windows.txt"
+    target.write_bytes(b"line1\r\nline2\r\nline3\r\n")
+    policy, capability = _make_edit_policy_and_cap(root)
+
+    with file_ops.use_file_operation_policy(policy, capability=capability):
+        res = file_ops.edit_file(str(target), r"line1\r\nline2", r"line1\r\nLINE2")
+
+    assert "文件已编辑" in res
+    raw = target.read_bytes()
+    assert b"\r\r\n" not in raw
+    assert raw == b"line1\r\nLINE2\r\nline3\r\n"

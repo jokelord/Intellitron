@@ -36,7 +36,7 @@ export function useConversationCommands({state, pageMode, busy, isBusyNow, cycle
     setMessageTemplateImmediateSend, setInput, inputRef, slashMenu, setSlashMenu,
     settings, agentToolState, agentSessionId, setMessages, newlyCompactMarkedRef,
     messagesRef, runtimeContextConfig, runtimeTimeContext, chatSessionId, input, inputMode,
-    isLoadingRef, isManualCompacting, setIsManualCompacting, manualCompactRef} = state;
+    isLoadingRef, isManualCompacting, setIsManualCompacting, manualCompactRef, setCompactError} = state;
 
   useLayoutEffect(() => {
     const onPageHide = () => cancelManualCompact({manualCompactRef, setIsManualCompacting, setMessages});
@@ -118,6 +118,7 @@ export function useConversationCommands({state, pageMode, busy, isBusyNow, cycle
         if (!parsedCustom.ok) {
           setInput('');
           setSlashMenu({ visible: false, query: '', selectedIndex: 0 });
+          setCompactError?.('压缩失败：自定义指令格式无效。');
           const failedId = `compact-failed-${Date.now()}`;
           applyCompactProjection(
             {
@@ -135,6 +136,7 @@ export function useConversationCommands({state, pageMode, busy, isBusyNow, cycle
         if (currentMessages.length === 0) {
           setInput('');
           setSlashMenu({ visible: false, query: '', selectedIndex: 0 });
+          setCompactError?.('压缩失败：当前没有可压缩的对话历史。');
           const failedId = `compact-failed-${Date.now()}`;
           applyCompactProjection(
             {
@@ -149,6 +151,7 @@ export function useConversationCommands({state, pageMode, busy, isBusyNow, cycle
           return;
         }
         if (settings.agentMode && !agentToolState.pairedSessionId) {
+          setCompactError?.('压缩失败：当前没有活跃的 Agent 会话。');
           applyCompactProjection(
             { kind: 'compact_failed', summaryMessageId: `compact-failed-${Date.now()}`, reason: 'missing_agent_session' },
             setMessages,
@@ -157,6 +160,7 @@ export function useConversationCommands({state, pageMode, busy, isBusyNow, cycle
           );
           return;
         }
+        setCompactError?.(null);
         setInput('');
         setSlashMenu({ visible: false, query: '', selectedIndex: 0 });
         const compactWindow = settings.agentMode ? undefined
@@ -196,6 +200,10 @@ export function useConversationCommands({state, pageMode, busy, isBusyNow, cycle
               return;
             }
             terminal = projection.kind === 'compact_completed' || projection.kind === 'compact_failed';
+            if (projection.kind === 'compact_failed') {
+              const detail = projection.error || projection.reason || 'unknown';
+              setCompactError?.(`压缩失败：${detail}`);
+            }
             applyCompactProjection(
               projection,
               setMessages,
@@ -204,9 +212,13 @@ export function useConversationCommands({state, pageMode, busy, isBusyNow, cycle
             );
           }
         }, ownedRun.controller.signal);
+        if (manualCompactRef.current === ownedRun && !terminal && !ownedRun.controller.signal.aborted) {
+          setCompactError?.('压缩未完成：连接已中断，原对话历史已保留。');
+        }
       } catch (err) {
         if (run && manualCompactRef.current !== run) return;
         console.error('[compact] handleSelectSlashCommand crashed:', err);
+        setCompactError?.(`压缩失败：${err instanceof Error ? err.message : String(err)}`);
       } finally {
         if (run) finishManualCompact({manualCompactRef, setIsManualCompacting, setMessages}, run);
       }
@@ -214,7 +226,7 @@ export function useConversationCommands({state, pageMode, busy, isBusyNow, cycle
     [
       disabledCommandMap,
       client,
-      isBusyNow, isLoadingRef, manualCompactRef, setIsManualCompacting,
+      isBusyNow, isLoadingRef, manualCompactRef, setIsManualCompacting, setCompactError,
       setInput, setSlashMenu, setMessages, messagesRef, newlyCompactMarkedRef,
       settings.agentMode,
       settings.systemPrompt,

@@ -2549,9 +2549,19 @@ async def test_replacement_manager_disposal_ignores_prior_generation_replay_cont
     runner.sessions.put(unrelated)
     replacement_manager = _session(runner, public_manager_id)
     runner._run_child_agent_to_final_report = AsyncMock(return_value="new report")
+    # Deterministic canonical child identity refuses to allocate a suffixed ID
+    # when the prior generation's canonical child ID is occupied by an unrelated live session.
+    with pytest.raises(SessionBusyError):
+        await runner._dispatching_parallel_agent_for_session(
+            replacement_manager,
+            "stable-child",
+            "Complete the replacement generation child task before disposal.",
+            turn_dispatch_id="second-dispatch-colliding",
+            call_id="second-call-colliding",
+        )
     await runner._dispatching_parallel_agent_for_session(
         replacement_manager,
-        "stable-child",
+        "replacement-child",
         "Complete the replacement generation child task before disposal.",
         turn_dispatch_id="second-dispatch",
         call_id="second-call",
@@ -2990,3 +3000,175 @@ def test_child_terminal_append_mutated_then_raised_reconciles_exact_record():
     assert child_session.event_hub.journal_size == 1
     assert child_run.event_hub_terminal_closed is True
     assert child_run.event_hub_producer_released is True
+
+
+@pytest.mark.asyncio
+async def test_make_child_identity_id_prevents_sanitization_collisions():
+    from backend.security.path_policy import PathPolicy
+
+    runner = _runner()
+    manager = _session(runner, "collision-check-manager")
+
+    clean_reader = runner._make_child_identity_id(manager.session_id, "reader")
+    trailing_reader = runner._make_child_identity_id(manager.session_id, "reader_")
+    assert clean_reader != trailing_reader
+    assert clean_reader.endswith("-child-reader")
+    assert PathPolicy.validate_session_id(clean_reader) == clean_reader
+    assert PathPolicy.validate_session_id(trailing_reader) == trailing_reader
+
+    clean_worker = runner._make_child_identity_id(manager.session_id, "worker-1")
+    dotted_worker = runner._make_child_identity_id(manager.session_id, "worker-1.")
+    assert clean_worker != dotted_worker
+    assert clean_worker.endswith("-child-worker-1")
+
+    dashes = runner._make_child_identity_id(manager.session_id, "---")
+    dots = runner._make_child_identity_id(manager.session_id, "...")
+    assert dashes != dots
+
+    # Dispatching both "reader" and "reader_" under the same manager must not collide.
+    runner._run_child_agent_to_final_report = AsyncMock(return_value="ok")
+    first, second = await asyncio.gather(
+        runner._dispatching_parallel_agent_for_session(
+            manager,
+            "reader",
+            "Inspect first independent reader source completely.",
+            turn_dispatch_id="dispatch-1",
+            call_id="call-reader",
+        ),
+        runner._dispatching_parallel_agent_for_session(
+            manager,
+            "reader_",
+            "Inspect second independent reader_ source completely.",
+            turn_dispatch_id="dispatch-1",
+            call_id="call-reader-underscore",
+        ),
+    )
+    assert first.status == "completed"
+    assert second.status == "completed"
+    assert runner.child_agent_sessions_by_key[(manager.session_id, "reader")] == clean_reader
+    assert runner.child_agent_sessions_by_key[(manager.session_id, "reader_")] == trailing_reader
+
+
+@pytest.mark.asyncio
+async def test_abort_child_agent_run_ignores_superseded_dispatch_and_call_id():
+    runner = _runner()
+    manager = _session(runner, "stale-abort-manager")
+    runner._run_child_agent_to_final_report = AsyncMock(return_value="first report")
+
+    await runner._dispatching_parallel_agent_for_session(
+        manager,
+        "worker",
+        "Finish first dispatch cleanly so we can start a second dispatch.",
+        turn_dispatch_id="dispatch-1",
+        call_id="call-1",
+    )
+    first_run = next(iter(runner.child_agent_runs.values()))
+    first_anchors = [
+        p for p in _child_hub_payloads(runner, first_run) if p.get("type") == "manager_assigned_task"
+    ]
+    assert first_anchors and first_anchors[-1]["dispatch_id"] == "dispatch-1"
+
+    started_second = asyncio.Event()
+    release_second = asyncio.Event()
+
+    async def slow_second_run(child_run, child_session):
+        started_second.set()
+        await release_second.wait()
+        return "second report"
+
+    runner._run_child_agent_to_final_report = slow_second_run
+    second_task = asyncio.create_task(
+        runner._dispatching_parallel_agent_for_session(
+            manager,
+            "worker",
+            "Run the second dispatch while stale abort requests arrive.",
+            turn_dispatch_id="dispatch-2",
+            call_id="call-2",
+        )
+    )
+    await asyncio.wait_for(started_second.wait(), timeout=2)
+
+    stale_by_dispatch = await runner.abort_child_agent_run(
+        first_run.child_run_id, expected_dispatch_id="dispatch-1"
+    )
+    stale_by_call = await runner.abort_child_agent_run(
+        first_run.child_run_id, expected_call_id="call-1"
+    )
+    assert stale_by_dispatch == {
+        "status": "already_terminal",
+        "child_run_id": first_run.child_run_id,
+        "reason": "dispatch_superseded",
+    }
+    assert stale_by_call == {
+        "status": "already_terminal",
+        "child_run_id": first_run.child_run_id,
+        "reason": "dispatch_superseded",
+    }
+
+    child_session = runner.sessions.get(first_run.child_run_id)
+    assert child_session is not None
+    assert child_session.check_aborted() is False
+    release_second.set()
+    outcome = await asyncio.wait_for(second_task, timeout=2)
+    assert outcome.status == "completed"
+    assert outcome.final_report == "second report"
+
+
+def test_emit_timeline_event_to_active_sinks_ignores_closed_loop():
+    runner = _runner()
+    session = _session(runner, "closed-loop-sink-manager")
+
+    closed_loop = MagicMock()
+    closed_loop.call_soon_threadsafe.side_effect = RuntimeError("Event loop is closed")
+    healthy_loop = MagicMock()
+    healthy_queue = MagicMock()
+
+    session.timeline_event_sinks = [
+        (closed_loop, MagicMock()),
+        (healthy_loop, healthy_queue),
+    ]
+    runner._emit_timeline_event_to_active_sinks(session, {"kind": "test_event"})
+
+    closed_loop.call_soon_threadsafe.assert_called_once()
+    healthy_loop.call_soon_threadsafe.assert_called_once_with(
+        healthy_queue.put_nowait,
+        {"type": "timeline_event", "event": {"kind": "test_event"}},
+    )
+
+
+def test_plan_executor_caps_thread_pool_workers_at_16():
+    from backend.agent.orchestrator import ExecutionPlan, ExecutionStage, PlanExecutor
+
+    observed_max_workers: list[int] = []
+    real_executor = __import__("concurrent.futures").futures.ThreadPoolExecutor
+
+    class CapturingPool:
+        def __init__(self, max_workers=None, *args, **kwargs):
+            observed_max_workers.append(max_workers)
+            self._inner = real_executor(max_workers=max_workers, *args, **kwargs)
+
+        def __enter__(self):
+            return self._inner.__enter__()
+
+        def __exit__(self, *args):
+            return self._inner.__exit__(*args)
+
+    tool = MagicMock()
+    tool.name = "echo"
+    tool.side_effect = lambda **kwargs: "ok"
+    calls = [
+        SimpleNamespace(
+            id=f"c-{i}",
+            function=SimpleNamespace(name="echo", arguments={"v": i}),
+        )
+        for i in range(25)
+    ]
+    plan = ExecutionPlan(
+        stages=[ExecutionStage(stage_id=0, parallel=True, tool_calls=calls)]
+    )
+
+    with patch("backend.agent.orchestrator.ThreadPoolExecutor", CapturingPool):
+        results = PlanExecutor().execute(plan, {"echo": tool})
+
+    assert len(results) == 25
+    assert observed_max_workers == [16]

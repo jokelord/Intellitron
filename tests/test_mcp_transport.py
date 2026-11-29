@@ -93,12 +93,15 @@ def test_tilde_command_uses_os_account_home_for_real_discovery(tmp_path, monkeyp
     monkeypatch.setattr(pwd, 'getpwuid', lambda uid: SimpleNamespace(pw_dir=str(trusted_home)))
     monkeypatch.setenv('HOME', str(poison_home))
     raw={'name':'fixture','command':'~/dedicated-python','args':[str(FIXTURE),'normal'],
-         'env':{'FIXTURE_LITERAL':'~/literal $HOME'},'shutdown_timeout_seconds':.5}
+         'env':{'FIXTURE_LITERAL':'~/literal $HOME','FIXTURE_NON_TILDE':'literal $HOME'},
+         'shutdown_timeout_seconds':.5}
     cfg=parse_mcp_config({'servers':[raw]},project_root=tmp_path,default_cwd=tmp_path,termination_grace_seconds=.05).servers[0]
     fingerprint=cfg.launch_fingerprint
     plan=MCPLaunchPolicy.compile(cfg,command_config(tmp_path))
     assert plan.argv == (str(executable),str(FIXTURE),'normal')
-    assert plan.env['FIXTURE_LITERAL'] == '~/literal $HOME'
+    assert plan.env['FIXTURE_LITERAL'] == str(trusted_home / 'literal $HOME')
+    assert plan.env['FIXTURE_NON_TILDE'] == 'literal $HOME'
+    assert cfg.env['FIXTURE_LITERAL'] == '~/literal $HOME'
     assert cfg.command == '~/dedicated-python' and cfg.launch_fingerprint == fingerprint
     async def run():
         connection=MCPConnection(cfg,command_config(tmp_path),object())

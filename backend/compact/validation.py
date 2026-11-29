@@ -24,6 +24,10 @@ ROUTING_OR_TOOL_MARKERS = (
     "<<<TOOL_CALL>>>",
     "<<<END_TOOL_CALL>>>",
     "<<<SWITCH_AGENT>>>",
+    "<tool_call>",
+    "</tool_call>",
+    "<function=",
+    "</function>",
     "<action>switch_agent</action>",
     "<target>coordinator_2</target>",
     "<target>basic_agent</target>",
@@ -67,7 +71,8 @@ def validate_compact_summary(
         )
 
     if config.validation_require_summary_sections:
-        missing = [section for section in REQUIRED_SECTIONS if section not in text]
+        lower_text = text.lower()
+        missing = [section for section in REQUIRED_SECTIONS if section.lower() not in lower_text]
         if missing:
             return CompactValidationResult(
                 False,

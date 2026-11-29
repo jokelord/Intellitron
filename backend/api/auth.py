@@ -48,8 +48,11 @@ async def login(request: Request):
     except (ValueError, ValidationError, UnicodeError):
         return JSONResponse({'error':'invalid_login_request'}, status_code=400, headers={'Cache-Control':'no-store'})
     ip = request.state.access_admission.client_ip
+    prior_cookie = getattr(request.state, 'access_cookie', None)
     try:
-        session_id = await runtime.login_async(ip, body.id, body.secret)
+        session_id = await runtime.login_async(
+            ip, body.id, body.secret, replace_session_id=prior_cookie
+        )
     except AccessDenied as exc:
         return JSONResponse({'error':exc.code}, status_code=exc.status_code, headers={'Cache-Control':'no-store'})
     response = _response(runtime.admit(ip, session_id))

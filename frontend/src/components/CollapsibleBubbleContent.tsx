@@ -14,6 +14,7 @@ type CollapsibleBubbleContentProps = {
   children: (displayContent: string) => ReactNode;
   labels?: CollapsibleBubbleContentLabels;
   streaming?: boolean;
+  tone?: "default" | "inherit";
 };
 
 const DEFAULT_LABELS: Required<CollapsibleBubbleContentLabels> = {
@@ -32,26 +33,40 @@ export default function CollapsibleBubbleContent({
   children,
   labels,
   streaming = false,
+  tone = "default",
 }: CollapsibleBubbleContentProps) {
   const [expanded, setExpanded] = useState(false);
-  const codePoints = Array.from(content);
-  const isCollapsed = !streaming && !expanded && codePoints.length > getDisplayLimit(limit);
-  const displayContent = isCollapsed
-    ? codePoints.slice(0, getDisplayLimit(limit)).join("")
-    : content;
+  const displayLimit = getDisplayLimit(limit);
+  let isOverLimit = false;
+  let displayContent = content;
+  if (!streaming && content.length > displayLimit) {
+    const codePoints = Array.from(content);
+    isOverLimit = codePoints.length > displayLimit;
+    if (isOverLimit && !expanded) {
+      displayContent = codePoints.slice(0, displayLimit).join("");
+    }
+  }
+  const isCollapsed = isOverLimit && !expanded;
   const copy = { ...DEFAULT_LABELS, ...labels };
+
+  const statusToneClass = tone === "inherit"
+    ? "text-current opacity-90"
+    : "text-gray-500 dark:text-gray-400";
+  const buttonToneClass = tone === "inherit"
+    ? "rounded border border-current bg-white/10 px-2 py-1 font-medium text-current hover:bg-white/20"
+    : "rounded border border-gray-300 px-2 py-1 font-medium text-gray-700 hover:bg-gray-100 dark:border-gray-600 dark:text-gray-200 dark:hover:bg-gray-800";
 
   return (
     <>
       {children(displayContent)}
-      {!streaming && codePoints.length > getDisplayLimit(limit) && (
-        <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-gray-500 dark:text-gray-400" role="status">
+      {!streaming && isOverLimit && (
+        <div className={`mt-2 flex flex-wrap items-center gap-2 text-xs ${statusToneClass}`} role="status">
           {isCollapsed && <span>{copy.collapsedNotice}</span>}
           <button
             type="button"
             onClick={() => setExpanded((current) => !current)}
             aria-expanded={expanded}
-            className="rounded border border-gray-300 px-2 py-1 font-medium text-gray-700 hover:bg-gray-100 dark:border-gray-600 dark:text-gray-200 dark:hover:bg-gray-800"
+            className={buttonToneClass}
           >
             {expanded ? copy.collapse : copy.expandAll}
           </button>

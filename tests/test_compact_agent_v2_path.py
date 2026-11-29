@@ -34,6 +34,7 @@ def _make_session_with_steps(steps):
     """Construct a minimal session-like object that AgentRunner methods can read."""
     session = MagicMock()
     session.session_id = "test-session"
+    session.check_aborted = MagicMock(return_value=False)
     session.agent = MagicMock()
     session.agent.memory.steps = steps
     return session
@@ -135,6 +136,9 @@ def test_run_compact_then_continue_uses_write_memory_to_messages() -> None:
     runner._build_compact_body_messages = MethodType(
         AgentRunner._build_compact_body_messages, runner
     )
+    runner._build_transient_compact_orchestrator = MethodType(
+        AgentRunner._build_transient_compact_orchestrator, runner
+    )
 
     # Capture the CompactRequest constructed inside _run_compact_then_continue
     captured_request = {}
@@ -218,6 +222,9 @@ def test_run_compact_then_continue_passes_next_turn_focus_without_adding_to_sour
     from types import MethodType
     runner._build_compact_body_messages = MethodType(
         AgentRunner._build_compact_body_messages, runner
+    )
+    runner._build_transient_compact_orchestrator = MethodType(
+        AgentRunner._build_transient_compact_orchestrator, runner
     )
     runner._build_cache_first_compact_body_messages = MagicMock(return_value=None)
 

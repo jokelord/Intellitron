@@ -190,6 +190,11 @@ body {
   @apply bg-blue-500 text-white ml-auto max-w-[80%];
 }
 
+.webui-user-bubble {
+  background-color: var(--webui-user-bubble-bg, #3b82f6);
+  color: var(--webui-user-bubble-text, #ffffff);
+}
+
 .chat-message.assistant {
   @apply bg-gray-100 dark:bg-gray-800 mr-auto max-w-[80%];
 }

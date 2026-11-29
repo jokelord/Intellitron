@@ -32,7 +32,7 @@ class _FetchTestHandler(BaseHTTPRequestHandler):
 
 
 class _LocalFetchServer:
-    def __init__(self, routes):
+    def __init__(self, routes, *, allow_private_network: bool = True):
         handler = type("ConfiguredFetchHandler", (_FetchTestHandler,), {"routes": routes})
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         self.thread = threading.Thread(
@@ -40,15 +40,28 @@ class _LocalFetchServer:
             kwargs={"poll_interval": 0.01},
             daemon=True,
         )
+        self._allow_private_network = allow_private_network
+        self._private_patch = None
 
     def __enter__(self):
+        if self._allow_private_network:
+            self._private_patch = patch(
+                "backend.tools.web_tools._is_private_network_fetch_allowed",
+                return_value=True,
+            )
+            self._private_patch.start()
         self.thread.start()
         return f"http://127.0.0.1:{self.server.server_port}"
 
     def __exit__(self, exc_type, exc, tb):
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join(timeout=2)
+        try:
+            self.server.shutdown()
+            self.server.server_close()
+            self.thread.join(timeout=2)
+        finally:
+            if self._private_patch is not None:
+                self._private_patch.stop()
+                self._private_patch = None
 
 
 class _ImmediateFuture:
@@ -2371,3 +2384,434 @@ class TestWebFetchRobustness:
         result = web_fetch("https://example.com/article", timeout=12)
 
         assert "transport=curl_cffi" in result
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "http://127.0.0.1:8080/admin",
+            "http://localhost:8090/internal",
+            "http://192.168.1.1/status",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::1]:8080/admin",
+            "http://[::ffff:127.0.0.1]/secret",
+            "http://100.64.0.1/cgnat",
+            "http://0.0.0.0/zero",
+            "http://2130706433/decimal-loopback",
+        ],
+    )
+    def test_ssrf_blocks_private_and_loopback_targets_by_default(self, url):
+        from backend.tools import web_tools
+
+        with patch(
+            "backend.tools.web_tools._fetch_with_curl_hedged",
+            side_effect=AssertionError("curl must not run for blocked SSRF target"),
+        ), patch(
+            "backend.tools.web_tools._fetch_with_crawl4ai",
+            side_effect=AssertionError("crawl4ai fallback must not run for blocked SSRF target"),
+        ):
+            result = web_tools.web_fetch(url, timeout=5)
+
+        assert result.startswith("Failed to fetch webpage:")
+        assert "blocked" in result.lower()
+
+    def test_ssrf_blocks_dns_name_resolving_to_loopback(self):
+        from backend.tools import web_tools
+
+        fake_addrinfo = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 80)),
+        ]
+        with patch("backend.tools.web_tools.socket.getaddrinfo", return_value=fake_addrinfo), patch(
+            "backend.tools.web_tools._fetch_with_curl_hedged",
+            side_effect=AssertionError("transport must not run"),
+        ):
+            result = web_tools.web_fetch("http://rebind.internal.example/secret", timeout=5)
+
+        assert result.startswith("Failed to fetch webpage:")
+        assert "blocked" in result.lower()
+
+    def test_ssrf_blocks_curl_http_302_redirect_to_loopback_without_crawl4ai_fallback(self):
+        from backend.tools import web_tools
+
+        secret_hits = 0
+
+        def redirect_handler(request):
+            request.send_response(302)
+            request.send_header("Location", f"{base_url}/secret")
+            request.end_headers()
+
+        def secret_handler(request):
+            nonlocal secret_hits
+            secret_hits += 1
+            body = b"internal secret payload " * 60
+            request.send_response(200)
+            request.send_header("Content-Type", "text/plain")
+            request.send_header("Content-Length", str(len(body)))
+            request.end_headers()
+            request.wfile.write(body)
+
+        real_validate = web_tools._validate_fetch_target_network
+        with _LocalFetchServer(
+            {"/start": redirect_handler, "/secret": secret_handler},
+            allow_private_network=False,
+        ) as base_url:
+            start_url = f"{base_url}/start"
+
+            def allow_only_initial_hop(url, *, allow_private_network=False):
+                if url == start_url:
+                    return url
+                return real_validate(url, allow_private_network=allow_private_network)
+
+            cfg = _curl_hedge_fetch_config()
+            cfg["allow_private_network_fetch"] = False
+            with patch(
+                "backend.tools.web_tools._validate_fetch_target_network",
+                side_effect=allow_only_initial_hop,
+            ), patch(
+                "backend.tools.web_tools._get_fetch_config",
+                return_value=cfg,
+            ), patch(
+                "backend.tools.web_tools._fetch_with_crawl4ai",
+                side_effect=AssertionError("crawl4ai must not bypass SSRF redirect block"),
+            ):
+                result = web_tools.web_fetch(start_url, timeout=5)
+
+        assert secret_hits == 0
+        assert result.startswith("Failed to fetch webpage:")
+        assert "blocked" in result.lower()
+
+    def test_ssrf_blocks_curl_cffi_http_302_redirect_to_loopback(self):
+        import asyncio
+        from backend.tools import fetch_worker_runtime, web_tools
+
+        secret_hits = 0
+
+        def redirect_handler(request):
+            request.send_response(302)
+            request.send_header("Location", f"{base_url}/secret")
+            request.end_headers()
+
+        def secret_handler(request):
+            nonlocal secret_hits
+            secret_hits += 1
+            request.send_response(200)
+            request.send_header("Content-Type", "text/plain")
+            request.end_headers()
+            request.wfile.write(b"secret")
+
+        real_validate = web_tools._validate_fetch_target_network
+        with _LocalFetchServer(
+            {"/start": redirect_handler, "/secret": secret_handler},
+            allow_private_network=False,
+        ) as base_url:
+            start_url = f"{base_url}/start"
+
+            def allow_only_initial_hop(url, *, allow_private_network=False):
+                if url == start_url:
+                    return url
+                return real_validate(url, allow_private_network=allow_private_network)
+
+            with patch(
+                "backend.tools.web_tools._validate_fetch_target_network",
+                side_effect=allow_only_initial_hop,
+            ):
+                with pytest.raises(web_tools.FetchSecurityError, match="blocked"):
+                    asyncio.run(
+                        fetch_worker_runtime.handle(
+                            "curl_cffi",
+                            {
+                                "url": start_url,
+                                "headers": {},
+                                "timeout": 5,
+                                "impersonate": "chrome",
+                                "proxy": None,
+                                "allow_private_network_fetch": False,
+                            },
+                        )
+                    )
+
+        assert secret_hits == 0
+
+    def test_curl_cffi_caps_oversized_response_body(self):
+        import asyncio
+        from backend.tools import fetch_worker_runtime
+
+        body = b"A" * 4096
+
+        def oversized(request):
+            request.send_response(200)
+            request.send_header("Content-Type", "text/plain")
+            request.send_header("Content-Length", str(len(body)))
+            request.end_headers()
+            request.wfile.write(body)
+
+        with _LocalFetchServer({"/big": oversized}) as base_url:
+            with pytest.raises(RuntimeError, match="max size"):
+                asyncio.run(
+                    fetch_worker_runtime.handle(
+                        "curl_cffi",
+                        {
+                            "url": f"{base_url}/big",
+                            "headers": {},
+                            "timeout": 5,
+                            "impersonate": "chrome",
+                            "proxy": None,
+                            "allow_private_network_fetch": True,
+                            "max_response_bytes": 1024,
+                        },
+                    )
+                )
+
+    def test_fetch_worker_environment_excludes_application_secrets(self, monkeypatch):
+        from backend.tools.fetch_process_pool import (
+            _WORKER_TOKEN_ENV,
+            _build_worker_environment,
+        )
+
+        monkeypatch.setenv("OPENAI_API_KEY", "secret-openai-key")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "secret-aws-key")
+        monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:10808")
+
+        env = _build_worker_environment("worker-token-123")
+
+        assert env[_WORKER_TOKEN_ENV] == "worker-token-123"
+        assert env["PATH"]
+        assert env["HTTPS_PROXY"] == "http://127.0.0.1:10808"
+        assert "OPENAI_API_KEY" not in env
+        assert "AWS_SECRET_ACCESS_KEY" not in env
+
+    def test_web_fetch_and_web_search_clamp_timeout_bounds(self):
+        from backend.tools import web_tools
+
+        captured_fetch = {}
+
+        def fake_fetch(url, timeout=30, check_abort=None):
+            captured_fetch["timeout"] = timeout
+            return "ok"
+
+        with patch("backend.tools.web_tools._fetch_webpage_content", side_effect=fake_fetch):
+            web_tools.web_fetch("https://example.com", timeout=9999)
+            assert captured_fetch["timeout"] == 120
+            web_tools.web_fetch("https://example.com", timeout=-5)
+            assert captured_fetch["timeout"] == 1
+
+        captured_search = {}
+
+        def fake_search(query, timeout, cfg, max_results=80):
+            captured_search["timeout"] = timeout
+            return [{"title": "T", "url": "https://example.com", "description": ""}]
+
+        with patch("backend.tools.web_tools._search_with_searxng", side_effect=fake_search), patch(
+            "backend.tools.web_tools._get_config", return_value={"searxng_timeout": 10}
+        ):
+            web_tools.web_search("q", timeout=9999)
+            assert captured_search["timeout"] == 120
+            web_tools.web_search("q", timeout=0)
+            assert captured_search["timeout"] == 1
+
+    def test_ssrf_redirect_to_disallowed_scheme_fails_immediately_without_fallback(self):
+        from backend.tools import web_tools
+
+        def redirect_to_file(request):
+            request.send_response(302)
+            request.send_header("Location", "file:///etc/passwd")
+            request.end_headers()
+
+        real_validate = web_tools._validate_fetch_target_network
+        with _LocalFetchServer(
+            {"/start": redirect_to_file},
+            allow_private_network=False,
+        ) as base_url:
+            start_url = f"{base_url}/start"
+
+            def allow_only_initial_hop(url, *, allow_private_network=False):
+                if url == start_url:
+                    return url
+                return real_validate(url, allow_private_network=allow_private_network)
+
+            cfg = _curl_hedge_fetch_config()
+            cfg["allow_private_network_fetch"] = False
+            cfg["fetch_retry_count"] = 2
+            with patch(
+                "backend.tools.web_tools._validate_fetch_target_network",
+                side_effect=allow_only_initial_hop,
+            ), patch(
+                "backend.tools.web_tools._get_fetch_config",
+                return_value=cfg,
+            ), patch(
+                "backend.tools.web_tools._fetch_with_crawl4ai",
+                side_effect=AssertionError("crawl4ai must not run after scheme SSRF error"),
+            ):
+                with pytest.raises(web_tools.FetchSecurityError, match="unsupported URL scheme"):
+                    web_tools._fetch_webpage_content(start_url, timeout=5)
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "http://metadata/latest/meta-data/",
+            "http://service.internal/secret",
+            "http://printer.local/status",
+            "http://host.docker.internal/admin",
+            "http://unresolvable.invalid/secret",
+        ],
+    )
+    @pytest.mark.parametrize("proxy", [None, "http://127.0.0.1:8080"])
+    def test_ssrf_blocks_internal_hostnames_and_dns_gaierror_with_or_without_proxy(
+        self, url, proxy
+    ):
+        from backend.tools import web_tools
+
+        cfg = _curl_hedge_fetch_config()
+        cfg["allow_private_network_fetch"] = False
+        cfg["fetch_proxy"] = proxy
+        with patch(
+            "backend.tools.web_tools.socket.getaddrinfo",
+            side_effect=socket.gaierror(-2, "Name or service not known"),
+        ), patch(
+            "backend.tools.web_tools._get_fetch_config",
+            return_value=cfg,
+        ), patch(
+            "backend.tools.web_tools._fetch_with_curl_hedged",
+            side_effect=AssertionError("curl must not run when DNS or hostname check fails"),
+        ), patch(
+            "backend.tools.web_tools._fetch_with_crawl4ai",
+            side_effect=AssertionError("crawl4ai fallback must not run when DNS or hostname check fails"),
+        ):
+            with pytest.raises(web_tools.FetchSecurityError):
+                web_tools._fetch_webpage_content(url, timeout=5)
+
+    def test_dns_rebinding_pinning_passes_resolve_to_curl_and_curl_cffi_when_no_proxy(self):
+        import asyncio
+        from curl_cffi import CurlOpt
+        from backend.tools import fetch_worker_runtime, web_tools
+
+        fake_addrinfo = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+        ]
+        captured_curl_argvs = []
+
+        def fake_run_subprocess(args, timeout, check_abort, **kwargs):
+            captured_curl_argvs.append(list(args))
+            out_idx = args.index("--output") + 1
+            Path(args[out_idx]).write_text("pinned body", encoding="utf-8")
+            stdout = (
+                f"\n{web_tools._FETCH_META_MARKER}"
+                '{"status_code":200,"final_url":"https://pinned.example.org/doc","content_type":"text/plain"}\n'
+            )
+            return stdout, "", 0
+
+        with patch("backend.tools.web_tools.socket.getaddrinfo", return_value=fake_addrinfo), patch(
+            "backend.tools.web_tools._run_subprocess_with_abort",
+            side_effect=fake_run_subprocess,
+        ):
+            web_tools._fetch_with_curl(
+                url="https://pinned.example.org/doc",
+                timeout=5,
+                proxy=None,
+                headers={},
+                cookie_jar_path=None,
+                allow_private_network=False,
+            )
+            web_tools._fetch_with_curl(
+                url="https://pinned.example.org/doc",
+                timeout=5,
+                proxy="http://127.0.0.1:8080",
+                headers={},
+                cookie_jar_path=None,
+                allow_private_network=False,
+            )
+
+        assert "--resolve" in captured_curl_argvs[0]
+        resolve_idx = captured_curl_argvs[0].index("--resolve")
+        assert captured_curl_argvs[0][resolve_idx + 1] == "pinned.example.org:443:93.184.216.34"
+        assert "--resolve" not in captured_curl_argvs[1]
+
+        recorded_options = []
+
+        class FakeResponse:
+            status_code = 200
+            headers = {"Content-Type": "text/plain"}
+            url = "https://pinned.example.org/doc"
+            encoding = "utf-8"
+
+            async def aiter_content(self):
+                yield b"ok"
+
+            async def aclose(self):
+                pass
+
+        class FakeAsyncSession:
+            def __init__(self, *args, **kwargs):
+                self.curl_options = {}
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def get(self, *args, **kwargs):
+                recorded_options.append(dict(self.curl_options))
+                return FakeResponse()
+
+        with patch("backend.tools.web_tools.socket.getaddrinfo", return_value=fake_addrinfo), patch(
+            "curl_cffi.requests.AsyncSession",
+            FakeAsyncSession,
+        ):
+            asyncio.run(
+                fetch_worker_runtime.handle(
+                    "curl_cffi",
+                    {
+                        "url": "https://pinned.example.org/doc",
+                        "headers": {},
+                        "timeout": 5,
+                        "impersonate": "chrome",
+                        "proxy": None,
+                        "allow_private_network_fetch": False,
+                    },
+                )
+            )
+            asyncio.run(
+                fetch_worker_runtime.handle(
+                    "curl_cffi",
+                    {
+                        "url": "https://pinned.example.org/doc",
+                        "headers": {},
+                        "timeout": 5,
+                        "impersonate": "chrome",
+                        "proxy": "http://127.0.0.1:8080",
+                        "allow_private_network_fetch": False,
+                    },
+                )
+            )
+
+        assert recorded_options[0] == {CurlOpt.RESOLVE: ["pinned.example.org:443:93.184.216.34"]}
+        assert recorded_options[1] == {}
+
+    def test_curl_redirect_clears_hop0_body_before_204_empty_final_hop(self):
+        from backend.tools import web_tools
+
+        def redirect_with_body(request):
+            body = b"<html>Stale 302 Redirect Body</html>"
+            request.send_response(302)
+            request.send_header("Location", "/empty")
+            request.send_header("Content-Type", "text/html")
+            request.send_header("Content-Length", str(len(body)))
+            request.end_headers()
+            request.wfile.write(body)
+
+        def no_content(request):
+            request.send_response(204)
+            request.end_headers()
+
+        with _LocalFetchServer(
+            {"/start": redirect_with_body, "/empty": no_content}
+        ) as base_url:
+            with pytest.raises(RuntimeError, match="empty response"):
+                web_tools._fetch_with_curl(
+                    url=f"{base_url}/start",
+                    timeout=5,
+                    proxy=None,
+                    headers={},
+                    cookie_jar_path=None,
+                    allow_private_network=True,
+                )

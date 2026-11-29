@@ -85,6 +85,37 @@ def _terminate_owned_process_group(process: subprocess.Popen[bytes]) -> None:
         process.communicate()
 
 
+_SAFE_OFFICE_ENV_KEYS = (
+    "FONTCONFIG_PATH",
+    "FONTCONFIG_FILE",
+    "LD_LIBRARY_PATH",
+    "TZ",
+    "LC_CTYPE",
+)
+
+
+def _build_office_environment(home: Path, scratch: Path) -> dict[str, str]:
+    """Build a minimal non-secret environment for headless LibreOffice conversion."""
+    environment: dict[str, str] = {
+        "PATH": os.environ.get("PATH") or "/usr/bin:/bin",
+        "LANG": os.environ.get("LANG") or "C.UTF-8",
+        "LC_ALL": os.environ.get("LC_ALL") or "C.UTF-8",
+        "HOME": str(home),
+        "TMPDIR": str(scratch),
+        "http_proxy": "http://127.0.0.1:9",
+        "https_proxy": "http://127.0.0.1:9",
+        "HTTP_PROXY": "http://127.0.0.1:9",
+        "HTTPS_PROXY": "http://127.0.0.1:9",
+        "NO_PROXY": "",
+        "no_proxy": "",
+    }
+    for key in _SAFE_OFFICE_ENV_KEYS:
+        value = os.environ.get(key)
+        if value:
+            environment[key] = value
+    return environment
+
+
 def render_office_to_pdf(
     source: str | Path,
     config: ReadFileConfig,
@@ -105,64 +136,56 @@ def render_office_to_pdf(
             "LibreOffice Writer/Impress is not installed",
         )
     temporary = tempfile.TemporaryDirectory(prefix="read-file-office-")
-    root = Path(temporary.name)
-    home = root / "home"
-    scratch = root / "tmp"
-    home.mkdir()
-    scratch.mkdir()
-    command = _build_office_command(source_path, root / "profile", root / "output", executable)
-    environment = os.environ.copy()
-    environment.update(
-        {
-            "HOME": str(home),
-            "TMPDIR": str(scratch),
-            "http_proxy": "http://127.0.0.1:9",
-            "https_proxy": "http://127.0.0.1:9",
-            "HTTP_PROXY": "http://127.0.0.1:9",
-            "HTTPS_PROXY": "http://127.0.0.1:9",
-            "NO_PROXY": "",
-            "no_proxy": "",
-        }
-    )
-    process = subprocess.Popen(
-        command,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
-        close_fds=True,
-        cwd=str(root),
-        env=environment,
-    )
-    deadline = time.monotonic() + config.office_timeout_seconds
-    stdout = b""
-    stderr = b""
-    while process.poll() is None:
-        if check_abort and check_abort():
-            _terminate_owned_process_group(process)
-            temporary.cleanup()
-            raise ReadFileError(ReadFileErrorCode.ABORTED, "request was cancelled")
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            _terminate_owned_process_group(process)
-            temporary.cleanup()
+    process: subprocess.Popen[bytes] | None = None
+    try:
+        root = Path(temporary.name)
+        home = root / "home"
+        scratch = root / "tmp"
+        home.mkdir()
+        scratch.mkdir()
+        command = _build_office_command(source_path, root / "profile", root / "output", executable)
+        environment = _build_office_environment(home, scratch)
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+            close_fds=True,
+            cwd=str(root),
+            env=environment,
+        )
+        deadline = time.monotonic() + config.office_timeout_seconds
+        stdout = b""
+        stderr = b""
+        while process.poll() is None:
+            if check_abort and check_abort():
+                _terminate_owned_process_group(process)
+                raise ReadFileError(ReadFileErrorCode.ABORTED, "request was cancelled")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _terminate_owned_process_group(process)
+                raise ReadFileError(
+                    ReadFileErrorCode.OFFICE_CONVERSION_FAILED,
+                    "LibreOffice conversion timed out",
+                )
+            try:
+                stdout, stderr = process.communicate(timeout=min(0.1, remaining))
+            except subprocess.TimeoutExpired:
+                continue
+        output_path = root / "output" / f"{source_path.stem}.pdf"
+        if process.returncode != 0 or not output_path.is_file() or output_path.stat().st_size == 0:
+            detail = (stderr or stdout).decode("utf-8", errors="replace")[-300:]
             raise ReadFileError(
                 ReadFileErrorCode.OFFICE_CONVERSION_FAILED,
-                "LibreOffice conversion timed out",
+                f"LibreOffice did not produce a PDF: {detail}",
             )
-        try:
-            stdout, stderr = process.communicate(timeout=min(0.1, remaining))
-        except subprocess.TimeoutExpired:
-            continue
-    output_path = root / "output" / f"{source_path.stem}.pdf"
-    if process.returncode != 0 or not output_path.is_file() or output_path.stat().st_size == 0:
-        detail = (stderr or stdout).decode("utf-8", errors="replace")[-300:]
-        temporary.cleanup()
-        raise ReadFileError(
-            ReadFileErrorCode.OFFICE_CONVERSION_FAILED,
-            f"LibreOffice did not produce a PDF: {detail}",
-        )
-    from .pdf_chunker import inspect_pdf
+        from .pdf_chunker import inspect_pdf
 
-    inspect_pdf(output_path, None, config)
-    return TemporaryPDF(output_path, source_path.suffix.lower().lstrip("."), temporary)
+        inspect_pdf(output_path, None, config)
+        return TemporaryPDF(output_path, source_path.suffix.lower().lstrip("."), temporary)
+    except BaseException:
+        if process is not None and process.poll() is None:
+            _terminate_owned_process_group(process)
+        temporary.cleanup()
+        raise

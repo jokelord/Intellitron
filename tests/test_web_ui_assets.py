@@ -14,7 +14,7 @@ def image_config(*, user='', assistant='', welcome=''):
     current = ConfigLoader().load(reload=True)
     return replace(current, web_ui=WebUIConfig(
         message_avatar={'user_image_path':user, 'assistant_image_path':assistant, 'size_px':32},
-        vision_welcome={'title':'欢迎', 'description':'说明', 'icon_image_path':welcome},
+        welcome={'title':'欢迎', 'vision_tips':'说明', 'icon_image_path':welcome},
     ))
 
 
@@ -24,7 +24,7 @@ def test_config_returns_fetchable_web_ui_asset_urls_without_mutating_raw_config(
         image.write_bytes(f'image-{index}'.encode())
     replacement = image_config(user=str(images[0]), assistant=str(images[1]), welcome=str(images[2]))
     before_avatar = replacement.web_ui.message_avatar.copy()
-    before_welcome = replacement.web_ui.vision_welcome.copy()
+    before_welcome = replacement.web_ui.welcome.copy()
     monkeypatch.setattr(main_mod, 'reload_config', lambda:replacement)
     client = access_security.client(main_mod.app)
     response = client.get('/config')
@@ -32,7 +32,7 @@ def test_config_returns_fetchable_web_ui_asset_urls_without_mutating_raw_config(
     components = response.json()['webUI']['components']
     urls = [components['message_avatar']['user_image_path'],
             components['message_avatar']['assistant_image_path'],
-            components['vision_welcome']['icon_image_path']]
+            components['welcome']['icon_image_path']]
     for index, url in enumerate(urls):
         assert re.fullmatch(r'/v1/webui/assets/[0-9a-f]{24}', url)
         fetched = client.get(url)
@@ -40,7 +40,7 @@ def test_config_returns_fetchable_web_ui_asset_urls_without_mutating_raw_config(
         assert fetched.content == images[index].read_bytes()
         assert fetched.headers['content-type'].startswith('image/')
     assert replacement.web_ui.message_avatar == before_avatar
-    assert replacement.web_ui.vision_welcome == before_welcome
+    assert replacement.web_ui.welcome == before_welcome
     assert str(tmp_path) not in str(components)
 
 
@@ -80,9 +80,9 @@ def test_public_prefixed_paths_preserve_existing_static_url_semantics(monkeypatc
     components = response.json()['webUI']['components']
     assert components['message_avatar']['user_image_path'] == expected
     assert components['message_avatar']['assistant_image_path'] == expected
-    assert components['vision_welcome']['icon_image_path'] == expected
+    assert components['welcome']['icon_image_path'] == expected
     assert replacement.web_ui.message_avatar['user_image_path'] == configured
-    assert replacement.web_ui.vision_welcome['icon_image_path'] == configured
+    assert replacement.web_ui.welcome['icon_image_path'] == configured
 
 
 @pytest.mark.parametrize('configured', ['public/missing.jpg', 'public/../private.jpg', 'public/%2e%2e/private.jpg', 'public/escape.jpg'])
@@ -108,7 +108,7 @@ def test_existing_web_url_semantics_are_preserved(monkeypatch, value):
     serialized = main_mod._serialize_web_ui_components(replacement)
     assert serialized['message_avatar']['user_image_path'] == value
     assert serialized['message_avatar']['assistant_image_path'] == value
-    assert serialized['vision_welcome']['icon_image_path'] == value
+    assert serialized['welcome']['icon_image_path'] == value
 
 
 @pytest.mark.parametrize('value', [
@@ -125,9 +125,9 @@ def test_config_omits_unresolved_filesystem_references(monkeypatch, tmp_path, ac
     components = response.json()['webUI']['components']
     assert components['message_avatar']['user_image_path'] is None
     assert components['message_avatar']['assistant_image_path'] is None
-    assert components['vision_welcome']['icon_image_path'] is None
+    assert components['welcome']['icon_image_path'] is None
     assert replacement.web_ui.message_avatar['user_image_path'] == value
-    assert replacement.web_ui.vision_welcome['icon_image_path'] == value
+    assert replacement.web_ui.welcome['icon_image_path'] == value
 
 
 @pytest.mark.parametrize('value', ['/qwen.png', '/qwen.png?v=1#preview', '/qwen%20icon.png'])
@@ -144,7 +144,7 @@ def test_public_root_url_is_retained_only_when_backed_by_public_file(monkeypatch
     components = main_mod._serialize_web_ui_components(replacement)
     assert components['message_avatar']['user_image_path'] == value
     assert components['message_avatar']['assistant_image_path'] is None
-    assert components['vision_welcome']['icon_image_path'] is None
+    assert components['welcome']['icon_image_path'] is None
 
 
 @pytest.mark.parametrize('deleted', [False, True])
@@ -205,7 +205,7 @@ def test_configured_assets_also_work_through_strict_local_no_gateway_channel(mon
                                           local_frontend_port=13000, local_backend_port=18090)
     monkeypatch.setattr(main_mod.app.state, 'access_security_runtime', local_runtime)
     client = TestClient(main_mod.app, base_url='http://localhost:13000', client=('127.0.0.1',12345))
-    url = client.get('/config').json()['webUI']['components']['vision_welcome']['icon_image_path']
+    url = client.get('/config').json()['webUI']['components']['welcome']['icon_image_path']
     assert re.fullmatch(r'/v1/webui/assets/[0-9a-f]{24}', url)
     assert client.get(url).content == b'local-image'
     assert client.get(url, headers={'origin':'https://evil.example'}).status_code == 403

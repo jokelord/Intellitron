@@ -532,3 +532,101 @@ for(const pageMode of ['text','vision'] as const)test(`${pageMode} mismatched v2
   assert.match(h.text(),/工具目录.*无效.*刷新/);
   assert.equal(h.renderer.findOne((n:any)=>n.type==='button'&&n.props['aria-label']==='发送').props.disabled,true);
 });
+
+for (const pageMode of ['text', 'vision'] as const) {
+  for (const [uiAgentMode, bookmarkMode] of [[true, 'chat'], [false, 'agent']] as const) {
+    test(`${pageMode} Stop routes by recovered ${bookmarkMode} mode even when UI setting is ${uiAgentMode ? 'Agent' : 'Chat'}`, async t => {
+      const h = routeHarness(t, pageMode, uiAgentMode, pageMode, {
+        recover: true,
+        recoveryBookmarkMode: bookmarkMode,
+      });
+      await h.settle();
+      await h.restore();
+      assert.match(h.text(), /Recovered answer 2/);
+      h.renderer.click(h.renderer.findOne((node: any) => node.type === 'button' && node.props.title === '停止'));
+      await h.settle();
+      const expectedStopPath = bookmarkMode === 'agent' ? '/v1/agent/stop' : '/v1/chat/stop';
+      const unexpectedStopPath = bookmarkMode === 'agent' ? '/v1/chat/stop' : '/v1/agent/stop';
+      const stopCall = h.calls.find(call => call.path === expectedStopPath);
+      assert.ok(stopCall, `expected ${expectedStopPath}, saw ${JSON.stringify(h.calls.map(c => c.path))}`);
+      assert.equal(h.calls.some(call => call.path === unexpectedStopPath), false);
+      if (bookmarkMode === 'agent') {
+        assert.equal(stopCall.body.session_id, h.recoveredSessionId);
+        assert.equal(stopCall.body.expected_request_id, h.recoveredRequestId);
+      } else {
+        assert.equal(stopCall.body.request_id, h.recoveredRequestId);
+      }
+    });
+  }
+}
+
+for (const pageMode of ['text', 'vision'] as const) {
+  for (const agentMode of [false, true]) {
+    test(`${pageMode} recovered ${agentMode ? 'Agent' : 'Chat'} premature clean EOF offers Retry banner and finalizes streaming state`, async t => {
+      const h = routeHarness(t, pageMode, agentMode, pageMode, { recover: true });
+      await h.settle();
+      await h.restore();
+      assert.match(h.text(), /Recovered answer 2/);
+      assert.equal(h.renderer.findAll((node: any) => node.type === 'button' && node.props.title === '停止').length, 1);
+
+      h.closeRecoveryPrematurely();
+      await h.settle();
+
+      assert.equal(h.renderer.findAll((node: any) => node.type === 'button' && node.props.title === '停止').length, 0);
+      assert.match(h.text(), /disconnected before completion/i);
+      const retryButton = h.renderer.findOne((node: any) => node.type === 'button' && h.renderer.text(node) === 'Retry');
+      h.renderer.click(retryButton);
+      await h.settle();
+      assert.equal(h.recoveryFetches(), 2);
+      h.finishRecovery(' resumed tail');
+      await h.settle();
+      assert.match(h.text(), /Recovered answer 2 resumed tail/);
+    });
+  }
+}
+
+test('Text page recovered Chat surfaces producer error payload on active assistant bubble', async t => {
+  const h = routeHarness(t, 'text', false, 'text', { recover: true });
+  await h.settle();
+  await h.restore();
+  h.emitRecoveredDomain({ type: 'error', error: 'Upstream LLM crashed' });
+  h.emitRecoveredDomain({ type: 'done', request_id: h.recoveredRequestId, session_id: h.recoveredSessionId });
+  await h.settle();
+  assert.match(h.text(), /流式中断: Upstream LLM crashed/);
+});
+
+test('Text page surfaces Stop API failure visibly in composer notices', async t => {
+  const h = routeHarness(t, 'text', true, 'text', { stopRejected: true });
+  await h.settle();
+  h.holdResponses();
+  await h.submit('Stop failure test');
+  h.renderer.click(h.renderer.findOne((node: any) => node.type === 'button' && node.props.title === '停止'));
+  await h.settle();
+  assert.match(h.text(), /停止 Agent 失败/);
+});
+
+for (const pageMode of ['text', 'vision'] as const) {
+  for (const agentMode of [false, true]) {
+    test(`${pageMode} ${agentMode ? 'Agent' : 'Chat'} Restore ending with standalone manual compact settles terminally and commits migration without error`, async t => {
+      const h = routeHarness(t, pageMode, agentMode, pageMode, {
+        recover: true,
+        recoverLegacyBookmark: true,
+        recoverEndsWithManualCompact: true,
+      });
+      await h.settle();
+      const legacyKey = agentMode ? `llm-agent-session-bookmark:${pageMode}` : `llm-chat-transcript:${pageMode}`;
+      assert.equal(h.storage.has(legacyKey), true);
+      assert.equal(h.storage.has(`llm-session-hub-bookmark:${pageMode}`), false);
+
+      await h.restore();
+
+      assert.match(h.text(), /Recovered task 1/);
+      assert.match(h.text(), /Recovered answer 1/);
+      assert.match(h.text(), /Recovered manual compact summary/);
+      assert.doesNotMatch(h.text(), /disconnected before completion|Retry/i);
+      assert.equal(h.renderer.findAll((node: any) => node.type === 'button' && node.props.title === '停止').length, 0);
+      assert.equal(h.storage.has(legacyKey), false, 'commitMigration must retire legacy bookmark on terminal manual compact');
+      assert.equal(h.storage.has(`llm-session-hub-bookmark:${pageMode}`), true, 'commitMigration must persist canonical bookmark');
+    });
+  }
+}

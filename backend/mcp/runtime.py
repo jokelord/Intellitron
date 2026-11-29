@@ -7,12 +7,57 @@ from __future__ import annotations
 import asyncio
 from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
+import logging
+import re
 import threading
 import time
+from backend.security.environment_builder import (
+    _SECRET_ENVIRONMENT_NAME,
+    _SENSITIVE_ENVIRONMENT_PREFIXES,
+)
 from .catalog import validate_instance
 from .contracts import (MCPServerCatalog,MCPServerDescription,MCPInvocationBinding,
     MCPToolInvocationResult,CancellationReceipt,CleanupReceipt)
 from .transport import MCPConnection,MCPTransportError
+
+logger = logging.getLogger(__name__)
+_ANSI_ESCAPE_RE = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
+_CONTROL_CHAR_RE = re.compile(r'[\x00-\x1f\x7f]+')
+_MAX_DISCOVERY_STDERR_CHARS = 512
+
+
+def _format_stderr_snippet(
+    connection: MCPConnection,
+    cfg=None,
+    limit: int = _MAX_DISCOVERY_STDERR_CHARS,
+) -> str:
+    handle = getattr(connection, 'handle', None)
+    raw = getattr(handle, 'stderr', None)
+    if not raw:
+        return ''
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        text = bytes(raw).decode('utf-8', errors='replace')
+    else:
+        text = str(raw)
+    text = _ANSI_ESCAPE_RE.sub('', text)
+    text = _CONTROL_CHAR_RE.sub(' ', text)
+    sanitized = ' '.join(text.split())
+    env_map = getattr(cfg, 'env', None)
+    if env_map:
+        for key, value in env_map.items():
+            if (
+                isinstance(key, str)
+                and isinstance(value, str)
+                and value
+                and (
+                    _SECRET_ENVIRONMENT_NAME.search(key)
+                    or key.upper().startswith(_SENSITIVE_ENVIRONMENT_PREFIXES)
+                )
+            ):
+                sanitized = sanitized.replace(value, '[REDACTED]')
+    if len(sanitized) > limit:
+        return sanitized[:limit - 3] + '...'
+    return sanitized
 
 
 @dataclass
@@ -99,6 +144,17 @@ class MCPRuntime:
                     clean=await connection.close()
                     if clean: self._discovery_owners.remove(connection)
                     code=getattr(exc,'code','mcp_server_unavailable')
+                    stderr_snippet=_format_stderr_snippet(connection, cfg)
+                    if stderr_snippet:
+                        logger.warning(
+                            "MCP startup discovery failed for server %r (code=%s, error=%s: %s); stderr=%r",
+                            cfg.name, code, type(exc).__name__, str(exc), stderr_snippet,
+                        )
+                    else:
+                        logger.warning(
+                            "MCP startup discovery failed for server %r (code=%s, error=%s: %s)",
+                            cfg.name, code, type(exc).__name__, str(exc),
+                        )
                     desc=MCPServerDescription(cfg.name,False,'',(),code,'MCP discovery failed',cfg.launch_fingerprint)
                 servers.append(desc)
             associations={cfg.name:cfg.skills for cfg in self.config.servers}

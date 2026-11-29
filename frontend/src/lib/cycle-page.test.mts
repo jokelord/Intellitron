@@ -201,3 +201,53 @@ test('ordinary llm_done cannot clear a scheduled turn started immediately afterw
   assert.equal(scheduledAssistant?.agentSteps?.some((step) => step.content === 'scheduled thought'), true);
   assert.equal(harness.projection.runRef.current?.assistantMessageId, scheduledTurn.assistantMessageId);
 });
+
+test('Cycle coordinator_2 -> basic_agent handoff does not duplicate finalContent and stop() finalizes execution bubble', async () => {
+  const harness = createProjectionHarness();
+  harness.setMessages([{ id: 'cycle-assistant', role: 'assistant', content: '', timestamp: new Date(0), isStreaming: true, agentSteps: [], bubbleKind: 'cycle' }]);
+  harness.projection.beginTurn('cycle-assistant');
+
+  await harness.projection.dispatch({
+    type: 'agent_step',
+    step_type: 'dispatch',
+    dispatch_id: 'handoff-1',
+    dispatch_kind: 'secondary_handoff',
+    display_slot: 'after_body',
+    dispatch_status: 'completed',
+    dispatch_stage: 'handoff',
+    dispatch_target_agent: 'basic_agent',
+    event_sequence: 1,
+  }, true);
+  await harness.projection.dispatch({
+    type: 'timeline_event',
+    event: { kind: 'agent_switched', source: 'coordinator_2', target: 'basic_agent' },
+    event_sequence: 2,
+  }, true);
+  await harness.projection.dispatch({ type: 'llm_chunk', content: 'Executed result', event_sequence: 3 }, true);
+  await harness.projection.dispatch({ type: 'llm_done', content: 'Executed result', event_sequence: 4 }, true);
+
+  const assistants = harness.getMessages().filter((message) => message.role === 'assistant');
+  assert.equal(assistants.length, 2);
+  assert.equal(assistants[0].content, '', 'coordinator bubble must not receive duplicated finalContent');
+  assert.equal(assistants[1].bubbleKind, 'execution');
+  assert.equal(assistants[1].content, 'Executed result');
+  assert.equal(assistants[1].isStreaming, false);
+
+  // Also verify stop() finalizes executionAssistantMessageId mid-stream.
+  const stopHarness = createProjectionHarness();
+  stopHarness.setMessages([{ id: 'cycle-assistant-2', role: 'assistant', content: '', timestamp: new Date(0), isStreaming: true, agentSteps: [], bubbleKind: 'cycle' }]);
+  stopHarness.projection.beginTurn('cycle-assistant-2');
+  await stopHarness.projection.dispatch({
+    type: 'timeline_event',
+    event: { kind: 'agent_switched', source: 'coordinator_2', target: 'basic_agent' },
+    event_sequence: 1,
+  }, true);
+  stopHarness.projection.stop();
+
+  const stoppedAssistants = stopHarness.getMessages().filter((message) => message.role === 'assistant');
+  assert.equal(stoppedAssistants.length, 2);
+  for (const bubble of stoppedAssistants) {
+    assert.equal(bubble.isStreaming, false);
+    assert.equal(bubble.metadata?.cycle_stopped, true);
+  }
+});

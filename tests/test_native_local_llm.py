@@ -94,3 +94,18 @@ def test_native_provider_duplicate_call_ids_rejected_before_execution():
 def test_uninitialized_legacy_model_has_no_native_session():
     m = LocalLLMModel.__new__(LocalLLMModel)
     assert m.native_tool_protocol is False
+
+
+def test_legacy_text_provider_duplicate_tool_call_ids_rejected():
+    service = MagicMock()
+    service.config = SimpleNamespace(inference=SimpleNamespace(tool_protocol='legacy_text'))
+    legacy_session = SimpleNamespace(tool_protocol='legacy_text', last_compactable_llm_messages=None)
+    m = LocalLLMModel(llm_service=service, session=legacy_session)
+    calls = [
+        {'id': 'dup-1', 'type': 'function', 'function': {'name': 'read_file', 'arguments': {'file_path': 'a'}}},
+        {'id': 'dup-1', 'type': 'function', 'function': {'name': 'read_file', 'arguments': {'file_path': 'b'}}},
+    ]
+    with pytest.raises(TextToolProtocolError) as caught:
+        m._resolve_assistant_control('', calls, [Read()])
+    assert caught.value.code == 'duplicate_tool_call_id'
+    assert 'dup-1' in str(caught.value)

@@ -540,6 +540,21 @@ export function createTextAgentSessionHandlers(
         return;
       }
       const run = currentRun(runRef);
+      if (projection.kind === 'compact_started' || projection.kind === 'compact_delta' || projection.kind === 'compact_completed' || projection.kind === 'compact_failed') {
+        if (!projection.summaryMessageId) return;
+        const compactOptions = run && (projection.kind !== 'compact_started' || projection.trigger === 'auto')
+          ? { insertBeforeMessageId: run.assistantMessageId }
+          : undefined;
+        applyCompactProjection(projection, environment.setMessages as never, environment.newlyCompactMarkedRef as never, compactOptions);
+        if (projection.kind === 'compact_started') {
+          environment.setMessages((previous) => previous.map((message) => (
+            message.id === projection.summaryMessageId
+              ? { ...message, timestamp: environment.now() }
+              : message
+          )));
+        }
+        return;
+      }
       if (!run) return;
       if (timelineEvent.kind === 'agent_switched' && timelineEvent.source === 'coordinator_2') {
         if (run.secondaryHandoffExecutionBubblePendingAgentSwitch) {
@@ -557,17 +572,6 @@ export function createTextAgentSessionHandlers(
         }
       }
       if (projection.kind === 'noop') return;
-      if (projection.kind === 'compact_started' || projection.kind === 'compact_delta' || projection.kind === 'compact_completed' || projection.kind === 'compact_failed') {
-        applyCompactProjection(projection, environment.setMessages as never, environment.newlyCompactMarkedRef as never, { insertBeforeMessageId: run.assistantMessageId });
-        if (projection.kind === 'compact_started') {
-          environment.setMessages((previous) => previous.map((message) => (
-            message.id === projection.summaryMessageId
-              ? { ...message, timestamp: environment.now() }
-              : message
-          )));
-        }
-        return;
-      }
       environment.setMessages((previous) => {
         if (projection.kind === 'chat_chunk') {
           if (projection.messageId && projection.messageId !== run.assistantMessageId) {

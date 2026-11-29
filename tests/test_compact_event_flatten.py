@@ -26,13 +26,18 @@ def _patch_compact_orchestrator(monkeypatch):
     from backend.config import get_config
 
     cfg = get_config()
-    cfg.compact.validation_min_summary_chars = 1
-    cfg.compact.validation_min_summary_prompt_ratio = 0.0
-    cfg.compact.validation_require_summary_sections = False
-    app.state.compact_orchestrator = CompactOrchestrator(
-        llm_service=_StubLLM(),
-        config=cfg.compact,
-        prompts=cfg.agent_prompts.compaction,
+    monkeypatch.setattr(cfg.compact, "validation_min_summary_chars", 1)
+    monkeypatch.setattr(cfg.compact, "validation_min_summary_prompt_ratio", 0.0)
+    monkeypatch.setattr(cfg.compact, "validation_require_summary_sections", False)
+    monkeypatch.setattr(
+        app.state,
+        "compact_orchestrator",
+        CompactOrchestrator(
+            llm_service=_StubLLM(),
+            config=cfg.compact,
+            prompts=cfg.agent_prompts.compaction,
+        ),
+        raising=False,
     )
 
 

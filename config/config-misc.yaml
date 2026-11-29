@@ -8,7 +8,7 @@ compact:
   # 压缩策略二选一（默认 performance）：
   # 'performance' (max_context * ratio) or 'utilization' (max_context - 当前待输出的 reserve - 预留量 buffer)
   strategy: performance
-  performance_ratio: 0.4
+  performance_ratio: 0.7
   utilization_summary_reserve: 20000
   utilization_buffer: 13000
   max_summary_tokens: 18000

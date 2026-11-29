@@ -23,11 +23,14 @@ def compute_threshold(
     if config.strategy == "performance":
         return int(max_context_length * config.performance_ratio)
     if config.strategy == "utilization":
-        return (
+        threshold = (
             max_context_length
             - config.utilization_summary_reserve
             - config.utilization_buffer
         )
+        if threshold <= 0:
+            return max(1, int(max_context_length * 0.5))
+        return threshold
     raise ValueError(
         f"Unknown strategy: {config.strategy!r}. Expected 'performance' or 'utilization'."
     )

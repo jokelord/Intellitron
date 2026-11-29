@@ -603,3 +603,72 @@ async def test_chat_hub_legacy_recovery_route_is_thin_shared_subscriber_adapter(
 
     assert called == [(entry, 0)]
     assert frames == ['data: {"type":"done","event_sequence":1}\n\n']
+
+
+@pytest.mark.asyncio
+async def test_chat_hub_abandon_if_unaccepted_closes_generation_for_bound_subscriber():
+    from backend.agent.session_hub import AgentSessionHub
+    from backend.session_hub_runtime import SessionProducerPublisher
+
+    runtime = SessionHubRuntime()
+    hub = AgentSessionHub()
+    entry = runtime.register(session_id="chat-abandon-eof", kind="chat", hub=hub)
+    token = hub.claim_producer()
+    assert token is not None
+    registry = RequestLifecycleRegistry()
+    reservation = registry.reserve(
+        request_id="req-abandon-eof",
+        request_kind="chat",
+        context_identity="chat-abandon-eof",
+        payload_fingerprint="0" * 64,
+    )
+    publisher = SessionProducerPublisher(
+        entry=entry,
+        request_id=reservation.request_id,
+        producer_token=token,
+        request_lifecycle_registry=registry,
+        reservation_token=reservation.registration_token,
+    )
+
+    subscriber = subscribe_session_hub(entry, 0, heartbeat_seconds=0.02)
+    # Wait for subscriber to register and emit one heartbeat while generation is open.
+    assert await asyncio.wait_for(anext(subscriber), timeout=1) == ": ping\n\n"
+    assert hub.subscriber_count == 1
+
+    assert publisher.abandon_if_unaccepted() is True
+    assert hub.close_reason == "abandoned"
+    assert hub.has_active_producer is False
+
+    # Subscriber must immediately receive EOF instead of hanging on ": ping\n\n".
+    with pytest.raises(StopAsyncIteration):
+        await asyncio.wait_for(anext(subscriber), timeout=1)
+    assert hub.subscriber_count == 0
+
+
+@pytest.mark.asyncio
+async def test_chat_hub_preaccept_failure_closes_sse_response_instead_of_hanging():
+    app, registry, _runtime, store = _app()
+    request = _chat_request(request_id="018f6f44-75f4-7def-b746-01a31bc3c299", session_id="chat-preaccept-fail")
+
+    # Pre-create the record and make display asset acceptance fail before lifecycle accept.
+    record = store.get_or_create("chat-preaccept-fail", runtime=app.state.session_hub_runtime)
+
+    def _fail_before_accept(*_args, **_kwargs):
+        raise RuntimeError("injected pre-accept failure")
+
+    record.accept_display_assets = _fail_before_accept
+
+    response = await _start(app, request, _source(_delta(content="never")))
+
+    # Drain response body iterator with a strict timeout; must terminate cleanly (EOF).
+    frames = []
+
+    async def _drain():
+        async for frame in response.body_iterator:
+            frames.append(frame)
+
+    await asyncio.wait_for(_drain(), timeout=2)
+    assert frames == []
+    assert record.hub.close_reason == "abandoned"
+    assert record.hub.has_active_producer is False
+    assert _reservation_was_abandoned(registry, request) is True

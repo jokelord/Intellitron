@@ -2141,13 +2141,19 @@ class LLMService:
             # provider and close its blocking upstream HTTP response.
             worker_stop.set()
             if request_id:
-                abort_request_by_id(request_id)
+                if self._active_backend == "sglang":
+                    abort_request_by_id(request_id, sglang_url=self.sglang_api_url)
+                else:
+                    abort_request_by_id(request_id)
                 abort_issued = True
             raise
         finally:
             worker_stop.set()
             if request_id and not stream_finished and not abort_issued:
-                abort_request_by_id(request_id)
+                if self._active_backend == "sglang":
+                    abort_request_by_id(request_id, sglang_url=self.sglang_api_url)
+                else:
+                    abort_request_by_id(request_id)
             if t.is_alive():
                 await asyncio.to_thread(t.join)
 
@@ -2155,6 +2161,19 @@ class LLMService:
     def active_backend(self) -> Optional[str]:
         """返回当前活跃的推理后端名称：sglang / vllm / openai_proxy / mock / None"""
         return self._active_backend
+
+    @property
+    def sglang_api_url(self) -> Optional[str]:
+        """Return SGLang server base URL (without /v1) for targeted abort calls."""
+        if self._active_backend != "sglang":
+            return None
+        provider_url = getattr(self._provider, "_api_url", None)
+        if isinstance(provider_url, str) and provider_url:
+            base = provider_url.rstrip("/")
+            if base.endswith("/v1"):
+                base = base[:-3]
+            return base
+        return f"http://{self.config.sglang.host}:{self.config.sglang.port}"
 
     @property
     def is_ready(self) -> bool:

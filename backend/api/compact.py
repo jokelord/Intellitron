@@ -30,10 +30,15 @@ from pydantic import BaseModel, Field
 from ..config import get_config
 from ..compact.types import CompactEvent, CompactEventKind, CompactRequest
 from ..compact.chat_message_filter import filter_messages_for_llm
-from ..llm_service import Message
+from ..llm_service import Message, prepare_multimodal_messages
 from backend.agent.canonical_messages import canonicalize_model_messages
 
 router = APIRouter(prefix="/v1", tags=["compact"])
+
+_SSE_HEADERS = {
+    "Cache-Control": "no-cache, no-transform",
+    "X-Accel-Buffering": "no",
+}
 
 
 class CompactRunMessage(BaseModel):
@@ -86,6 +91,87 @@ def _sse_done() -> str:
     return "data: [DONE]\n\n"
 
 
+def _claim_manual_compact(memory_record: Any) -> tuple[bool, object | None]:
+    """Check session concurrency and acquire manual compact producer ownership."""
+    if hasattr(memory_record, "try_begin_manual_compact"):
+        token = memory_record.try_begin_manual_compact()
+        return (token is not None, token)
+
+    hub = getattr(memory_record, "hub", None)
+    busy = (
+        getattr(memory_record, "deletion_started", False)
+        or not getattr(memory_record, "finished", True)
+        or (
+            hub is not None
+            and (
+                getattr(hub, "released", False)
+                or getattr(hub, "has_active_producer", False)
+            )
+        )
+    )
+    if busy:
+        return (False, None)
+    if hub is not None and hasattr(hub, "claim_producer"):
+        token = hub.claim_producer()
+        return (token is not None, token)
+    return (True, None)
+
+
+def _release_manual_compact(
+    memory_record: Any,
+    token: object | None,
+    *,
+    close_reason: str,
+) -> None:
+    if memory_record is None or token is None:
+        return
+    if hasattr(memory_record, "finish_manual_compact"):
+        memory_record.finish_manual_compact(token, close_reason=close_reason)
+        return
+    hub = getattr(memory_record, "hub", None)
+    if hub is None:
+        return
+    try:
+        hub.close(close_reason, producer_token=token)
+    finally:
+        hub.release_producer(token)
+
+
+def _append_manual_compact_boundary_to_hub(
+    memory_record: Any,
+    token: object | None,
+    started_event: CompactEvent | None,
+    completed_event: CompactEvent,
+) -> None:
+    hub = getattr(memory_record, "hub", None)
+    if hub is None or token is None or getattr(hub, "released", False):
+        return
+    started_dict = _event_to_dict(
+        started_event
+        if started_event is not None
+        else CompactEvent.started(
+            summary_message_id=completed_event.summary_message_id,
+            trigger="manual",
+            mode="chat",
+        )
+    )
+    started_dict.setdefault("trigger", "manual")
+    started_dict.setdefault("mode", "chat")
+    completed_dict = _event_to_dict(completed_event)
+    completed_dict.setdefault("trigger", "manual")
+    completed_dict.setdefault("mode", "chat")
+    payloads = (
+        {"type": "timeline_event", "event": started_dict},
+        {"type": "timeline_event", "event": completed_dict},
+    )
+    if hasattr(hub, "prepare_append_batch") and hasattr(hub, "append_batch"):
+        prepared = hub.prepare_append_batch(payloads)
+        hub.append_batch(prepared, producer_token=token)
+    else:
+        for payload in payloads:
+            hub.append(payload, producer_token=token)
+
+
 @router.post("/compact/run")
 async def run_compact(request: CompactRunRequest, raw_request: Request):
     # ----- Agent-mode routing -----
@@ -105,7 +191,10 @@ async def run_compact(request: CompactRunRequest, raw_request: Request):
                 yield _sse_line(err)
                 yield _sse_done()
             return StreamingResponse(
-                _err(), media_type="text/event-stream", status_code=503
+                _err(),
+                media_type="text/event-stream",
+                status_code=503,
+                headers=_SSE_HEADERS,
             )
         if not request.session_id:
             async def _err():
@@ -116,7 +205,10 @@ async def run_compact(request: CompactRunRequest, raw_request: Request):
                 yield _sse_line(err)
                 yield _sse_done()
             return StreamingResponse(
-                _err(), media_type="text/event-stream", status_code=400
+                _err(),
+                media_type="text/event-stream",
+                status_code=400,
+                headers=_SSE_HEADERS,
             )
 
         async def stream_agent() -> AsyncGenerator[str, None]:
@@ -135,7 +227,11 @@ async def run_compact(request: CompactRunRequest, raw_request: Request):
                 yield _sse_line(failed)
             yield _sse_done()
 
-        return StreamingResponse(stream_agent(), media_type="text/event-stream")
+        return StreamingResponse(
+            stream_agent(),
+            media_type="text/event-stream",
+            headers=_SSE_HEADERS,
+        )
 
     # ----- Chat / cycle fallthrough -----
     orchestrator = raw_request.app.state.compact_orchestrator
@@ -146,23 +242,46 @@ async def run_compact(request: CompactRunRequest, raw_request: Request):
                                       "compact orchestrator not initialized")
             yield _sse_line(err)
             yield _sse_done()
-        return StreamingResponse(_err(), media_type="text/event-stream",
-                                status_code=503)
+        return StreamingResponse(
+            _err(),
+            media_type="text/event-stream",
+            status_code=503,
+            headers=_SSE_HEADERS,
+        )
+
+    memory_record = None
+    compact_producer_token: object | None = None
+    if request.mode == "chat" and request.session_id:
+        store = getattr(raw_request.app.state, "chat_session_store", None)
+        memory_record = store.get(request.session_id) if store is not None else None
+        if memory_record is not None:
+            claimed, compact_producer_token = _claim_manual_compact(memory_record)
+            if not claimed:
+                async def _busy():
+                    err = CompactEvent.failed(
+                        CompactEvent.new_summary_id(),
+                        "session_busy",
+                        f"Chat session {request.session_id!r} has an active turn or deletion in progress",
+                    )
+                    yield _sse_line(err)
+                    yield _sse_done()
+                return StreamingResponse(
+                    _busy(),
+                    media_type="text/event-stream",
+                    headers=_SSE_HEADERS,
+                )
 
     body_messages = None
     cache_first_body_messages = None
-    memory_record = None
     memory_source_snapshot = {}
     memory_bootstrap_snapshot = {}
-    if request.messages:
-        cfg = get_config()
-        prompts_cfg = cfg.agent_prompts.compaction
-        compact_cfg = cfg.compact
-        source_messages = list(request.messages)
-        if request.mode == "chat" and request.session_id:
-            store = getattr(raw_request.app.state, "chat_session_store", None)
-            memory_record = store.get(request.session_id) if store is not None else None
-            if memory_record is not None:
+    try:
+        if request.messages:
+            cfg = get_config()
+            prompts_cfg = cfg.agent_prompts.compaction
+            compact_cfg = cfg.compact
+            source_messages = list(request.messages)
+            if request.mode == "chat" and memory_record is not None:
                 try:
                     source_messages, _bootstrap_updates = memory_record.resolve_chat_bootstrap(
                         source_messages, request.chat_history_start_ref, current_user_is_new=False)
@@ -172,43 +291,116 @@ async def run_compact(request: CompactRunRequest, raw_request: Request):
                     raise HTTPException(status_code=409, detail=str(exc)) from exc
                 memory_source_snapshot = memory_record.local_memory_source_snapshot()
                 memory_bootstrap_snapshot = memory_record.local_memory_bootstrap_snapshot()
-        filtered_messages = filter_messages_for_llm(
-            source_messages,
-            prompts_cfg,
-        )
-        body_messages = canonicalize_model_messages(filtered_messages)
-        cache_first_source = body_messages
-        if (
-            compact_cfg.prompt_shape == "cache_first_tail_with_fallback"
-            and compact_cfg.prompt_control_enabled
-            and cache_first_source
-            and cache_first_source[0].role == "system"
-        ):
-            cache_first_body_messages = cache_first_source
+            filtered_messages = filter_messages_for_llm(
+                source_messages,
+                prompts_cfg,
+            )
+            body_messages = canonicalize_model_messages(filtered_messages)
+            if request.mode == "chat":
+                llm_service = getattr(orchestrator, "llm_service", None)
+                service_config = getattr(llm_service, "config", None)
+                max_image_dimension = getattr(
+                    getattr(service_config, "model", None), "max_image_dimension", None
+                )
+                if isinstance(max_image_dimension, bool) or not isinstance(max_image_dimension, int):
+                    max_image_dimension = getattr(
+                        getattr(cfg, "model", None), "max_image_dimension", None
+                    )
+                if isinstance(max_image_dimension, int) and not isinstance(max_image_dimension, bool):
+                    body_messages = prepare_multimodal_messages(
+                        body_messages,
+                        max_image_dimension=max_image_dimension,
+                    )
+            cache_first_source = body_messages
+            if (
+                compact_cfg.prompt_shape == "cache_first_tail_with_fallback"
+                and compact_cfg.prompt_control_enabled
+                and cache_first_source
+                and cache_first_source[0].role == "system"
+            ):
+                cache_first_body_messages = cache_first_source
 
-    req = CompactRequest(
-        mode=request.mode,
-        session_id=request.session_id,
-        body_messages=body_messages,  # v2: turn-shape prompt for SGLang radix cache reuse
-        messages=None,                 # v1 field is deprecated; force v2 path
-        cache_first_body_messages=cache_first_body_messages,
-        reference_messages=cache_first_body_messages,
-        tools=request.tools,
-        trigger="manual",
-        custom_instructions=request.custom_instructions,
-    )
+        req = CompactRequest(
+            mode=request.mode,
+            session_id=request.session_id,
+            body_messages=body_messages,  # v2: turn-shape prompt for SGLang radix cache reuse
+            messages=None,                 # v1 field is deprecated; force v2 path
+            cache_first_body_messages=cache_first_body_messages,
+            reference_messages=cache_first_body_messages,
+            tools=request.tools,
+            trigger="manual",
+            custom_instructions=request.custom_instructions,
+        )
+    except BaseException:
+        _release_manual_compact(
+            memory_record,
+            compact_producer_token,
+            close_reason="abandoned",
+        )
+        raise
 
     async def stream() -> AsyncGenerator[str, None]:
+        started_event: CompactEvent | None = None
+        token = compact_producer_token
+        close_reason = "manual_compact_aborted"
         try:
             async for ev in orchestrator.run_compact(req):
+                if ev.kind == CompactEventKind.STARTED:
+                    started_event = ev
                 if memory_record is not None and ev.kind == CompactEventKind.COMPLETED and ev.text:
-                    if not memory_record.register_local_memory_compaction(ev.summary_message_id, ev.text, memory_source_snapshot, memory_bootstrap_snapshot):
-                        yield _sse_line(CompactEvent.failed(ev.summary_message_id, "compact_source_changed"))
+                    hub = getattr(memory_record, "hub", None)
+                    if getattr(memory_record, "deletion_started", False) or (
+                        hub is not None and getattr(hub, "released", False)
+                    ):
+                        close_reason = "manual_compact_aborted"
+                        _release_manual_compact(memory_record, token, close_reason=close_reason)
+                        token = None
+                        yield _sse_line(
+                            CompactEvent.failed(ev.summary_message_id, "session_deleted")
+                        )
                         break
+                    if not memory_record.register_local_memory_compaction(
+                        ev.summary_message_id,
+                        ev.text,
+                        memory_source_snapshot,
+                        memory_bootstrap_snapshot,
+                    ):
+                        close_reason = "manual_compact_failed"
+                        _release_manual_compact(memory_record, token, close_reason=close_reason)
+                        token = None
+                        yield _sse_line(
+                            CompactEvent.failed(ev.summary_message_id, "compact_source_changed")
+                        )
+                        break
+                    _append_manual_compact_boundary_to_hub(
+                        memory_record,
+                        token,
+                        started_event,
+                        ev,
+                    )
+                    close_reason = "manual_compact"
+                    _release_manual_compact(memory_record, token, close_reason=close_reason)
+                    token = None
+                elif ev.kind == CompactEventKind.FAILED and token is not None:
+                    close_reason = "manual_compact_failed"
+                    _release_manual_compact(memory_record, token, close_reason=close_reason)
+                    token = None
                 yield _sse_line(ev)
         except Exception as exc:  # safety net
+            close_reason = "manual_compact_failed"
+            if token is not None:
+                _release_manual_compact(memory_record, token, close_reason=close_reason)
+                token = None
             failed = CompactEvent.failed("compact-unknown", "internal_error", str(exc))
             yield _sse_line(failed)
+        finally:
+            if token is not None:
+                _release_manual_compact(memory_record, token, close_reason=close_reason)
+                token = None
         yield _sse_done()
 
-    return StreamingResponse(stream(), media_type="text/event-stream")
+    return StreamingResponse(
+        stream(),
+        media_type="text/event-stream",
+        headers=_SSE_HEADERS,
+    )

@@ -48,6 +48,67 @@ def _is_cjk(ch: str) -> bool:
     return any(lo <= cp <= hi for lo, hi in _CJK_RANGES)
 
 
+def _is_image_part(part: Any) -> bool:
+    if not isinstance(part, dict):
+        return False
+    return (
+        part.get("type") in {"image_url", "image"}
+        or "image_url" in part
+        or "image" in part
+    )
+
+
+def _count_embedded_images(messages: List[Any]) -> int:
+    count = 0
+    for m in messages:
+        content = m.get("content", "") if isinstance(m, dict) else getattr(m, "content", "")
+        if isinstance(content, list):
+            for part in content:
+                if _is_image_part(part):
+                    count += 1
+    return count
+
+
+def _resolve_image_token_estimate(image_token_estimate: Optional[int] = None) -> int:
+    if image_token_estimate is not None:
+        return max(0, int(image_token_estimate))
+    try:
+        from ..config import get_config
+
+        configured = getattr(
+            getattr(get_config(), "compact", None),
+            "image_token_estimate_per_image",
+            None,
+        )
+        if isinstance(configured, int) and not isinstance(configured, bool) and configured >= 0:
+            return configured
+    except Exception:
+        pass
+    return 512
+
+
+def _count_text_heuristic(text: str) -> int:
+    if not text:
+        return 0
+    cjk = sum(1 for c in text if _is_cjk(c))
+    non_cjk = len(text) - cjk
+    return cjk + non_cjk // 4
+
+
+def _normalize_content_for_tokenizer(content: Any) -> Any:
+    if not isinstance(content, list):
+        return content
+    normalized_parts: List[Any] = []
+    for part in content:
+        if _is_image_part(part):
+            # Strip raw base64 / URL payloads so tokenizers never tokenize
+            # raw image bytes; image tokens are accounted separately.
+            normalized_parts.append({"type": "image"})
+        else:
+            normalized_parts.append(part)
+    return normalized_parts
+
+
 class TokenCounter:
     _instance: Optional["TokenCounter"] = None
     _tokenizer: Any = None  # transformers.PreTrainedTokenizerBase when loaded
@@ -86,12 +147,26 @@ class TokenCounter:
             self._tokenizer = None
             self._use_real_tokenizer = False
 
-    def count_messages(self, messages: List[Any], image_count: int = 0) -> int:
+    def count_messages(
+        self,
+        messages: List[Any],
+        image_count: int = 0,
+        *,
+        image_token_estimate: Optional[int] = None,
+    ) -> int:
         if not messages:
             return 0
         if self._use_real_tokenizer and self._tokenizer is not None:
-            return self._count_with_real_tokenizer(messages, image_count)
-        return self._count_with_heuristic(messages, image_count)
+            return self._count_with_real_tokenizer(
+                messages,
+                image_count,
+                image_token_estimate=image_token_estimate,
+            )
+        return self._count_with_heuristic(
+            messages,
+            image_count,
+            image_token_estimate=image_token_estimate,
+        )
 
     def count_text(self, text: str) -> int:
         """Count tokens in a single text string.
@@ -110,22 +185,39 @@ class TokenCounter:
                 return len(ids)
             except Exception:
                 pass
-        cjk = sum(1 for c in text if _is_cjk(c))
-        non_cjk = len(text) - cjk
-        return cjk + non_cjk // 4
+        return _count_text_heuristic(text)
 
     def _normalize(self, messages: List[Any]) -> List[dict]:
         out: List[dict] = []
         for m in messages:
             if isinstance(m, dict):
-                out.append({"role": m.get("role", "user"), "content": m.get("content", "")})
+                entry: dict[str, Any] = {
+                    "role": m.get("role", "user"),
+                    "content": _normalize_content_for_tokenizer(m.get("content", "")),
+                }
+                for key in ("tool_calls", "tool_call_id", "name", "reasoning_content"):
+                    val = m.get(key)
+                    if val is not None:
+                        entry[key] = val
             else:
-                out.append(
-                    {"role": getattr(m, "role", "user"), "content": getattr(m, "content", "")}
-                )
+                entry = {
+                    "role": getattr(m, "role", "user"),
+                    "content": _normalize_content_for_tokenizer(getattr(m, "content", "")),
+                }
+                for key in ("tool_calls", "tool_call_id", "name", "reasoning_content"):
+                    val = getattr(m, key, None)
+                    if val is not None:
+                        entry[key] = val
+            out.append(entry)
         return out
 
-    def _count_with_real_tokenizer(self, messages: List[Any], image_count: int) -> int:
+    def _count_with_real_tokenizer(
+        self,
+        messages: List[Any],
+        image_count: int,
+        *,
+        image_token_estimate: Optional[int] = None,
+    ) -> int:
         """Count tokens using the loaded AutoTokenizer.
 
         `apply_chat_template(tokenize=True)` return type depends on
@@ -140,6 +232,8 @@ class TokenCounter:
         versions, and ALSO defensively handle BatchEncoding in case the
         caller (or a different transformers version) returns one.
         """
+        per_image = _resolve_image_token_estimate(image_token_estimate)
+        effective_images = max(int(image_count or 0), _count_embedded_images(messages))
         normalized = self._normalize(messages)
         try:
             ret = self._tokenizer.apply_chat_template(
@@ -151,10 +245,20 @@ class TokenCounter:
             )
             text_tokens = _extract_token_count(ret)
         except Exception:
-            return self._count_with_heuristic(messages, image_count)
-        return text_tokens + image_count * 512
+            return self._count_with_heuristic(
+                messages,
+                effective_images,
+                image_token_estimate=per_image,
+            )
+        return text_tokens + effective_images * per_image
 
-    def _count_with_heuristic(self, messages: List[Any], image_count: int) -> int:
+    def _count_with_heuristic(
+        self,
+        messages: List[Any],
+        image_count: int,
+        *,
+        image_token_estimate: Optional[int] = None,
+    ) -> int:
         """Multilingual char-based estimate.
 
         CJK characters tokenize at roughly 1 token per char under BPE
@@ -163,22 +267,47 @@ class TokenCounter:
         CJK by 3-4x, making auto-compact never fire for Chinese
         conversations.
         """
+        per_image = _resolve_image_token_estimate(image_token_estimate)
+        detected_images = 0
         text_tokens = 0
         for m in messages:
-            content = m.get("content", "") if isinstance(m, dict) else getattr(m, "content", "")
+            is_dict = isinstance(m, dict)
+            content = m.get("content", "") if is_dict else getattr(m, "content", "")
             if isinstance(content, str):
-                cjk = sum(1 for c in content if _is_cjk(c))
-                non_cjk = len(content) - cjk
                 # 1 CJK char -> 1 token (conservative; many tokenizers go
                 # higher, but a lower bound keeps auto-compact from firing
                 # too early). 4 non-CJK chars -> 1 token.
-                text_tokens += cjk + non_cjk // 4
+                text_tokens += _count_text_heuristic(content)
             elif isinstance(content, list):
                 for part in content:
-                    text_tokens += len(str(part)) // 4
-            else:
-                text_tokens += len(str(content)) // 4
-        return int(text_tokens) + image_count * 512
+                    if _is_image_part(part):
+                        detected_images += 1
+                    elif (
+                        isinstance(part, dict)
+                        and part.get("type") == "text"
+                        and isinstance(part.get("text"), str)
+                    ):
+                        text_tokens += _count_text_heuristic(part["text"])
+                    elif isinstance(part, str):
+                        text_tokens += _count_text_heuristic(part)
+                    else:
+                        text_tokens += _count_text_heuristic(str(part))
+            elif content is not None:
+                text_tokens += _count_text_heuristic(str(content))
+
+            tool_calls = m.get("tool_calls") if is_dict else getattr(m, "tool_calls", None)
+            if tool_calls:
+                text_tokens += _count_text_heuristic(str(tool_calls))
+            reasoning_content = (
+                m.get("reasoning_content")
+                if is_dict
+                else getattr(m, "reasoning_content", None)
+            )
+            if isinstance(reasoning_content, str) and reasoning_content:
+                text_tokens += _count_text_heuristic(reasoning_content)
+
+        effective_images = max(int(image_count or 0), detected_images)
+        return int(text_tokens) + effective_images * per_image
 
 
 def _extract_token_count(ret: Any) -> int:

@@ -238,7 +238,7 @@ test('Vision and child pages subscribe through the shared Hub without lifecycle 
   assert.match(coordinator, /if \(!isCurrent\(\)\) return result;\s*options\.onSettled\?\.\(result\);[\s\S]*if \(!isCurrent\(\)\) return result;/);
   assert.match(recovery, /s\.isLoadingRef\.current = busy;\s*s\.setIsLoading\(busy\)/);
   assert.match(child, /agentSessionEvents\(\s*params\.childRunId,\s*0,/);
-  assert.match(child, /controller\.abort\(\)/); assert.match(child, /abortChildAgentRun\(params\.childRunId\)/);
+  assert.match(child, /controller\.abort\(\)/); assert.match(child, /abortChildAgentRun\(params\.childRunId,\s*abortOptions\)/);
   assert.doesNotMatch(child, /deleteAgentSession/);
 });
 

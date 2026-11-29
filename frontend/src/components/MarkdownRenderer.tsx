@@ -32,6 +32,11 @@ interface CodeElementProps {
 }
 
 const iconButtonClass = getMermaidIconButtonClass();
+const MERMAID_RENDER_DEBOUNCE_MS = 250;
+const REMARK_PLUGINS: React.ComponentProps<typeof ReactMarkdown>['remarkPlugins'] = [remarkGfm, remarkMath];
+const REHYPE_PLUGINS: React.ComponentProps<typeof ReactMarkdown>['rehypePlugins'] = [
+  [rehypeKatex, { throwOnError: false }],
+];
 
 async function copyToClipboard(text: string) {
   if (navigator.clipboard?.writeText) {
@@ -207,10 +212,6 @@ function MermaidDiagram({ chart }: { chart: string }) {
     let cancelled = false;
 
     async function renderDiagram() {
-      setSvg(null);
-      setError(null);
-      setBaseZoom(1);
-
       try {
         const mermaid = (await import('mermaid')).default;
         mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme: getMermaidThemeName(prefersDark) });
@@ -218,6 +219,7 @@ function MermaidDiagram({ chart }: { chart: string }) {
         const renderChart = normalizeMermaidChart(chart);
         const result = await mermaid.render(`mermaid-${safeId}`, renderChart);
         if (!cancelled) {
+          setError(null);
           setSvg(normalizeMermaidSvg(result.svg));
         }
       } catch (err) {
@@ -227,10 +229,13 @@ function MermaidDiagram({ chart }: { chart: string }) {
       }
     }
 
-    void renderDiagram();
+    const timer = window.setTimeout(() => {
+      void renderDiagram();
+    }, MERMAID_RENDER_DEBOUNCE_MS);
 
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
   }, [chart, reactId, prefersDark]);
 
@@ -372,16 +377,18 @@ const markdownComponents: Components = {
   },
 };
 
-export default function MarkdownRenderer({ children, className }: MarkdownRendererProps) {
+const MarkdownRenderer = React.memo(function MarkdownRenderer({ children, className }: MarkdownRendererProps) {
   return (
     <div className={className}>
       <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkMath]}
-        rehypePlugins={[[rehypeKatex, { throwOnError: false }]]}
+        remarkPlugins={REMARK_PLUGINS}
+        rehypePlugins={REHYPE_PLUGINS}
         components={markdownComponents}
       >
         {children}
       </ReactMarkdown>
     </div>
   );
-}
+});
+
+export default MarkdownRenderer;

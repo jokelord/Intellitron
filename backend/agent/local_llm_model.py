@@ -624,7 +624,8 @@ class LocalLLMModel(Model):
 
         def request(options):
             response = delivery.chat(self.llm_service, options)
-            if transport_error := getattr(response, "transport_error", None):
+            transport_error = getattr(response, "transport_error", None)
+            if isinstance(transport_error, str) and transport_error:
                 raise RuntimeError(transport_error)
             return response
 
@@ -976,7 +977,8 @@ class LocalLLMModel(Model):
             if fallback_extra is not None:
                 fallback_kwargs["extra_body"] = fallback_extra
             result = delivery.chat(self.llm_service, fallback_kwargs, fallback=True)
-            if transport_error := getattr(result, "transport_error", None):
+            transport_error = getattr(result, "transport_error", None)
+            if isinstance(transport_error, str) and transport_error:
                 raise RuntimeError(transport_error)
             # 空流回退走非流式路径，provider 已解析出权威 usage；
             # 回填到流式统计快照，保证 get_stream_usage 仍返回服务端统计
@@ -1234,6 +1236,7 @@ class LocalLLMModel(Model):
         """Adapt provider-native structured calls without reading assistant text."""
 
         calls: list[ChatMessageToolCall] = []
+        seen_ids: set[str] = set()
         id_batch = uuid4().hex
         for call_index, raw_call in enumerate(raw_tool_calls, start=1):
             if isinstance(raw_call, ChatMessageToolCall):
@@ -1303,6 +1306,16 @@ class LocalLLMModel(Model):
                 )
             if not isinstance(call_id, str) or not call_id:
                 call_id = f"call_native_{id_batch}_{call_index - 1}"
+            if call_id in seen_ids:
+                raise TextToolProtocolError(
+                    "duplicate_tool_call_id",
+                    (
+                        f"tool_calls[{call_index - 1}].id: Provider-native call "
+                        f"{call_index} has duplicate call ID {call_id!r}."
+                    ),
+                    block_index=call_index,
+                )
+            seen_ids.add(call_id)
 
             calls.append(
                 ChatMessageToolCall(
@@ -1512,7 +1525,8 @@ class LocalLLMModel(Model):
             schemas = self._request_tools(tools_to_call_from) or []
             if allowed_agent_names is not None:
                 schemas = [s for s in schemas if s["function"]["name"] != "switch_agent"]
-                schemas.append(build_switch_agent_schema(allowed_agent_names))
+                if allowed_agent_names:
+                    schemas.append(build_switch_agent_schema(allowed_agent_names))
             schema_map = {s["function"]["name"]: s for s in schemas}
             try:
                 parsed = parse_qwen_protocol(content, tool_schemas=schema_map)

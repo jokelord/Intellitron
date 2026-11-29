@@ -5,7 +5,7 @@
 
 webUI:
   content:
-    bubble_character_limit: 6000
+    bubble_character_limit: 500
 
   skin:
     # 皮肤唯一标识；切换皮肤只需要改这个值。可选：default-v1 / aurora-glow-r3f-v1。
@@ -73,17 +73,35 @@ webUI:
       # 用户消息头像图片路径；为空时使用默认图标。图片会以几何中心为中心裁切成圆角正方形。
       user_image_path: "~/Project/LLM-deployment/frontend/public/me.jpg"
       # 助手消息头像图片路径；为空时使用默认图标。图片会以几何中心为中心裁切成圆角正方形。
-      assistant_image_path: "~/Project/LLM-deployment/frontend/public/blue-knight-1.jpg"
+      assistant_image_path: "~/Project/LLM-deployment/frontend/public/shige-avatar.png"
       # 消息头像尺寸，单位 px；有效范围 24-96，超出范围会自动夹紧。
-      size_px: 32
+      size_px: 48
 
-    vision_welcome:
-      # Vision 模式空会话欢迎标题。
-      title: "Let's chat!"
-      # Vision 模式空会话欢迎说明。
-      description: "Tips: 点击“➕” 展开多模态复合输入功能"
-      # Vision 模式欢迎图标图片路径；为空时使用默认图标。支持透明图片，图片大于画布时按比例压缩。
-      icon_image_path: "~/Project/LLM-deployment/frontend/public/qwen.png"
+    message_bubble:
+      # 用户聊天气泡背景颜色（支持 CSS 颜色值，如 "#3b82f6"、"rgb(59, 130, 246)"）；默认 "#3b82f6"。
+      user_background_color: "rgb(128, 130, 128)"
+      # 用户聊天气泡文字颜色（支持 CSS 颜色值；更改为浅色背景时可同步调整文字颜色以保持对比度）；默认 "#ffffff"。
+      user_text_color: "#ffffff"
+
+    component_titles:
+      # 不同种类组件框的标题栏名称模板；可直接修改文字或去掉 emoji。
+      # 支持占位符：{index} 表示动态步骤序号（从 1 开始），{count} 表示动态数量。
+      # 例如将 observation 改为 "#{index} observation"，可去掉 emoji 并渲染为 "#41 observation"。
+      thought: "#{index} 思考"
+      tool_call: "#{index} 工具调用"
+      observation: "#{index} 观察结果"
+      orchestration: "编排执行 ({count} 个工具)"
+      thinking_chain: "思维链 ({count} 步)"
+      reasoning_collapsed: "展开推理过程"
+      reasoning_expanded: "收起推理过程"
+
+    welcome:
+      # 空会话欢迎标题（Text 模式与 Vision 模式共用）。
+      title: "💧"
+      # Vision 模式空会话提示说明（仅在 Vision 模式展示）。
+      vision_tips: "Tips: 点击“➕” 展开多模态复合输入功能"
+      # 空会话欢迎图标图片路径（Text 模式与 Vision 模式共用）；为空时使用默认图标。支持透明图片，图片大于画布时按比例压缩。
+      icon_image_path: "~/Project/LLM-deployment/frontend/public/shige-welcome.png"
 
     message_templates:
       # 首次加载或用户选择“恢复默认”时使用；浏览器编辑不会回写此文件。

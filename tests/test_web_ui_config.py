@@ -111,10 +111,18 @@ def test_parse_web_ui_mermaid_and_page_header_config():
                     "assistant_image_path": "/avatars/assistant.png",
                     "size_px": 44,
                 },
-                "vision_welcome": {
+                "welcome": {
                     "title": "自定义欢迎",
-                    "description": "自定义说明",
+                    "vision_tips": "自定义说明",
                     "icon_image_path": "/welcome.png",
+                },
+                "message_bubble": {
+                    "user_background_color": "#10b981",
+                    "user_text_color": "#111827",
+                },
+                "component_titles": {
+                    "observation": "#{index} observation",
+                    "orchestration": "Orchestration ({count})",
                 },
             }
         }
@@ -134,11 +142,98 @@ def test_parse_web_ui_mermaid_and_page_header_config():
         "assistant_image_path": "/avatars/assistant.png",
         "size_px": 44,
     }
-    assert cfg.vision_welcome == {
+    assert cfg.welcome == {
         "title": "自定义欢迎",
-        "description": "自定义说明",
+        "vision_tips": "自定义说明",
         "icon_image_path": "/welcome.png",
     }
+    assert cfg.message_bubble == {
+        "user_background_color": "#10b981",
+        "user_text_color": "#111827",
+    }
+    assert cfg.component_titles["observation"] == "#{index} observation"
+    assert cfg.component_titles["orchestration"] == "Orchestration ({count})"
+    assert cfg.component_titles["thought"] == ""
+
+
+def test_parse_web_ui_welcome_supports_legacy_vision_welcome_fallback_and_defaults():
+    loader = ConfigLoader.__new__(ConfigLoader)
+    loader._data = {
+        "webUI": {
+            "components": {
+                "vision_welcome": {
+                    "title": "Legacy Title",
+                    "description": "Legacy Description",
+                    "icon_image_path": "/legacy.png",
+                }
+            }
+        }
+    }
+    cfg = loader._parse_web_ui_config()
+    assert cfg.welcome == {
+        "title": "Legacy Title",
+        "vision_tips": "Legacy Description",
+        "icon_image_path": "/legacy.png",
+    }
+    assert cfg.message_bubble == {
+        "user_background_color": "#3b82f6",
+        "user_text_color": "#ffffff",
+    }
+    assert cfg.page_header == {
+        "display": False,
+        "text_title": "",
+        "vision_title": "",
+        "subtitle": "",
+    }
+    assert cfg.component_titles == {
+        "thought": "",
+        "tool_call": "",
+        "observation": "",
+        "orchestration": "",
+        "thinking_chain": "",
+        "reasoning_collapsed": "",
+        "reasoning_expanded": "",
+    }
+
+
+def test_parse_web_ui_optional_display_text_keeps_null_and_blank_as_empty():
+    loader = ConfigLoader.__new__(ConfigLoader)
+    loader._data = {
+        "webUI": {
+            "components": {
+                "page_header": {
+                    "display": True,
+                    "text_title": None,
+                    "vision_title": "   ",
+                    "subtitle": "",
+                },
+                "welcome": {
+                    "title": None,
+                    "vision_tips": None,
+                    "description": "Legacy Description Must Not Override",
+                    "icon_image_path": "",
+                },
+                "component_titles": {
+                    "thought": None,
+                    "observation": "  ",
+                    "orchestration": "",
+                },
+            }
+        }
+    }
+    cfg = loader._parse_web_ui_config()
+    assert cfg.page_header == {
+        "display": True,
+        "text_title": "",
+        "vision_title": "",
+        "subtitle": "",
+    }
+    assert cfg.welcome == {
+        "title": "",
+        "vision_tips": "",
+        "icon_image_path": "",
+    }
+    assert all(value == "" for value in cfg.component_titles.values())
 
 
 def test_parse_web_ui_avatar_size_is_clamped():

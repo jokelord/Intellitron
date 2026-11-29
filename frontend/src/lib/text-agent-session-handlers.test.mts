@@ -504,3 +504,43 @@ test('Text Agent intentional detached path snapshots interruption before clearin
   assert.ok(detached.indexOf('captureAgentInterruptionIntent') < detached.indexOf('setAttachedRecoverySessionId(null)'));
   assert.match(detached, /if\s*\(intentionalInterruption\)[\s\S]*return[\s\S]*setAttachedRecoverySessionId\(null\)/);
 });
+
+test('Agent recovery replays standalone manual compact timeline events outside an active turn', () => {
+  const harness = createHarness();
+  const runRef: TextAgentSessionRunRef = { current: null };
+  const handlers = createTextAgentSessionHandlers(harness.environment, runRef);
+
+  handlers.onTimelineEvent({
+    kind: 'turn_started', session_id: 'session-compact', turn_index: 1,
+    user_content: 'first turn', images: [], mode: 'tool_calling',
+  });
+  handlers.onContent('first answer');
+  handlers.onDone('session-compact');
+  assert.equal(runRef.current, null, 'active run is cleared after turn 1 completes');
+
+  handlers.onTimelineEvent({
+    kind: 'compact_started', summary_message_id: 'manual-compact-1',
+    trigger: 'manual', mode: 'agent', original_tokens: 120, threshold: 100,
+  });
+  handlers.onTimelineEvent({
+    kind: 'compact_delta', summary_message_id: 'manual-compact-1',
+    text: 'Manual summary ', partial: true,
+  });
+  handlers.onTimelineEvent({
+    kind: 'compact_completed', summary_message_id: 'manual-compact-1',
+    text: 'Manual summary complete', partial: false, metadata: { summary_tokens: 18 },
+  });
+
+  const messages = harness.getMessages();
+  assert.deepEqual(messages.map((m) => m.id), [
+    'session-compact-turn-1-user',
+    'session-compact-turn-1-assistant',
+    'manual-compact-1',
+  ]);
+  assert.equal(messages[0].isPreCompact, true);
+  assert.equal(messages[1].isPreCompact, true);
+  assert.equal(messages[2].bubbleKind, 'compact_summary');
+  assert.equal(messages[2].content, 'Manual summary complete');
+  assert.equal(messages[2].compactStatus, 'completed');
+  assert.equal(messages[2].compactMetadata?.summaryTokens, 18);
+});

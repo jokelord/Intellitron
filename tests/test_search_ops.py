@@ -601,3 +601,87 @@ class TestGrepSearch:
 
         assert "- searched root paths:" in result
         assert f"  - {allowed_root}" in result
+
+    def test_glob_and_grep_reject_exponential_brace_and_globstar_expansion(self, tmp_path):
+        from backend.tools.search_ops import glob_files, grep_search
+
+        cfg = _make_agent_config(tmp_path)
+        allowed_root = Path(cfg.agent.search_whitelist_paths[0])
+
+        brace_bomb = "{a,b}" * 12  # 4096 > 256
+        globstar_bomb = "**/" * 12 + "*.py"  # 4096 > 256
+
+        with patch("backend.tools.search_ops.get_config", return_value=cfg):
+            res_glob_brace = glob_files(pattern=brace_bomb, path=str(allowed_root))
+            res_glob_star = glob_files(pattern=globstar_bomb, path=str(allowed_root))
+            res_grep_brace = grep_search(
+                pattern="needle", path=str(allowed_root), include=brace_bomb
+            )
+
+        for res in (res_glob_brace, res_glob_star, res_grep_brace):
+            assert "错误:" in res
+            assert "超过上限" in res
+
+    def test_grep_skips_oversized_files_checks_abort_and_stops_at_head_limit(self, tmp_path):
+        from backend.tools import search_ops
+
+        cfg = _make_agent_config(tmp_path)
+        cfg.agent.max_file_bytes = 64
+        allowed_root = Path(cfg.agent.search_whitelist_paths[0])
+
+        big = allowed_root / "big.txt"
+        big.write_text("needle " * 30 + "\n", encoding="utf-8")  # > 64 bytes
+        for idx in range(6):
+            (allowed_root / f"small_{idx}.txt").write_text(
+                f"needle line {idx}\n", encoding="utf-8"
+            )
+
+        # 1. Oversized file skipped via max_file_bytes
+        with patch("backend.tools.search_ops.get_config", return_value=cfg), patch(
+            "backend.tools.search_ops._has_ripgrep", return_value=False
+        ):
+            res = search_ops.grep_search(
+                pattern="needle",
+                path=str(allowed_root),
+                output_mode="content",
+                head_limit=10,
+            )
+        assert str(big) not in res
+        assert "small_0.txt" in res
+
+        # 2. Early stop once offset + head_limit is satisfied
+        read_calls = []
+        original_render = search_ops._render_content_lines
+
+        def tracking_render(file_path, *args, **kwargs):
+            read_calls.append(file_path)
+            return original_render(file_path, *args, **kwargs)
+
+        with patch("backend.tools.search_ops.get_config", return_value=cfg), patch(
+            "backend.tools.search_ops._render_content_lines", side_effect=tracking_render
+        ):
+            res_limited = search_ops.grep_search(
+                pattern="needle",
+                path=str(allowed_root),
+                output_mode="content",
+                head_limit=2,
+                offset=0,
+            )
+        assert "showing lines: 2" in res_limited
+        assert "Note: results truncated" in res_limited
+        assert len(read_calls) <= 3  # stopped after collecting offset + head_limit + 1
+
+        # 3. Abort honored inside per-file content loop
+        checks = iter([False, False, True])
+        with patch("backend.tools.search_ops.get_config", return_value=cfg), patch(
+            "backend.tools.search_ops._discover_matching_files",
+            return_value=([allowed_root / f"small_{i}.txt" for i in range(6)], None),
+        ):
+            aborted = search_ops.grep_search(
+                pattern="needle",
+                path=str(allowed_root),
+                output_mode="content",
+                head_limit=10,
+                check_abort=lambda: next(checks, True),
+            )
+        assert "中止" in aborted

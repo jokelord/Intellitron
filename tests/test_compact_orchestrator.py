@@ -158,3 +158,152 @@ async def _collect(agen):
     async for ev in agen:
         out.append(ev)
     return out
+
+
+def test_orchestrator_aborts_before_stream_during_stream_and_before_apply():
+    # 1. Pre-aborted: LLM stream is never invoked
+    called = []
+
+    class _TrackingLLM:
+        async def chat_stream_async(self, **kwargs):
+            called.append(kwargs["request_id"])
+            yield {"content": "<summary>Should not stream</summary>"}
+
+    applied = []
+    req = CompactRequest(mode="chat", messages=[{"role": "user", "content": "x"}], trigger="manual")
+    orch = CompactOrchestrator(
+        llm_service=_TrackingLLM(),
+        config=make_config(),
+        prompts=make_prompts(),
+        apply_compaction=lambda *args: applied.append(args),
+        is_aborted=lambda: True,
+    )
+    events = run(_collect(orch.run_compact(req)))
+    assert called == []
+    assert applied == []
+    assert events[-1].kind == CompactEventKind.FAILED
+    assert events[-1].metadata["reason"] == "aborted"
+
+    # 2. Mid-stream abort: registers request_id, unregisters None in finally, never applies
+    aborted_flag = {"value": False}
+    seen_rids = []
+
+    class _MidAbortLLM:
+        async def chat_stream_async(self, **kwargs):
+            yield {"content": "<summary>part1"}
+            aborted_flag["value"] = True
+            yield {"content": " part2</summary>"}
+
+    orch2 = CompactOrchestrator(
+        llm_service=_MidAbortLLM(),
+        config=make_config(),
+        prompts=make_prompts(),
+        apply_compaction=lambda *args: applied.append(args),
+        is_aborted=lambda: aborted_flag["value"],
+        on_request_id=lambda rid: seen_rids.append(rid),
+    )
+    events2 = run(_collect(orch2.run_compact(req)))
+    assert len(seen_rids) == 2
+    assert seen_rids[0] is not None and seen_rids[0].startswith("compact-")
+    assert seen_rids[1] is None
+    assert applied == []
+    assert events2[-1].kind == CompactEventKind.FAILED
+    assert events2[-1].metadata["reason"] == "aborted"
+
+    # 3. Abort flipped right before apply_compaction: never mutates session state
+    post_stream_aborted = {"value": False}
+
+    class _PostStreamAbortLLM:
+        async def chat_stream_async(self, **kwargs):
+            yield {"content": "<summary>Complete summary</summary>"}
+            post_stream_aborted["value"] = True
+
+    orch3 = CompactOrchestrator(
+        llm_service=_PostStreamAbortLLM(),
+        config=make_config(),
+        prompts=make_prompts(),
+        apply_compaction=lambda *args: applied.append(args),
+        is_aborted=lambda: post_stream_aborted["value"],
+    )
+    events3 = run(_collect(orch3.run_compact(req)))
+    assert applied == []
+    assert events3[-1].kind == CompactEventKind.FAILED
+    assert events3[-1].metadata["reason"] == "aborted"
+
+
+def test_orchestrator_rejects_length_stream_done_false_unclosed_summary_and_tool_calls():
+    class _ChunkLLM:
+        def __init__(self, chunks):
+            self._chunks = chunks
+
+        async def chat_stream_async(self, **kwargs):
+            for ch in self._chunks:
+                yield ch
+
+    req = CompactRequest(mode="chat", messages=[{"role": "user", "content": "x"}], trigger="manual")
+
+    cases = [
+        (
+            [{"content": "<summary>cut off</summary>", "finish_reason": "length"}],
+            "truncated_summary",
+        ),
+        (
+            [{"content": "<summary>cut off</summary>"}, {"content": None, "stream_done": False}],
+            "truncated_summary",
+        ),
+        (
+            [{"content": "<summary>missing closing tag"}],
+            "truncated_summary",
+        ),
+        (
+            [
+                {"content": "<summary>text</summary>"},
+                {"content": None, "tool_calls": [{"id": "c1", "function": {"name": "read_file"}}]},
+            ],
+            "routing_or_tool_output",
+        ),
+    ]
+    for chunks, expected_reason in cases:
+        applied = []
+        orch = CompactOrchestrator(
+            llm_service=_ChunkLLM(chunks),
+            config=make_config(),
+            prompts=make_prompts(),
+            apply_compaction=lambda *args: applied.append(args),
+        )
+        events = run(_collect(orch.run_compact(req)))
+        assert applied == []
+        assert events[-1].kind == CompactEventKind.FAILED
+        assert events[-1].metadata["reason"] == expected_reason
+
+
+def test_orchestrator_emits_summary_tokens_and_budget_metadata():
+    class _UsageLLM:
+        async def chat_stream_async(self, **kwargs):
+            yield {"content": "<summary>Good summary</summary>"}
+            yield {"usage": {"prompt_tokens": 900, "completion_tokens": 123, "cached_tokens": 400}}
+
+    req = CompactRequest(
+        mode="chat",
+        messages=[{"role": "user", "content": "x"}],
+        trigger="auto",
+        original_tokens=15000,
+        threshold=12000,
+        strategy="performance",
+    )
+    orch = CompactOrchestrator(llm_service=_UsageLLM(), config=make_config(), prompts=make_prompts())
+    events = run(_collect(orch.run_compact(req)))
+
+    started = events[0]
+    completed = events[-1]
+    assert started.kind == CompactEventKind.STARTED
+    assert started.metadata["original_tokens"] == 15000
+    assert started.metadata["threshold"] == 12000
+    assert started.metadata["strategy"] == "performance"
+
+    assert completed.kind == CompactEventKind.COMPLETED
+    assert completed.metadata["completion_tokens"] == 123
+    assert completed.metadata["summary_tokens"] == 123
+    assert completed.metadata["original_tokens"] == 15000
+    assert completed.metadata["threshold"] == 12000
+    assert completed.metadata["strategy"] == "performance"

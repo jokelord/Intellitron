@@ -8,6 +8,7 @@ import asyncio
 from collections import deque
 import inspect
 import time
+import urllib.parse
 import uuid
 
 
@@ -130,14 +131,80 @@ class CrawlRuntime:
         by_url = {e['payload']['url']: e for e in batch}
 
         async def fetch_entry(url):
+            from collections.abc import Mapping
+            from backend.tools.web_tools import (
+                FetchSecurityError,
+                _check_fetch_target_static_ssrf,
+                _validate_fetch_target_network,
+            )
             entry = by_url[url]
             if entry['cancelled']:
                 entry['done'].set()
                 return None
+            allow_private = bool(cfg.get('allow_private_network_fetch', False))
+            await asyncio.to_thread(
+                _validate_fetch_target_network,
+                url,
+                allow_private_network=allow_private,
+            )
             entry['task'] = asyncio.current_task()
             context = None
+            page = None
             session_id = uuid.uuid4().hex
             manager = getattr(getattr(crawler, 'crawler_strategy', None), 'browser_manager', None)
+            observed_urls: list[str] = []
+            observed_seen: set[str] = set()
+            route_security_error: list[Exception] = []
+            response_security_error: list[Exception] = []
+            close_tasks: list[asyncio.Task] = []
+
+            def _record_observed_url(target_url: str) -> None:
+                if not target_url or target_url in observed_seen:
+                    return
+                scheme = urllib.parse.urlsplit(target_url).scheme.lower()
+                if scheme in {'data', 'blob'}:
+                    return
+                observed_seen.add(target_url)
+                observed_urls.append(target_url)
+
+            def _on_response(resp) -> None:
+                resp_url = getattr(resp, 'url', '') or ''
+                try:
+                    status = int(getattr(resp, 'status', 0) or 0)
+                except (TypeError, ValueError):
+                    status = 0
+                candidates: list[str] = []
+                if resp_url:
+                    _record_observed_url(resp_url)
+                    candidates.append(resp_url)
+                if status in {301, 302, 303, 307, 308}:
+                    headers = getattr(resp, 'headers', None)
+                    location = None
+                    if isinstance(headers, Mapping):
+                        for hk, hv in headers.items():
+                            if isinstance(hk, str) and hk.lower() == 'location' and hv:
+                                location = str(hv).strip()
+                                break
+                    if location:
+                        next_url = urllib.parse.urljoin(resp_url or url, location)
+                        _record_observed_url(next_url)
+                        candidates.append(next_url)
+                for candidate in candidates:
+                    scheme = urllib.parse.urlsplit(candidate).scheme.lower()
+                    if scheme in {'data', 'blob'}:
+                        continue
+                    try:
+                        _check_fetch_target_static_ssrf(candidate, allow_private_network=False)
+                    except FetchSecurityError as exc:
+                        if not response_security_error:
+                            response_security_error.append(exc)
+                        if page is not None and hasattr(page, 'close'):
+                            try:
+                                close_tasks.append(asyncio.create_task(page.close()))
+                            except RuntimeError:
+                                pass
+                        break
+
             try:
                 kwargs = _build_crawl4ai_run_config_kwargs(cfg, entry['payload']['timeout'], CacheMode.BYPASS)
                 kwargs.update(session_id=session_id, verbose=False)
@@ -147,14 +214,82 @@ class CrawlRuntime:
                     # isolated context so concurrent users never share cookies.
                     context = await manager.create_browser_context(config)
                     await manager.setup_context(context, config)
+                    if not allow_private and hasattr(context, 'route'):
+                        async def _guard_route(route):
+                            req = getattr(route, 'request', None)
+                            req_url = getattr(req, 'url', '') or ''
+                            scheme = urllib.parse.urlsplit(req_url).scheme.lower()
+                            if scheme not in {'http', 'https', 'data', 'blob'}:
+                                is_doc = (
+                                    getattr(req, 'resource_type', '') == 'document'
+                                    or scheme == 'file'
+                                )
+                                if is_doc and not route_security_error:
+                                    route_security_error.append(
+                                        FetchSecurityError(
+                                            f"unsupported URL scheme in browser request: {scheme or '<empty>'}"
+                                        )
+                                    )
+                                await route.abort('blockedbyclient')
+                                return
+                            if scheme in {'http', 'https'}:
+                                try:
+                                    await asyncio.to_thread(
+                                        _validate_fetch_target_network,
+                                        req_url,
+                                        allow_private_network=False,
+                                    )
+                                except FetchSecurityError as exc:
+                                    if (
+                                        req_url == url
+                                        or getattr(req, 'resource_type', '') == 'document'
+                                    ) and not route_security_error:
+                                        route_security_error.append(exc)
+                                    await route.abort('blockedbyclient')
+                                    return
+                                except Exception:
+                                    await route.abort('blockedbyclient')
+                                    return
+                            await route.continue_()
+                        await context.route('**/*', _guard_route)
                     page = await context.new_page()
+                    if not allow_private:
+                        if hasattr(context, 'on'):
+                            context.on('response', _on_response)
+                        elif hasattr(page, 'on'):
+                            page.on('response', _on_response)
                     manager.sessions[session_id] = (context, page, time.time())
-                result = await crawler.arun(url=url, config=config)
+                try:
+                    result = await crawler.arun(url=url, config=config)
+                except Exception:
+                    if response_security_error:
+                        raise response_security_error[0]
+                    if route_security_error:
+                        raise route_security_error[0]
+                    raise
+                if not allow_private:
+                    if response_security_error:
+                        raise response_security_error[0]
+                    for observed_url in observed_urls:
+                        await asyncio.to_thread(
+                            _validate_fetch_target_network,
+                            observed_url,
+                            allow_private_network=False,
+                        )
                 if not getattr(result, 'success', True):
+                    if route_security_error:
+                        raise route_security_error[0]
                     raise RuntimeError(str(getattr(result, 'error_message', 'crawl4ai fetch failed')))
                 value = _response(result, url, key[0])
+                await asyncio.to_thread(
+                    _validate_fetch_target_network,
+                    value['final_url'],
+                    allow_private_network=allow_private,
+                )
                 return result, value
             finally:
+                if close_tasks:
+                    await asyncio.gather(*close_tasks, return_exceptions=True)
                 if manager is not None:
                     manager.sessions.pop(session_id, None)
                 if context is not None:
@@ -270,13 +405,98 @@ async def handle(operation, payload):
         return _extract_response_text_local(**payload)
     if operation == 'curl_cffi':
         from curl_cffi.requests import AsyncSession
+        try:
+            from curl_cffi import CurlOpt
+            resolve_opt = getattr(CurlOpt, 'RESOLVE', None)
+        except Exception:
+            resolve_opt = None
+        from backend.tools.web_tools import (
+            _DEFAULT_CURL_CFFI_MAX_RESPONSE_BYTES,
+            _MAX_FETCH_REDIRECTS,
+            _validate_and_pin_fetch_target,
+        )
+        allow_private = bool(payload.get('allow_private_network_fetch', False))
+        proxy = _normalise_fetch_proxy(payload.get('proxy'))
+        max_response_bytes = max(
+            1, int(payload.get('max_response_bytes') or _DEFAULT_CURL_CFFI_MAX_RESPONSE_BYTES)
+        )
+        current_url = payload['url']
+        deadline = time.monotonic() + float(payload['timeout'])
+        _, resolve_entries = await asyncio.to_thread(
+            _validate_and_pin_fetch_target,
+            current_url,
+            allow_private_network=allow_private,
+            proxy=proxy,
+        )
         async with AsyncSession() as session:
-            response = await session.get(payload['url'], headers=payload['headers'],
-                timeout=payload['timeout'], allow_redirects=True,
-                impersonate=payload.get('impersonate') or 'chrome', proxy=payload.get('proxy'))
-            return {'status_code': response.status_code, 'final_url': str(response.url),
-                'content_type': response.headers.get('Content-Type',''), 'body': response.text or '',
-                'transport':'curl_cffi','profile':'desktop'}
+            for hop in range(_MAX_FETCH_REDIRECTS + 1):
+                if resolve_opt is not None:
+                    if resolve_entries and not proxy:
+                        session.curl_options = {resolve_opt: list(resolve_entries)}
+                    else:
+                        session.curl_options = {}
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f'Request timed out for {current_url}')
+                response = await session.get(
+                    current_url,
+                    headers=payload['headers'],
+                    timeout=remaining,
+                    allow_redirects=False,
+                    stream=True,
+                    impersonate=payload.get('impersonate') or 'chrome',
+                    proxy=proxy,
+                )
+                try:
+                    status_code = int(response.status_code)
+                    location = response.headers.get('Location') or response.headers.get('location')
+                    if status_code in {301, 302, 303, 307, 308} and location:
+                        if hop >= _MAX_FETCH_REDIRECTS:
+                            raise RuntimeError('too many redirects')
+                        next_url = urllib.parse.urljoin(current_url, location.strip())
+                        _, resolve_entries = await asyncio.to_thread(
+                            _validate_and_pin_fetch_target,
+                            next_url,
+                            allow_private_network=allow_private,
+                            proxy=proxy,
+                        )
+                        current_url = next_url
+                        continue
+                    content_length_raw = (
+                        response.headers.get('Content-Length')
+                        or response.headers.get('content-length')
+                    )
+                    if content_length_raw is not None:
+                        try:
+                            if int(content_length_raw) > max_response_bytes:
+                                raise RuntimeError(
+                                    f'response exceeded max size ({max_response_bytes} bytes)'
+                                )
+                        except ValueError:
+                            pass
+                    chunks = bytearray()
+                    async for chunk in response.aiter_content():
+                        if len(chunks) + len(chunk) > max_response_bytes:
+                            raise RuntimeError(
+                                f'response exceeded max size ({max_response_bytes} bytes)'
+                            )
+                        chunks.extend(chunk)
+                    encoding = getattr(response, 'encoding', None) or 'utf-8'
+                    try:
+                        body = chunks.decode(encoding, errors='replace')
+                    except LookupError:
+                        body = chunks.decode('utf-8', errors='replace')
+                    return {
+                        'status_code': status_code,
+                        'final_url': str(response.url or current_url),
+                        'content_type': response.headers.get('Content-Type', ''),
+                        'body': body,
+                        'transport': 'curl_cffi',
+                        'profile': 'desktop',
+                    }
+                finally:
+                    await response.aclose()
+        raise RuntimeError('too many redirects')
     raise ValueError(f'Unknown fetch operation: {operation}')
 
 async def shutdown():

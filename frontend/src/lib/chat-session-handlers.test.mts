@@ -195,3 +195,65 @@ test('non-automation Chat recovery retains every historical image', async () => 
   assert.match(wire, /base64,ONE/);
   assert.match(wire, /base64,TWO/);
 });
+
+test('Chat recovery surfaces error payloads cleanly and finalizes streaming/reasoning', async () => {
+  const handlers = createChatSessionHandlers({ defaultReasoningCollapsed: true });
+  await handlers.onPayload({
+    event_sequence: 1, type: 'timeline_event', event: {
+      kind: 'turn_started', session_id: 'err-chat', turn_index: 1,
+      user_content: 'question 1', images: [], message_id: 'chat:err-chat:1:assistant',
+    },
+  });
+  await handlers.onPayload({
+    event_sequence: 2, type: 'error', error: 'backend unavailable',
+  });
+  assert.equal(handlers.getMessages()[1].content, '抱歉，发生了错误: backend unavailable');
+  assert.equal(handlers.getMessages()[1].isStreaming, false);
+
+  await handlers.onPayload({
+    event_sequence: 3, type: 'timeline_event', event: {
+      kind: 'turn_started', session_id: 'err-chat', turn_index: 2,
+      user_content: 'question 2', images: [], message_id: 'chat:err-chat:2:assistant',
+    },
+  });
+  await handlers.onPayload({
+    event_sequence: 4, type: 'timeline_event', event: {
+      kind: 'message_delta', source: 'chat', display: 'chat_bubble',
+      message_id: 'chat:err-chat:2:assistant', text: 'partial reply', partial: true, reasoning: false,
+    },
+  });
+  await handlers.onPayload({
+    event_sequence: 5, type: 'error', error: 'upstream crashed',
+  });
+  // Replayed sequence <= lastAppliedSequence is ignored by scalar cursor dedupe.
+  await handlers.onPayload({
+    event_sequence: 5, type: 'error', error: 'duplicate error',
+  });
+  const secondAssistant = handlers.getMessages()[3];
+  assert.equal(secondAssistant.content, 'partial reply\n\n[流式中断: upstream crashed]');
+  assert.equal(secondAssistant.isStreaming, false);
+});
+
+test('Chat recovery onDetached finalizes streaming state and flushes buffered reasoning', async () => {
+  const handlers = createChatSessionHandlers({ defaultReasoningCollapsed: true });
+  await handlers.onPayload({
+    event_sequence: 1, type: 'timeline_event', event: {
+      kind: 'turn_started', session_id: 'detach-chat', turn_index: 1,
+      user_content: 'stream interrupted', images: [], message_id: 'chat:detach-chat:1:assistant',
+    },
+  });
+  await handlers.onPayload({
+    event_sequence: 2, type: 'timeline_event', event: {
+      kind: 'message_delta', source: 'chat', display: 'chat_bubble',
+      message_id: 'chat:detach-chat:1:assistant', text: '<think>partial thought</thi', partial: true, reasoning: false,
+    },
+  });
+  assert.equal(handlers.getMessages()[1].isStreaming, true);
+  assert.equal(handlers.getMessages()[1].reasoningParseState, 'inside_think');
+
+  handlers.onDetached();
+  const assistant = handlers.getMessages()[1];
+  assert.equal(assistant.isStreaming, false);
+  assert.equal(assistant.reasoningParseState, 'outside');
+  assert.equal(assistant.reasoning_content, 'partial thought</thi');
+});

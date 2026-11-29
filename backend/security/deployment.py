@@ -253,8 +253,17 @@ def validate_effective_deployment(config: SecurityConfig, *, overall_path: Path,
         return effective
     if "--no-proxy-headers" not in arguments or "--proxy-headers" in arguments:
         raise ValueError("Uvicorn requires --no-proxy-headers")
-    if "--uds" in arguments or "--fd" in arguments:
+    if any(
+        argument in ("--uds", "--fd")
+        or argument.startswith(("--uds=", "--fd="))
+        for argument in arguments
+    ):
         raise ValueError("Unsupported Uvicorn listener override; use the checked launcher")
+    if any(
+        str(environ.get(key) or "").strip()
+        for key in ("UVICORN_UDS", "UVICORN_FD", "UVICORN_RELOAD")
+    ):
+        raise ValueError("Unsupported Uvicorn environment override; use the checked launcher")
     if not any(argument == "--port" or argument.startswith("--port=") for argument in arguments):
         if _port(environ.get("UVICORN_PORT", "8000")) != effective.backend_port:
             raise ValueError("Uvicorn default port differs from checked gateway upstream; pass --port explicitly")
@@ -311,6 +320,7 @@ def render_nginx_config(config: SecurityConfig, *, gateway_key: str, backend_por
             proxy_set_header Upgrade $http_upgrade;
             proxy_set_header Connection $llm_connection_upgrade;
             proxy_buffering off;
+            proxy_request_buffering off;
             proxy_cache off;
             proxy_read_timeout {config.gateway.read_timeout_seconds}s;
             proxy_send_timeout {config.gateway.send_timeout_seconds}s;
@@ -334,6 +344,7 @@ def render_nginx_config(config: SecurityConfig, *, gateway_key: str, backend_por
             for host in ((authority, authority + ":443") if config.network.ingress_port == 443 else (authority,))
         ),
         "LAN": "\n        ".join(f"allow {cidr};" for cidr in allowed_sources),
+        "LAN_GEO": "\n        ".join(f"{cidr} 1;" for cidr in allowed_sources),
         "CERT": _quote_path(config.tls.certificate_path), "KEY": _quote_path(config.tls.private_key_path),
         "API_PROXY": proxy, "SPECIAL_PROXY": special_proxy, "FRONTEND_PORT": str(frontend_port),
         "BODY_MAX": str(config.gateway.max_body_bytes), "LOGIN_MAX": str(config.login.max_body_bytes),

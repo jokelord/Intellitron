@@ -19,15 +19,34 @@ def test_make_prompt_snapshot_is_stable_for_same_messages():
 
 def test_make_prompt_snapshot_redacts_and_caps_large_image_payloads():
     data_url = "data:image/png;base64," + ("A" * 10000)
+    other_data_url = "data:image/png;base64," + ("B" * 10000)
     snapshot = make_prompt_snapshot(
         "vision_agent",
         [Message(role="user", content=[{"type": "image_url", "image_url": {"url": data_url}}])],
     )
+    other_snapshot = make_prompt_snapshot(
+        "vision_agent",
+        [Message(role="user", content=[{"type": "image_url", "image_url": {"url": other_data_url}}])],
+    )
 
-    assert snapshot.prompt_chars > len(snapshot.canonical_text)
+    assert snapshot.prompt_chars < len(data_url)
+    assert snapshot.prompt_chars == len(snapshot.canonical_text)
+    assert snapshot.content_hash != other_snapshot.content_hash
+    assert snapshot.prompt_chars == other_snapshot.prompt_chars
     assert "data:image/png;base64," not in snapshot.canonical_text
     assert "<redacted-image-data>" in snapshot.canonical_text
     assert len(snapshot.canonical_text) <= 4096
+
+
+def test_make_prompt_snapshot_caps_large_text_preview_while_retaining_prompt_chars():
+    snapshot = make_prompt_snapshot(
+        "normal_agent",
+        [Message(role="user", content="x" * 10000)],
+    )
+
+    assert snapshot.prompt_chars > len(snapshot.canonical_text)
+    assert len(snapshot.canonical_text) == 4096
+    assert snapshot.canonical_text.endswith("...<truncated>")
 
 
 def test_compare_prompt_snapshots_reports_first_divergence():

@@ -18,6 +18,16 @@ export interface WebUIGlassJellyConfig {
   max_dpr?: number;
 }
 
+export interface WebUIComponentTitles {
+  thought: string;
+  tool_call: string;
+  observation: string;
+  orchestration: string;
+  thinking_chain: string;
+  reasoning_collapsed: string;
+  reasoning_expanded: string;
+}
+
 export interface WebUIConfig {
   content?: {
     bubble_character_limit?: number;
@@ -57,11 +67,22 @@ export interface WebUIConfig {
       assistant_image_path?: string;
       size_px?: number;
     };
+    welcome?: {
+      title?: string;
+      vision_tips?: string;
+      icon_image_path?: string;
+    };
     vision_welcome?: {
       title?: string;
       description?: string;
+      vision_tips?: string;
       icon_image_path?: string;
     };
+    message_bubble?: {
+      user_background_color?: string;
+      user_text_color?: string;
+    };
+    component_titles?: Partial<WebUIComponentTitles>;
     agent_steps?: {
       fold_after_final_answer?: boolean;
     };
@@ -337,14 +358,13 @@ export function getGlassJellyConfig(config?: WebUIConfig): Required<WebUIGlassJe
 
 export function getWebUIPageTitle(config: WebUIConfig | undefined, mode: "text" | "vision"): string {
   const pageHeader = config?.components?.page_header;
-  if (mode === "vision") {
-    return pageHeader?.vision_title?.trim() || "LLM-Test 视觉模式";
-  }
-  return pageHeader?.text_title?.trim() || "LLM-Test";
+  const raw = mode === "vision" ? pageHeader?.vision_title : pageHeader?.text_title;
+  return typeof raw === "string" ? raw.trim() : "";
 }
 
 export function getWebUIHeaderSubtitle(config: WebUIConfig | undefined): string {
-  return config?.components?.page_header?.subtitle?.trim() || "NVIDIA Jetson Thor";
+  const raw = config?.components?.page_header?.subtitle;
+  return typeof raw === "string" ? raw.trim() : "";
 }
 
 export function getWebUIPageHeaderDisplay(config: WebUIConfig | undefined): boolean {
@@ -397,6 +417,17 @@ export function getWebUIBubbleCharacterLimit(config: WebUIConfig | undefined): n
 }
 
 export const DEFAULT_FOLD_THINKING_AFTER_FINAL_ANSWER = true;
+export const DEFAULT_WEBUI_USER_BUBBLE_BG = "#3b82f6";
+export const DEFAULT_WEBUI_USER_BUBBLE_TEXT = "#ffffff";
+export const DEFAULT_WEBUI_COMPONENT_TITLES: WebUIComponentTitles = {
+  thought: "",
+  tool_call: "",
+  observation: "",
+  orchestration: "",
+  thinking_chain: "",
+  reasoning_collapsed: "",
+  reasoning_expanded: "",
+};
 
 export function getWebUIFoldThinkingAfterFinalAnswer(config: WebUIConfig | undefined): boolean {
   const value = config?.components?.agent_steps?.fold_after_final_answer;
@@ -404,11 +435,69 @@ export function getWebUIFoldThinkingAfterFinalAnswer(config: WebUIConfig | undef
   return DEFAULT_FOLD_THINKING_AFTER_FINAL_ANSWER;
 }
 
-export function getWebUIVisionWelcomeConfig(config: WebUIConfig | undefined) {
-  const welcome = config?.components?.vision_welcome;
+export function getWebUIUserBubbleColors(config?: WebUIConfig): {
+  backgroundColor: string;
+  textColor: string;
+} {
+  const bubble = config?.components?.message_bubble;
+  const bg = typeof bubble?.user_background_color === "string"
+    ? bubble.user_background_color.trim()
+    : "";
+  const text = typeof bubble?.user_text_color === "string"
+    ? bubble.user_text_color.trim()
+    : "";
   return {
-    title: welcome?.title?.trim() || "Welcome to Vision Mode",
-    description: welcome?.description?.trim() || "上传图片或使用摄像头拍照，询问关于图片的问题。",
+    backgroundColor: bg || DEFAULT_WEBUI_USER_BUBBLE_BG,
+    textColor: text || DEFAULT_WEBUI_USER_BUBBLE_TEXT,
+  };
+}
+
+export function getWebUIComponentTitles(config?: WebUIConfig): WebUIComponentTitles {
+  const custom = config?.components?.component_titles;
+  const pick = (key: keyof WebUIComponentTitles): string => {
+    const raw = custom?.[key];
+    return typeof raw === "string" ? raw.trim() : DEFAULT_WEBUI_COMPONENT_TITLES[key];
+  };
+  return {
+    thought: pick("thought"),
+    tool_call: pick("tool_call"),
+    observation: pick("observation"),
+    orchestration: pick("orchestration"),
+    thinking_chain: pick("thinking_chain"),
+    reasoning_collapsed: pick("reasoning_collapsed"),
+    reasoning_expanded: pick("reasoning_expanded"),
+  };
+}
+
+export function formatWebUIComponentTitle(
+  template: string,
+  vars: { index?: number; count?: number } = {},
+): string {
+  let result = template;
+  if (vars.index !== undefined) {
+    result = result.replaceAll("{index}", String(vars.index));
+  }
+  if (vars.count !== undefined) {
+    result = result.replaceAll("{count}", String(vars.count));
+  }
+  return result;
+}
+
+export function getWebUIWelcomeConfig(
+  config: WebUIConfig | undefined,
+  _mode: "text" | "vision" = "vision",
+) {
+  const welcome = config?.components?.welcome ?? config?.components?.vision_welcome;
+  const title = typeof welcome?.title === "string" ? welcome.title.trim() : "";
+  let visionTips = "";
+  if (welcome && "vision_tips" in welcome) {
+    visionTips = typeof welcome.vision_tips === "string" ? welcome.vision_tips.trim() : "";
+  } else if (welcome && "description" in welcome && typeof welcome.description === "string") {
+    visionTips = welcome.description.trim();
+  }
+  return {
+    title,
+    visionTips,
     iconImagePath: getWebUIAvatarPath(
       { components: { message_avatar: { user_image_path: welcome?.icon_image_path } } },
       "user",
@@ -421,6 +510,7 @@ export function buildWebUIStyleVars(config?: WebUIConfig): WebUIStyleVars {
   const inputBar = config?.components?.input_bar ?? {};
   const mermaid = config?.components?.mermaid ?? {};
   const glass = getGlassJellyConfig(config);
+  const userBubble = getWebUIUserBubbleColors(config);
   const lineHeight = Number.isFinite(inputBar.line_height_px) ? inputBar.line_height_px! : 24;
   const verticalPadding = Number.isFinite(inputBar.vertical_padding_px) ? inputBar.vertical_padding_px! : 24;
   const maxRows = Number.isFinite(inputBar.max_rows) ? inputBar.max_rows! : 6;
@@ -438,6 +528,8 @@ export function buildWebUIStyleVars(config?: WebUIConfig): WebUIStyleVars {
     "--webui-answer-now-button-width": px(buttons.answer_now?.width_px, 48),
     "--webui-answer-now-button-height": px(buttons.answer_now?.height_px, 48),
     "--webui-mermaid-min-height": px(mermaid.min_height_px, 360),
+    "--webui-user-bubble-bg": userBubble.backgroundColor,
+    "--webui-user-bubble-text": userBubble.textColor,
     "--webui-glass-blur": px(glass.blur_px, 18),
     "--webui-glass-opacity": String(glass.opacity),
     "--webui-glass-intensity": String(glass.intensity),

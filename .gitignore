@@ -224,6 +224,7 @@ computer-use-diagrams/
 .agents/
 computer_use_fixture/
 .agent_workdir/
+backend/skills/water-network-diagnosis/
 
 # Generated local Agent memory indexes and prepared encoder artifacts
 /data/agent-local-memory/
@@ -233,3 +234,4 @@ memory/agent-local
 
 # Private access credentials, transport keys, CA keys and generated edge config
 /data/security/
+/.aws

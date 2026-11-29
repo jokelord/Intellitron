@@ -83,6 +83,7 @@ import {
   getWebUIMessageTemplateDefaults,
   getWebUIPageHeaderDisplay,
   getWebUIPageTitle,
+  getWebUIWelcomeConfig,
   getWebUISkin,
   isAuroraGlowSkin,
   readStoredWebUIMessageTemplateImmediateSend,
@@ -120,7 +121,6 @@ import AgentStepDisplay from '@/components/AgentStepDisplay';
 import AssistantReasoningSection from '@/components/AssistantReasoningSection';
 import MarkdownRenderer from '@/components/MarkdownRenderer';
 import AssistantBubbleActions from '@/components/AssistantBubbleActions';
-import CollapsibleBubbleContent from '@/components/CollapsibleBubbleContent';
 import ChatAvatar from '@/components/ChatAvatar';
 import { getChatMessageBubbleWidthClass } from '@/lib/chat-message-layout';
 import { ToggleSwitch } from '@/components/ToggleSwitch';
@@ -195,7 +195,7 @@ export default function Home() {
   // 状态管理
   const conversationState = useConversationState();
   const {isManualCompacting, manualCompactRef} = conversationState;
-  const { messages, setMessages, input, setInput, isLoading, setIsLoading, stoppedMessageId, setStoppedMessageId, stoppedTrackedMessageIds, setStoppedTrackedMessageIds, showSettings, setShowSettings, settingsTab, setSettingsTab, settings, setSettings, settingsRef, localMemoryRequestsRef, chatHistoryRequestsRef, pendingSettings, setPendingSettings, connectionStatus, setConnectionStatus, modelName, setModelName, maxContextLength, setMaxContextLength, serverDefaults, setServerDefaults, runtimeContextConfig, setRuntimeContextConfig, webUIConfig, setWebUIConfig, yamlMessageTemplates, setYamlMessageTemplates, messageTemplates, setMessageTemplates, messageTemplateImmediateSend, setMessageTemplateImmediateSend, messageTemplateStorageError, setMessageTemplateStorageError, voiceConfig, setVoiceConfig, dictationMagicSendSettings, setDictationMagicSendSettings, showDictationMagicSendSettings, setShowDictationMagicSendSettings, inputMode, setInputMode, inputModeRef, selectedSkinId, setSelectedSkinId, pendingSkinId, setPendingSkinId, runtimeTimeContext, setRuntimeTimeContext, agentSessionId, setAgentSessionId, agentToolState, dispatchAgentToolState, agentToolCatalog, setAgentToolCatalog, agentToolNotice, setAgentToolNotice, unknownAgentToolNoticeShownRef, chatSessionId, setChatSessionId, recoveryCandidate, setRecoveryCandidate, attachedRecoverySessionId, setAttachedRecoverySessionId, recoveryError, setRecoveryError, recoveryCoordinatorRef, bookmarkTransactionsRef, liveChatAttachmentsRef, liveAgentAttachmentsRef, currentRequestId, setCurrentRequestId, agentEntryAgentName, setAgentEntryAgentName, showInputActions, setShowInputActions, lightboxSrc, setLightboxSrc, slashMenu, setSlashMenu, collapsedCompact, setCollapsedCompact, newlyCompactMarkedRef, inputRef, abortControllerRef, hasLoadedSettingsRef, isHydratedRef, skippedInitialSettingsPersistRef, manuallyToggledReasoningIdsRef, pendingKeyboardVoiceReplayRef, releaseVoiceReplayRef, voiceModeTransitionRef, stopWasClickedRef, isLoadingRef, activeAgentRunRef, messagesRef } = conversationState;
+  const { messages, setMessages, input, setInput, isLoading, setIsLoading, stoppedMessageId, setStoppedMessageId, stoppedTrackedMessageIds, setStoppedTrackedMessageIds, showSettings, setShowSettings, settingsTab, setSettingsTab, settings, setSettings, settingsRef, localMemoryRequestsRef, chatHistoryRequestsRef, pendingSettings, setPendingSettings, connectionStatus, setConnectionStatus, modelName, setModelName, maxContextLength, setMaxContextLength, serverDefaults, setServerDefaults, runtimeContextConfig, setRuntimeContextConfig, webUIConfig, setWebUIConfig, yamlMessageTemplates, setYamlMessageTemplates, messageTemplates, setMessageTemplates, messageTemplateImmediateSend, setMessageTemplateImmediateSend, messageTemplateStorageError, setMessageTemplateStorageError, voiceConfig, setVoiceConfig, dictationMagicSendSettings, setDictationMagicSendSettings, showDictationMagicSendSettings, setShowDictationMagicSendSettings, inputMode, setInputMode, inputModeRef, selectedSkinId, setSelectedSkinId, pendingSkinId, setPendingSkinId, runtimeTimeContext, setRuntimeTimeContext, agentSessionId, setAgentSessionId, agentToolState, dispatchAgentToolState, agentToolCatalog, setAgentToolCatalog, agentToolNotice, setAgentToolNotice, unknownAgentToolNoticeShownRef, chatSessionId, setChatSessionId, recoveryCandidate, setRecoveryCandidate, attachedRecoverySessionId, setAttachedRecoverySessionId, recoveryError, setRecoveryError, stopError, setStopError, compactError, setCompactError, activeInteractionModeRef, recoveryCoordinatorRef, bookmarkTransactionsRef, liveChatAttachmentsRef, liveAgentAttachmentsRef, currentRequestId, setCurrentRequestId, currentRequestIdRef, agentEntryAgentName, setAgentEntryAgentName, showInputActions, setShowInputActions, lightboxSrc, setLightboxSrc, slashMenu, setSlashMenu, collapsedCompact, setCollapsedCompact, newlyCompactMarkedRef, inputRef, abortControllerRef, hasLoadedSettingsRef, isHydratedRef, skippedInitialSettingsPersistRef, manuallyToggledReasoningIdsRef, pendingKeyboardVoiceReplayRef, releaseVoiceReplayRef, voiceModeTransitionRef, stopWasClickedRef, isLoadingRef, activeAgentRunRef, messagesRef } = conversationState;
 
 
   const [isAnswerNowLoading, setIsAnswerNowLoading] = useState(false);
@@ -252,6 +252,8 @@ export default function Home() {
 
   const resetStreamingState = useCallback(() => {
     abortControllerRef.current = null;
+    currentRequestIdRef.current = undefined;
+    activeInteractionModeRef.current = null;
     isLoadingRef.current = false;
     setIsLoading(false);
     setCurrentRequestId(undefined);
@@ -374,8 +376,11 @@ export default function Home() {
     // Reset stop state for new request
     stopWasClickedRef.current = false;
     answerNowWasClickedRef.current = false;
+    setStopError(null);
+    setCompactError(null);
     setStoppedMessageId(null);
     setStoppedTrackedMessageIds([]);
+    activeInteractionModeRef.current = settings.agentMode ? 'agent' : 'chat';
     isLoadingRef.current = true;
     const controller = new AbortController();
     abortControllerRef.current = controller;
@@ -384,6 +389,7 @@ export default function Home() {
 
     // Generate a unique request ID for this chat request
     const requestId = `req_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+    currentRequestIdRef.current = requestId;
     setCurrentRequestId(requestId);
 
     // 创建用户消息
@@ -825,6 +831,7 @@ turn: { pageMode: 'text', requestId, controller, interactionMode: 'chat', sessio
   const glassJellyEnabled = isAuroraGlowSkin(webUIConfig);
   const showPageHeader = getWebUIPageHeaderDisplay(webUIConfig);
   const bubbleCharacterLimit = getWebUIBubbleCharacterLimit(webUIConfig);
+  const welcomeConfig = getWebUIWelcomeConfig(webUIConfig, 'text');
   const foldThinkingAfterFinalAnswer = settings.foldThinkingAfterFinalAnswer
     ?? getWebUIFoldThinkingAfterFinalAnswer(webUIConfig);
   const appSkinClass = glassJellyEnabled ? 'webui-skin-aurora-glow-r3f-v1' : '';
@@ -875,12 +882,22 @@ turn: { pageMode: 'text', requestId, controller, interactionMode: 'chat', sessio
       {/* 消息列表 */}
       <ConversationMessageList messages={messages} contentRef={messageContentRef} webUIConfig={webUIConfig} settings={settings} bubbleCharacterLimit={bubbleCharacterLimit} foldThinkingAfterFinalAnswer={foldThinkingAfterFinalAnswer} stoppedMessageIds={trackedStoppedMessageIds} collapsedCompact={collapsedCompact} onToggleCompact={id => setCollapsedCompact(previous => { const next = new Set(previous); if(next.has(id)) next.delete(id); else next.add(id); return next; })} onToggleReasoning={id => { manuallyToggledReasoningIdsRef.current.add(id); setMessages(previous => updateTrackedAssistantMessage(previous, id, target => ({ ...target, reasoningCollapsed: !(target.reasoningCollapsed ?? !settings.showReasoning) }))); }} onOpenImage={setLightboxSrc} getUserText={message => typeof message.content === 'string' ? message.content : ''} emptyContent={(
         <div className="text-center py-20">
-          <div className="w-16 h-16 bg-nvidia-500 rounded-2xl flex items-center justify-center mx-auto mb-4">
-            <Bot className="w-8 h-8 text-white" />
-          </div>
-          <h2 className="text-xl font-semibold text-gray-900 dark:text-white mb-2">
-            欢迎使用 LLM-Test
-          </h2>
+          {welcomeConfig.iconImagePath ? (
+            <img
+              src={welcomeConfig.iconImagePath}
+              alt="Welcome icon"
+              className="mx-auto mb-4 max-h-64 max-w-full object-contain"
+            />
+          ) : (
+            <div className="w-16 h-16 bg-nvidia-500 rounded-2xl flex items-center justify-center mx-auto mb-4">
+              <Bot className="w-8 h-8 text-white" />
+            </div>
+          )}
+          {welcomeConfig.title && (
+            <h2 className="text-xl font-semibold text-gray-900 dark:text-white mb-2">
+              {welcomeConfig.title}
+            </h2>
+          )}
           <p className="text-gray-500 dark:text-gray-400 max-w-md mx-auto">
             {modelInfo?.description || '这是一个基于 AI 模型的对话体验程序。'}
             开始输入您的问题吧！
@@ -893,7 +910,7 @@ turn: { pageMode: 'text', requestId, controller, interactionMode: 'chat', sessio
         ? !voiceController.state.pendingTranscript.trim()
         : !input.trim()) ||
         conversationBusy ||
-        connectionStatus === 'error'} input={input} inputRef={inputRef} inputMode={inputMode} voiceController={voiceController} showInputActions={showInputActions} onToggleInputActions={() => setShowInputActions(current => !current)} onInputChange={onInputChange} onKeyDown={handleKeyDown} onSubmit={handleSubmit} onStop={() => { if(settings.agentMode) void handleStopAgent(); else void handleStopChat(); }} onSwitchToKeyboard={() => void handleVoiceModeChange('keyboard')} onOpenDictationSettings={dictationMagicSendSettings ? () => setShowDictationMagicSendSettings(true) : undefined} slashMenu={slashMenu} filteredSlashCommands={filteredSlashCommands} disabledCommandMap={disabledCommandMap} onSelectSlashCommand={handleSelectSlashCommand} onCloseSlashMenu={() => setSlashMenu({ visible: false, query: '', selectedIndex: 0 })} notices={<>{cycleValidationError ? <p role="alert" className="text-sm text-red-600">{cycleValidationError}</p> : null}{cycleRecoveryNotice ? <p role="status" className="text-sm text-amber-700">{cycleRecoveryNotice} <a href="/vision" className="underline">前往 Vision 恢复</a></p> : null}</>} actions={<ConversationTextInputActions
+        connectionStatus === 'error'} input={input} inputRef={inputRef} inputMode={inputMode} voiceController={voiceController} showInputActions={showInputActions} onToggleInputActions={() => setShowInputActions(current => !current)} onInputChange={onInputChange} onKeyDown={handleKeyDown} onSubmit={handleSubmit} onStop={() => { const stopMode = activeInteractionModeRef.current ?? (settings.agentMode ? 'agent' : 'chat'); if (stopMode === 'agent') void handleStopAgent(); else void handleStopChat(); }} onSwitchToKeyboard={() => void handleVoiceModeChange('keyboard')} onOpenDictationSettings={dictationMagicSendSettings ? () => setShowDictationMagicSendSettings(true) : undefined} slashMenu={slashMenu} filteredSlashCommands={filteredSlashCommands} disabledCommandMap={disabledCommandMap} onSelectSlashCommand={handleSelectSlashCommand} onCloseSlashMenu={() => setSlashMenu({ visible: false, query: '', selectedIndex: 0 })} notices={<>{stopError ? <p role="alert" className="text-sm text-red-600">{stopError}</p> : null}{compactError ? <p role="alert" className="text-sm text-red-600">{compactError}</p> : null}{cycleValidationError ? <p role="alert" className="text-sm text-red-600">{cycleValidationError}</p> : null}{cycleRecoveryNotice ? <p role="status" className="text-sm text-amber-700">{cycleRecoveryNotice} <a href="/vision" className="underline">前往 Vision 恢复</a></p> : null}</>} actions={<ConversationTextInputActions
           visible={showInputActions}
           cycleConfig={cycleConfig}
           cycleStatus={cycleStatus}

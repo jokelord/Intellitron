@@ -8,6 +8,7 @@
 
 import asyncio
 import json
+import threading
 import time
 import uuid
 import re
@@ -27,14 +28,18 @@ from ..llm_service import (
     LLMService,
     Message,
     GenerationResult,
+    abort_request,
     abort_request_by_id,
+    active_upstream_request_ids,
     create_request_id,
     get_llm_service,
+    is_request_aborted,
     resolve_backend_context_length,
     prepare_multimodal_messages,
 )
 from ..compact.chat_message_filter import filter_messages_for_llm
 from ..compact.custom_focus import build_next_turn_focus_instruction
+from ..compact.orchestrator import CompactOrchestrator
 from ..compact.prompt_plan import build_reliable_source_with_compact_system
 from ..compact.types import CompactRequest, CompactEvent, CompactEventKind
 from ..utils.logger import DebugLogger, get_logger
@@ -76,6 +81,29 @@ logger = get_logger(__name__)
 # 获取配置
 config = get_config()
 debug = DebugLogger(config.debug)
+
+# Map active Chat request_id -> in-flight auto-compact LLM request_id so
+# /v1/chat/stop cancels both the parent Chat turn and its compact upstream call.
+_active_chat_compact_request_ids: dict[str, str] = {}
+_active_chat_compact_lock = threading.Lock()
+
+
+def _set_active_chat_compact_request_id(
+    chat_request_id: Optional[str],
+    compact_request_id: Optional[str],
+) -> None:
+    if not chat_request_id:
+        return
+    with _active_chat_compact_lock:
+        if compact_request_id:
+            _active_chat_compact_request_ids[chat_request_id] = compact_request_id
+        else:
+            _active_chat_compact_request_ids.pop(chat_request_id, None)
+
+
+def _get_active_chat_compact_request_id(chat_request_id: str) -> Optional[str]:
+    with _active_chat_compact_lock:
+        return _active_chat_compact_request_ids.get(chat_request_id)
 
 
 def convert_tools_for_sglang(tools: List[dict]) -> List[dict]:
@@ -556,6 +584,7 @@ def _prepare_chat_hub_turn(
                 request_id=request_id,
             )
         if chat_session is not None and producer_token is not None:
+            chat_session.hub.close("abandoned", producer_token=producer_token)
             chat_session.hub.release_producer(producer_token)
         registry.abandon(lifecycle_token)
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -1168,6 +1197,34 @@ async def stop_chat(request: ChatStopRequest):
 
     debug.api(f"[STOP] 收到停止请求: request_id={request.request_id}")
 
+    compact_request_id = _get_active_chat_compact_request_id(request.request_id)
+    if compact_request_id:
+        aborted = abort_request_by_id(
+            compact_request_id,
+            sglang_url,
+            fallback_to_abort_all=False,
+            require_provider_abort=True,
+        )
+        if not aborted:
+            raise HTTPException(
+                status_code=502,
+                detail="Targeted provider abort failed; retry Stop",
+            )
+        abort_request(request.request_id)
+        if request.request_id in active_upstream_request_ids():
+            main_aborted = abort_request_by_id(
+                request.request_id,
+                sglang_url,
+                fallback_to_abort_all=False,
+                require_provider_abort=True,
+            )
+            if not main_aborted:
+                raise HTTPException(
+                    status_code=502,
+                    detail="Targeted provider abort failed; retry Stop",
+                )
+        return {"status": "stopped", "request_id": request.request_id}
+
     # 定向中止当前 request，避免误伤其他正在运行的会话/推理。
     aborted = abort_request_by_id(
         request.request_id,
@@ -1353,10 +1410,15 @@ async def _generate_stream_response(
         debug=debug,
     )
     final_messages = prepared_messages
+    if request_id and is_request_aborted(request_id):
+        yield _ChatStreamTerminal("aborted")
+        return
+
     if raw_request is not None and original_chat_messages is not None:
         prompts_cfg = get_config().agent_prompts.compaction
         if prompts_cfg is not None:
             summary_id = None
+            compact_aborted = False
             try:
                 # Threshold check goes through the same code path as agent mode
                 # (`_should_auto_compact_chat` mirrors `_should_auto_compact_session`):
@@ -1405,16 +1467,66 @@ async def _generate_stream_response(
                             if memory_turn is not None and memory_turn.record is not None else {})
                         memory_compact_snapshot = (memory_turn.record.local_memory_source_snapshot()
                             if memory_turn is not None and memory_turn.record is not None else {})
-                        async for ev in orchestrator.run_compact(compact_req):
-                            summary_id = ev.summary_message_id
-                            if ev.kind == CompactEventKind.COMPLETED:
-                                completed_event = ev
-                                continue
-                            yield f"data: {json.dumps(_event_to_sse_dict(ev), ensure_ascii=False)}\n\n"
-                            if ev.kind == CompactEventKind.FAILED:
+
+                        def _is_chat_aborted() -> bool:
+                            return bool(request_id and is_request_aborted(request_id))
+
+                        def _on_compact_request_id(compact_rid: Optional[str]) -> None:
+                            if not request_id:
+                                return
+                            _set_active_chat_compact_request_id(request_id, compact_rid)
+                            if compact_rid and is_request_aborted(request_id):
+                                sglang_url = (
+                                    service.sglang_api_url
+                                    if getattr(service, "active_backend", None) == "sglang"
+                                    and hasattr(service, "sglang_api_url")
+                                    else None
+                                )
+                                abort_request_by_id(
+                                    compact_rid,
+                                    sglang_url=sglang_url,
+                                    fallback_to_abort_all=False,
+                                )
+
+                        if (
+                            isinstance(orchestrator, CompactOrchestrator)
+                            and "run_compact" not in getattr(orchestrator, "__dict__", {})
+                        ):
+                            compact_stream = orchestrator.run_compact(
+                                compact_req,
+                                is_aborted=_is_chat_aborted,
+                                on_request_id=_on_compact_request_id,
+                            )
+                        else:
+                            compact_stream = orchestrator.run_compact(compact_req)
+
+                        try:
+                            async for ev in compact_stream:
+                                summary_id = ev.summary_message_id
+                                if ev.kind == CompactEventKind.COMPLETED:
+                                    completed_event = ev
+                                    continue
+                                if (
+                                    ev.kind == CompactEventKind.FAILED
+                                    and (ev.metadata or {}).get("reason") == "aborted"
+                                ):
+                                    compact_aborted = True
+                                yield f"data: {json.dumps(_event_to_sse_dict(ev), ensure_ascii=False)}\n\n"
+                                if ev.kind == CompactEventKind.FAILED:
+                                    completed_event = None
+                                    break
+                        finally:
+                            _set_active_chat_compact_request_id(request_id, None)
+
+                        if _is_chat_aborted():
+                            compact_aborted = True
+                            if completed_event is not None:
+                                failed_event = CompactEvent.failed(
+                                    completed_event.summary_message_id, "aborted"
+                                )
+                                yield f"data: {json.dumps(_event_to_sse_dict(failed_event), ensure_ascii=False)}\n\n"
                                 completed_event = None
-                                break
-                        if completed_event is not None and completed_event.text:
+                        elif completed_event is not None and completed_event.text:
                             if memory_turn is not None:
                                 memory_turn.compacted(completed_event.summary_message_id, completed_event.text,
                                     memory_compact_snapshot, memory_bootstrap_snapshot)
@@ -1446,6 +1558,9 @@ async def _generate_stream_response(
                 if summary_id is not None:
                     failed_event = CompactEvent.failed(summary_id, "auto_compact_error")
                     yield f"data: {json.dumps(_event_to_sse_dict(failed_event), ensure_ascii=False)}\n\n"
+            if compact_aborted or (request_id and is_request_aborted(request_id)):
+                yield _ChatStreamTerminal("aborted")
+                return
 
     if memory_turn is not None:
         try:

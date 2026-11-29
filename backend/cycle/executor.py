@@ -262,6 +262,40 @@ class CycleExecutor:
             "occurrence_index": occurrence.occurrence_index, "scheduled_for": occurrence.scheduled_for.isoformat(),
             "lateness_seconds": max(0, (self._now().astimezone(UTC) - occurrence.scheduled_for.astimezone(UTC)).total_seconds())}
 
+    async def _maybe_auto_compact_cycle_session(
+        self,
+        session_id: str,
+        *,
+        agent_mode: bool,
+        share_context: bool,
+    ) -> AsyncGenerator[str, None]:
+        if (
+            not agent_mode
+            or not share_context
+            or self._agent_runner is None
+            or getattr(self._agent_runner, "compact_orchestrator", None) is None
+        ):
+            return
+        from backend.config import get_config
+
+        min_steps = get_config().compact.cycle_min_steps_between_compacts
+        current_count = self._message_step_counter.get(session_id, 0)
+        last_compact_count = self._last_compact_cycle_step.get(
+            session_id, -(min_steps + 1)
+        )
+        if current_count - last_compact_count < min_steps:
+            return
+        agent_sid = self._agent_session_ids.get(session_id)
+        if not agent_sid:
+            return
+        session = self._agent_runner.sessions.get(agent_sid)
+        if session and self._agent_runner._should_auto_compact_session(session):
+            async for ev in self._agent_runner._run_compact_then_continue(
+                session, trigger="auto"
+            ):
+                yield ev
+            self._last_compact_cycle_step[session_id] = current_count
+
     async def _drain_due(self, record):
         while True:
             if record.cancel_event.is_set():
@@ -278,6 +312,15 @@ class CycleExecutor:
                 self._collect_due(record)
                 if record.schedule_expired:
                     raise _CycleExpired()
+                if self._message_step_counter.get(record.cycle_run_id, 0) > 0:
+                    async for ev in self._maybe_auto_compact_cycle_session(
+                        record.cycle_run_id,
+                        agent_mode=record.request.agent_mode,
+                        share_context=record.request.share_context,
+                    ):
+                        yield ev
+                    if record.cancel_event.is_set():
+                        raise _CycleCancelled()
                 metadata = self._occurrence_metadata(occurrence)
                 step = CycleStepRequest(type="message", message=occurrence.item.message, photo=occurrence.item.photo)
                 yield self._sse_event("step_begin", {**metadata, "path": [], "step_type": "message", "detail": self._step_detail(step)})
@@ -442,33 +485,19 @@ class CycleExecutor:
                 yield event
 
             # 在 message step 进入 agent.run() 之前 auto-compact（节流）。
-            # i == 0 跳过：session 刚创建，_should_auto_compact_session 会自然返回 False。
+            # 仅在首个 message step（_message_step_counter == 0）跳过：session 刚创建，
+            # 尚未执行过消息步骤；不能用 i > 0，否则循环体中 i == 0 的重复迭代永远不会触发。
             # 嵌套 cycle 也会复用同一个 session_id / counter，所以节流在整棵 cycle 树
             # 维度上生效，而不是只对当前深度的 step 计数。
-            if (
-                i > 0
-                and step.type == "message"
-                and agent_mode
-                and share_context
-                and self._agent_runner is not None
-                and getattr(self._agent_runner, "compact_orchestrator", None) is not None
-            ):
-                from backend.config import get_config
-                min_steps = get_config().compact.cycle_min_steps_between_compacts
-                current_count = self._message_step_counter.get(session_id, 0)
-                last_compact_count = self._last_compact_cycle_step.get(
-                    session_id, -(min_steps + 1)
-                )
-                if current_count - last_compact_count >= min_steps:
-                    agent_sid = self._agent_session_ids.get(session_id)
-                    if agent_sid:
-                        session = self._agent_runner.sessions.get(agent_sid)
-                        if session and self._agent_runner._should_auto_compact_session(session):
-                            async for ev in self._agent_runner._run_compact_then_continue(
-                                session, trigger="auto"
-                            ):
-                                yield ev
-                            self._last_compact_cycle_step[session_id] = current_count
+            if step.type == "message" and self._message_step_counter.get(session_id, 0) > 0:
+                async for ev in self._maybe_auto_compact_cycle_session(
+                    session_id,
+                    agent_mode=agent_mode,
+                    share_context=share_context,
+                ):
+                    yield ev
+                if cancel_event.is_set():
+                    raise _CycleCancelled()
 
             elapsed = time.monotonic() - start_time
             if self._timeout_policy == "legacy_bounded" and elapsed > self._max_duration:
@@ -654,11 +683,26 @@ class CycleExecutor:
             scopes = set()
             def on_registered(_stage, scope_ids):
                 scopes.update(scope_ids)
+            run_stream_kwargs = {
+                "images": images,
+                "admission_stage": admission,
+                "on_run_registered": on_registered,
+                "enable_thinking": enable_thinking,
+                "enable_local_memory": enable_local_memory,
+            }
+            try:
+                if (
+                    "allow_auto_compact"
+                    in inspect.signature(self._agent_runner.run_stream).parameters
+                ):
+                    run_stream_kwargs["allow_auto_compact"] = False
+            except (TypeError, ValueError):
+                pass
             stream = self._agent_runner.run_stream(
-                admission.session_id, message, None, images=images,
-                admission_stage=admission, on_run_registered=on_registered,
-                enable_thinking=enable_thinking,
-                enable_local_memory=enable_local_memory,
+                admission.session_id,
+                message,
+                None,
+                **run_stream_kwargs,
             )
             controlled_stream = self._stream_until_stopped(stream, record.cancel_event)
             try:
@@ -693,8 +737,13 @@ class CycleExecutor:
                                         "role": "assistant",
                                     },
                                 )
-                            elif (data.get("type") == "timeline_event"
-                                and data.get("event", {}).get("kind") == "local_memory_retrieved") or (show_agent_steps and data.get("type") in {
+                            elif (
+                                data.get("type") == "timeline_event"
+                                and (
+                                    data.get("event", {}).get("kind") == "local_memory_retrieved"
+                                    or str(data.get("event", {}).get("kind", "")).startswith("compact_")
+                                )
+                            ) or (show_agent_steps and data.get("type") in {
                                 "agent_step",
                                 "orchestration_plan",
                                 "orchestration_update",

@@ -20,7 +20,7 @@ agent:
   # 当前单 session 运行时的入口 agent profile，目前支持 coordinator_1, manager_agent, basic_agent；
   # 双阶段路由模式下，可以让 LLM 切换到不同的 agent profile（目前只支持切换到 basic_agent）
   # 如需关闭 coordinator 路由功能，设置 entry_agent_name 为 basic_agent 或 manager_agent
-  entry_agent_name: basic_agent
+  entry_agent_name: manager_agent
   # 当前允许启用的 agent profile 列表
   enabled_agent_profiles: [coordinator_1, coordinator_2, manager_agent, basic_agent]
   # manager_agent 并发子 agent 配置
@@ -351,6 +351,8 @@ web_tools:
   # backend 到本地 SearXNG 始终直连，不读取此配置。
   # 格式: "http://127.0.0.1:10808"
   fetch_proxy: null
+  # 是否允许 web_fetch/search_and_fetch 访问回环/内网/链路本地/CGNAT 地址（SSRF 防护，默认禁止）
+  allow_private_network_fetch: false
 
   # === Wikipedia 搜索 ===
   # 是否启用 Wikipedia 搜索

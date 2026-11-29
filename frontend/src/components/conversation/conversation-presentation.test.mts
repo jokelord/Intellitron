@@ -54,7 +54,7 @@ test('message list keeps before/body/after dispatch order and orchestration chil
 test('message list delegates controlled reasoning and compact toggles, and retains stopped content without dimming', () => {
   const Component = component('ConversationMessageList');
   const toggles: string[] = [];
-  const props = {...listProps([message('a', '', {reasoning_content: 'Retained reasoning', reasoningCollapsed: false, isPreCompact: true}), message('c', 'Compact body', {bubbleKind: 'compact_summary', compactStatus: 'completed', compactMetadata: {originalTokens: 1000, summaryTokens: 200}})]), stoppedMessageIds: new Set(['a']), onToggleReasoning: (id: string) => toggles.push(id), onToggleCompact: (id: string) => toggles.push(id)};
+  const props = {...listProps([message('a', '', {reasoning_content: 'Retained reasoning', reasoningCollapsed: false, isPreCompact: true}), message('c', 'Compact body', {bubbleKind: 'compact_summary', compactStatus: 'completed', compactMetadata: {originalTokens: 1000, summaryTokens: 200}})]), webUIConfig: {components: {component_titles: {reasoning_collapsed: '展开推理过程', reasoning_expanded: '收起推理过程'}}}, stoppedMessageIds: new Set(['a']), onToggleReasoning: (id: string) => toggles.push(id), onToggleCompact: (id: string) => toggles.push(id)};
   const r = createRenderer(h(Component, props));
   try {
     assert.match(text(r), /已停止/);
@@ -147,6 +147,44 @@ test('header uses route title and delegates recovery, thinking, memory, settings
     for (const label of ['思考模式已开启', '设置', '清空对话', '听写输入']) r.click(r.findOne((n: any) => n.type === 'button' && n.props['aria-label'] === label));
     assert.deepEqual(events, ['recover', 'thinking', 'settings', 'clear', 'dictation']);
     assert.match(text(r), /Qwen/);
+    const thinkingBtn = r.findOne((n: any) => n.type === 'button' && n.props['aria-label'] === '思考模式已开启');
+    assert.doesNotMatch(String(thinkingBtn.props.className), /\bring-|\bshadow-|\bbg-fuchsia-/);
+    assert.equal(thinkingBtn.children.some((child: any) => child?.type === 'span'), false);
+  } finally { r.unmount(); }
+});
+
+test('bubbleCharacterLimit excludes assistant final answer while applying to reasoning, steps, and user bubbles, and user bubble colors are configurable', () => {
+  const Component = component('ConversationMessageList');
+  const longText = 'ABCDEFGH_TAIL_VISIBLE_ON_ASSISTANT';
+  const r = createRenderer(h(Component, {
+    ...listProps([
+      message('u1', 'USER_12345_HIDDEN_TAIL', { role: 'user' }),
+      message('a1', longText, {
+        reasoning_content: 'REASONING_HIDDEN_TAIL',
+        reasoningCollapsed: false,
+        agentSteps: [{ id: 's1', step_type: 'observation', content: 'OBS_HIDDEN_TAIL' }],
+      }),
+    ]),
+    bubbleCharacterLimit: 8,
+    webUIConfig: {
+      components: {
+        message_bubble: {
+          user_background_color: '#10b981',
+          user_text_color: '#111827',
+        },
+      },
+    },
+  }));
+  try {
+    const rendered = text(r);
+    assert.match(rendered, /ABCDEFGH_TAIL_VISIBLE_ON_ASSISTANT/);
+    assert.doesNotMatch(rendered, /USER_12345_HIDDEN_TAIL/);
+    assert.doesNotMatch(rendered, /REASONING_HIDDEN_TAIL/);
+    assert.doesNotMatch(rendered, /OBS_HIDDEN_TAIL/);
+    const userBubble = r.findOne((n: any) => n.type === 'div' && String(n.props.className).includes('webui-user-bubble'));
+    assert.deepEqual(userBubble.props.style, { backgroundColor: '#10b981', color: '#111827' });
+    const expandUser = r.findOne((n: any) => n.type === 'button' && r.text(n) === 'Expand all' && String(n.props.className).includes('text-current'));
+    assert.ok(expandUser);
   } finally { r.unmount(); }
 });
 
@@ -246,6 +284,9 @@ test('header reads route-specific titles, voice capability and controlled memory
     assert.equal(r.text(r.findOne((n: any) => n.type === 'h1')), 'Vision title');
     r.click(r.findOne((n: any) => n.type === 'button' && n.props['aria-label'] === '发送时检索本地记忆'));
     assert.deepEqual(enabled, [true, false]);
+    r.update(h(Component, {...props, webUIConfig: {components: {page_header: {display: true, text_title: '', vision_title: '', subtitle: ''}}}}));
+    assert.equal(r.findAll((n: any) => n.type === 'h1').length, 0);
+    assert.doesNotMatch(text(r), /Qwen\s*\|/);
   } finally { r.unmount(); }
 });
 

@@ -1,5 +1,5 @@
 """Tests for format_compact_summary post-processing."""
-from backend.compact.summary_runner import format_compact_summary
+from backend.compact.summary_runner import format_compact_summary, has_unclosed_summary_tag
 
 
 def test_strips_analysis_block():
@@ -156,3 +156,12 @@ Pending Tasks: None.
     assert "System Instruction (Internal) cleanup behavior" in out
     assert "System Instruction (Internal): Context compaction instruction" not in out
     assert "excluded per instructions" not in out.lower()
+
+
+def test_has_unclosed_summary_tag_detects_truncated_summary():
+    assert has_unclosed_summary_tag("<summary>1. Primary Request: truncated") is True
+    assert has_unclosed_summary_tag("<analysis>draft</analysis><summary>partial") is True
+    assert has_unclosed_summary_tag("<summary>complete</summary>") is False
+    assert has_unclosed_summary_tag("<analysis>mentions <summary> only</analysis>") is False
+    assert has_unclosed_summary_tag("plain text summary without tags") is False
+    assert has_unclosed_summary_tag("") is False

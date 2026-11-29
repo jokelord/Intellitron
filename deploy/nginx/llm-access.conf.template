@@ -12,18 +12,29 @@ http {
     map $http_host $llm_approved_host { default 0;
         @@HOSTS@@
     }
+    geo $llm_allowed_lan {
+        default 0;
+        @@LAN_GEO@@
+    }
     server {
         listen @@LISTEN@@ ssl;
         server_name _;
         ssl_certificate @@CERT@@;
         ssl_certificate_key @@KEY@@;
         ssl_protocols TLSv1.2 TLSv1.3;
-        error_page 497 =308 @@HTTPS_ENTRY@@$request_uri;
+        error_page 497 = @http_to_https;
         add_header Content-Security-Policy "frame-ancestors 'none'" always;
         add_header X-Frame-Options DENY always;
+        add_header X-Content-Type-Options nosniff always;
+        add_header Referrer-Policy no-referrer always;
         if ($llm_approved_host = 0) { return 444; }
         @@LAN@@
         deny all;
+        location @http_to_https {
+            if ($llm_approved_host = 0) { return 444; }
+            if ($llm_allowed_lan = 0) { return 403; }
+            return 308 @@HTTPS_ENTRY@@$request_uri;
+        }
         client_max_body_size 1048576;
         location = /api/backend { return 404; }
         location ^~ /api/backend/internal/ { return 404; }

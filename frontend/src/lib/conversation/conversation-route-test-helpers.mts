@@ -23,15 +23,26 @@ try {
 } finally {Module._load = oldLoad;}
 
 type Mode = 'text'|'vision';
-export function routeHarness(t: TestContext, pageMode: Mode, agentMode: boolean, modelType: Mode = pageMode, options: {toolConfigurationVersion?: 2; malformedToolConfig?: boolean; mcpCache?: {managerAgentMcpServers?: unknown; basicAgentMcpServers?: unknown}; recoveredToolConfiguration?: unknown; toolRejection?: string; recover?: boolean; recoveryFailure?: '404'|'transient'; cycleEnabled?: boolean; cycleProgram?: {steps:any[];scheduledMessages:any[]}; missingRecoveryRequestId?: boolean; delayAcceptance?: boolean; abortAware?: boolean; stopPayloadError?: boolean; stopRejected?: boolean; agentIdleTimeoutSeconds?: number; anonymous?: boolean; allowlist?: boolean; allowlistReason?: 'local'|'ingress'|'bypass'|null; localAdmin?: boolean; statusDenied?: boolean; loginFailure?: boolean; statusFailure?: boolean; logoutFailure?: boolean; cycleStartUnauthorized?: boolean} = {}) {
+export function routeHarness(t: TestContext, pageMode: Mode, agentMode: boolean, modelType: Mode = pageMode, options: {toolConfigurationVersion?: 2; malformedToolConfig?: boolean; mcpCache?: {managerAgentMcpServers?: unknown; basicAgentMcpServers?: unknown}; recoveredToolConfiguration?: unknown; toolRejection?: string; recover?: boolean; recoveryBookmarkMode?: 'chat'|'agent'; recoverLegacyBookmark?: boolean; recoverEndsWithManualCompact?: boolean; recoveryFailure?: '404'|'transient'; cycleEnabled?: boolean; cycleProgram?: {steps:any[];scheduledMessages:any[]}; missingRecoveryRequestId?: boolean; delayAcceptance?: boolean; abortAware?: boolean; stopPayloadError?: boolean; stopRejected?: boolean; agentIdleTimeoutSeconds?: number; anonymous?: boolean; allowlist?: boolean; allowlistReason?: 'local'|'ingress'|'bypass'|null; localAdmin?: boolean; statusDenied?: boolean; loginFailure?: boolean; statusFailure?: boolean; logoutFailure?: boolean; cycleStartUnauthorized?: boolean} = {}) {
   const storage = new Map<string,string>();
   const localStorage = {getItem: (key: string) => storage.get(key) ?? null, setItem: (key: string,value: string) => storage.set(key,value), removeItem: (key: string) => storage.delete(key)};
   // Literal cache keys exercise the existing presence-precedence contract.
   storage.set('llm-chat-settings',JSON.stringify({agentMode,enterToSend:true,enableThinking:false,enableLocalMemory:false,systemPrompt:'Route system',managerAgentTools:['read_file'],basicAgentTools:['read_file'],...options.mcpCache,temperature:0,topP:.9,topK:20,repetitionPenalty:1,maxTokens:512}));
   if (options.cycleProgram) storage.set('cycle-editor-state', JSON.stringify({...options.cycleProgram,shareContext:true,showAgentSteps:false}));
-  const recoveredSessionId = agentMode ? '11111111-1111-4111-8111-111111111111' : 'chat-recovered';
+  const recoveredIsAgent = (options.recoveryBookmarkMode ?? (agentMode ? 'agent' : 'chat')) === 'agent';
+  const recoveredSessionId = recoveredIsAgent ? '11111111-1111-4111-8111-111111111111' : 'chat-recovered';
   const recoveredRequestId = 'recovered-current-request';
-  if (options.recover) storage.set(`llm-session-hub-bookmark:${pageMode}`, JSON.stringify({schemaVersion:1,sessionId:recoveredSessionId,pageMode,interactionMode:agentMode?'agent':'chat',createdAt:1}));
+  if (options.recover) {
+    if (options.recoverLegacyBookmark) {
+      if (recoveredIsAgent) {
+        storage.set(`llm-agent-session-bookmark:${pageMode}`, JSON.stringify({schemaVersion:1,sessionId:recoveredSessionId,pageMode,createdAt:1}));
+      } else {
+        storage.set(`llm-chat-transcript:${pageMode}`, JSON.stringify({schemaVersion:1,savedAt:1,messages:[{id:'legacy-a',role:'assistant',content:'',chatResume:{sessionId:recoveredSessionId}}]}));
+      }
+    } else {
+      storage.set(`llm-session-hub-bookmark:${pageMode}`, JSON.stringify({schemaVersion:1,sessionId:recoveredSessionId,pageMode,interactionMode:recoveredIsAgent?'agent':'chat',createdAt:1}));
+    }
+  }
   let authorized = !options.anonymous;
   let accountId = '12345678-1234-5678-9abc-1234567890ab';
   const network: string[] = [];
@@ -128,8 +139,31 @@ export function routeHarness(t: TestContext, pageMode: Mode, agentMode: boolean,
       recoverySequence=0;
       return new Response(new ReadableStream({start(controller){
         recoveryStream=controller;
+        if (options.recoverEndsWithManualCompact) {
+          if (!options.missingRecoveryRequestId) emitRecovered({type:'request_accepted',request_id:'recovered-completed-request',session_id:recoveredSessionId,status:'accepted'});
+          emitRecovered({type: 'timeline_event', event: {
+            kind: 'turn_started', source: 'chat', session_id: recoveredSessionId, turn_index: 1,
+            user_content: 'Recovered task 1', images: [], mode: recoveredIsAgent ? 'tool_calling' : 'chat',
+          }});
+          emitRecovered(recoveredIsAgent
+            ? {type:'content',content:'Recovered answer 1'}
+            : {type:'timeline_event',event:{kind:'message_delta',source:'chat',display:'chat_bubble',text:'Recovered answer 1',partial:true}});
+          emitRecovered({type:'done',request_id:'recovered-completed-request',session_id:recoveredSessionId});
+          emitRecovered({type:'timeline_event',event:{
+            kind:'compact_started',summary_message_id:'manual-compact-recovered',
+            trigger:'manual',mode:recoveredIsAgent?'agent':'chat',
+          }});
+          emitRecovered({type:'timeline_event',event:{
+            kind:'compact_completed',summary_message_id:'manual-compact-recovered',
+            trigger:'manual',mode:recoveredIsAgent?'agent':'chat',
+            text:'Recovered manual compact summary',partial:false,metadata:{summary_tokens:12},
+          }});
+          sessionSequences.set(recoveredSessionId,recoverySequence);
+          controller.close();
+          return;
+        }
         for(const [index,requestId] of [[1,'recovered-completed-request'],[2,recoveredRequestId]] as const){
-          if (!options.missingRecoveryRequestId) emitRecovered({type:'request_accepted',request_id:requestId,session_id:recoveredSessionId,status:'accepted',...(agentMode&&options.recoveredToolConfiguration?{tool_configuration:options.recoveredToolConfiguration}:{})});
+          if (!options.missingRecoveryRequestId) emitRecovered({type:'request_accepted',request_id:requestId,session_id:recoveredSessionId,status:'accepted',...(recoveredIsAgent&&options.recoveredToolConfiguration?{tool_configuration:options.recoveredToolConfiguration}:{})});
           const automationImage = index === 2 ? latestAutomationImage : undefined;
           emitRecovered({type: 'timeline_event', event: {
             kind: 'turn_started',
@@ -138,10 +172,10 @@ export function routeHarness(t: TestContext, pageMode: Mode, agentMode: boolean,
             turn_index: index,
             user_content: `Recovered task ${index}`,
             images: automationImage ? [automationImage] : [],
-            mode: agentMode ? 'tool_calling' : 'chat',
+            mode: recoveredIsAgent ? 'tool_calling' : 'chat',
             ...(automationImage ? {historical_image_omission: true, vision_automation_manual_image_count: 0} : {}),
           }});
-          emitRecovered(agentMode?{type:'content',content:`Recovered answer ${index}`}:{type:'timeline_event',event:{kind:'message_delta',source:'chat',display:'chat_bubble',text:`Recovered answer ${index}`,partial:true}});
+          emitRecovered(recoveredIsAgent?{type:'content',content:`Recovered answer ${index}`}:{type:'timeline_event',event:{kind:'message_delta',source:'chat',display:'chat_bubble',text:`Recovered answer ${index}`,partial:true}});
           if(index===1)emitRecovered({type:'done',request_id:requestId,session_id:recoveredSessionId});
         }
         sessionSequences.set(recoveredSessionId,recoverySequence);
@@ -203,7 +237,8 @@ export function routeHarness(t: TestContext, pageMode: Mode, agentMode: boolean,
     changeMode:async()=>{renderer.click(renderer.findOne((node:any)=>node.type==='button'&&node.props['aria-label']==='设置'));renderer.click(renderer.findOne((node:any)=>node.type==='button'&&renderer.text(node)==='高级设置'));const toggle=renderer.findOne((node:any)=>node.type==='input'&&node.props.type==='checkbox');renderer.act(()=>toggle.props.onChange({target:{checked:!agentMode}}));renderer.click(renderer.findOne((node:any)=>node.type==='button'&&renderer.text(node)==='确认'));await settle();},
     releaseAcceptance:()=>{assert.ok(releaseAcceptance);const release=releaseAcceptance;releaseAcceptance=undefined;release();},
     recoveryFetches:()=>recoveryFetches,recoverySignal:()=>recoverySignal,
-    finishRecovery:(content:string)=>{emitRecovered(agentMode?{type:'content',content}:{type:'timeline_event',event:{kind:'message_delta',source:'chat',display:'chat_bubble',text:content,partial:true}});emitRecovered({type:'done',request_id:recoveredRequestId,session_id:recoveredSessionId});recoveryStream!.close();},
+    finishRecovery:(content:string)=>{emitRecovered(recoveredIsAgent?{type:'content',content}:{type:'timeline_event',event:{kind:'message_delta',source:'chat',display:'chat_bubble',text:content,partial:true}});emitRecovered({type:'done',request_id:recoveredRequestId,session_id:recoveredSessionId});recoveryStream!.close();},
+    closeRecoveryPrematurely:()=>{recoveryStream!.close();},
     emitRecoveredDomain:emitRecovered,
     emitHistoricalTerminal:()=>emitRecovered({type:'done',request_id:'recovered-completed-request',session_id:recoveredSessionId}),
     pageHide:()=>browser.dispatchEvent(new Event('pagehide')),

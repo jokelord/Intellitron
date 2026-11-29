@@ -329,3 +329,36 @@ test('proxy refuses configured nonloopback upstream without making a network req
   const response=await GET(new Request('http://localhost:3000/api/backend/config',{signal:AbortSignal.abort()}),{params:{path:['config']}});
   assert.equal(response.status,502);assert.equal((await response.json()).error,'invalid_backend_target');
 });
+
+test('backend proxy forwards x-accel-buffering header for SSE streams', async (t) => {
+  const originalBackendUrl = process.env.BACKEND_API_BASE_URL;
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, {
+      'content-type': 'text/event-stream',
+      'cache-control': 'no-cache',
+      'x-accel-buffering': 'no',
+    });
+    res.end('data: {"type":"done"}\n\n');
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  t.after(() => {
+    if (originalBackendUrl === undefined) delete process.env.BACKEND_API_BASE_URL;
+    else process.env.BACKEND_API_BASE_URL = originalBackendUrl;
+    server.close();
+  });
+  process.env.BACKEND_API_BASE_URL = `http://127.0.0.1:${address.port}`;
+
+  const { GET } = await import('../app/api/backend/[...path]/route.ts');
+  const response = await GET(
+    new Request('http://localhost:3000/api/backend/v1/session/s1/events?after_sequence=0'),
+    { params: { path: ['v1', 'session', 's1', 'events'] } },
+  );
+
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('content-type'), 'text/event-stream');
+  assert.equal(response.headers.get('cache-control'), 'no-cache');
+  assert.equal(response.headers.get('x-accel-buffering'), 'no');
+  await response.text();
+});

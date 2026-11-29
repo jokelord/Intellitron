@@ -106,12 +106,43 @@ _PIPE_INTERPRETERS = _SHELL_INTERPRETERS | frozenset(
 _SHELL_OPERATORS = frozenset({"|", "||", "&&", ";"})
 _SHELL_PUNCTUATION = "|&;<>"
 _SHORT_PATH_OPTIONS = {
-    "cp": "t", "mv": "t", "curl": "boTDcKdF", "diff": "X",
-    "git": "C", "grep": "f", "rg": "f", "sed": "f",
-    "sort": "oT", "tar": "CfTX", "wget": "OaioP",
+    "awk": "fiE",
+    "cp": "t",
+    "mv": "t",
+    "curl": "boTDcKEz",
+    "diff": "X",
+    "git": "C",
+    "grep": "f",
+    "rg": "f",
+    "sed": "f",
+    "sort": "oT",
+    "tar": "CfTX",
+    "wget": "OaioP",
+}
+_SHORT_NON_PATH_VALUE_OPTIONS = {
+    "awk": "Fv",
+    "cp": "S",
+    "mv": "S",
+    "curl": "ACdFHemQrtuUwxXYy",
+    "diff": "CDFGIUW",
+    "git": "c",
+    "grep": "ABCem",
+    "rg": "ABCdegjmMrtT",
+    "sed": "e",
+    "sort": "ktS",
+    "tar": "b",
+    "wget": "tTQUeB",
 }
 _PROTECTED_ENVIRONMENT_OVERRIDES = frozenset(
     {
+        "AGENT_GUI_LOGINCTL",
+        "AGENT_GUI_SYSTEMCTL",
+        "AGENT_GUI_RUNUSER",
+        "AGENT_GUI_SETPRIV",
+        "AGENT_GUI_SETSID",
+        "AGENT_GUI_NOHUP",
+        "AGENT_GUI_RUNTIME_ROOT",
+        "AGENT_GUI_X11_SOCKET_DIR",
         "HOME",
         "NVM_DIR",
         "PATH",
@@ -143,6 +174,12 @@ _PROTECTED_ENVIRONMENT_OVERRIDES = frozenset(
         "PROMPT_COMMAND",
     }
 )
+
+
+def _is_protected_environment_override(name: str | None) -> bool:
+    return bool(name) and (
+        name in _PROTECTED_ENVIRONMENT_OVERRIDES or name.startswith("AGENT_GUI_")
+    )
 
 
 class CommandPolicy:
@@ -433,7 +470,7 @@ class CommandPolicy:
                         index += 1
                     else:
                         command_index = index
-                if protected_name in _PROTECTED_ENVIRONMENT_OVERRIDES:
+                if _is_protected_environment_override(protected_name):
                     return self._deny(
                         mode,
                         "protected_environment_override",
@@ -499,27 +536,103 @@ class CommandPolicy:
                 return self._deny(
                     mode, "root_permission_change", "root permission expansion is not allowed"
                 )
+        if executable == "tar" and args:
+            tar_value_options = _SHORT_PATH_OPTIONS["tar"] + _SHORT_NON_PATH_VALUE_OPTIONS["tar"]
+            expect_value = False
+            for arg_index, arg in enumerate(args):
+                if expect_value:
+                    expect_value = False
+                    continue
+                if arg == "--":
+                    break
+                if arg == "--use-compress-program" or arg.startswith("--use-compress-program="):
+                    return self._deny(
+                        mode,
+                        "tar_compress_program_not_allowed",
+                        "tar external compression program execution is not allowed",
+                    )
+                if arg.startswith("--"):
+                    continue
+                if arg.startswith("-") and len(arg) > 1:
+                    option_chars = arg[1:]
+                elif arg_index == 0 and arg.isascii() and arg.isalpha():
+                    option_chars = arg
+                else:
+                    continue
+                for char_index, option in enumerate(option_chars):
+                    if option == "I":
+                        return self._deny(
+                            mode,
+                            "tar_compress_program_not_allowed",
+                            "tar external compression program execution is not allowed",
+                        )
+                    if option in tar_value_options:
+                        if char_index + 1 >= len(option_chars):
+                            expect_value = True
+                        break
+
         if executable in self.file_executables:
             return self._check_file_arguments(executable, args, mode, work_dirs, dynamic_shell)
         return None
 
     @staticmethod
-    def _file_argument_candidates(executable: str, args: tuple[str, ...]):
-        """Find literal operands and common attached option values."""
+    def _has_curl_file_operand(value: str) -> bool:
+        if not value:
+            return False
+        if value.lower().startswith("file:"):
+            return True
+        form_value = value.split("=", 1)[-1]
+        if form_value.startswith(("@", "<")):
+            return True
+        if "@" in value and not re.match(r"^[a-z][a-z0-9+.-]*://", value, re.IGNORECASE):
+            return True
+        return False
+
+    @classmethod
+    def _file_argument_candidates(cls, executable: str, args: tuple[str, ...]):
+        """Find literal operands and attached/separate short and long option file values."""
         short_path_options = _SHORT_PATH_OPTIONS.get(executable, "")
+        short_non_path_value_options = _SHORT_NON_PATH_VALUE_OPTIONS.get(executable, "")
         parse_options = True
+        expect_path_value = False
+        expect_non_path_value = False
         for argument in args:
+            if expect_path_value:
+                expect_path_value = False
+                if argument:
+                    yield argument
+                continue
+            if expect_non_path_value:
+                expect_non_path_value = False
+                if executable == "curl" and cls._has_curl_file_operand(argument):
+                    yield argument
+                continue
             if parse_options and argument == "--":
                 parse_options = False
             elif parse_options and argument.startswith("--"):
                 _, separator, value = argument.partition("=")
                 if separator and value:
                     yield value
-            elif parse_options and argument.startswith("-"):
+            elif parse_options and argument.startswith("-") and len(argument) > 1:
                 for index, option in enumerate(argument[1:], start=1):
+                    remainder = argument[index + 1 :]
                     if option in short_path_options:
-                        if argument[index + 1:]:
-                            yield argument[index + 1:]
+                        if remainder:
+                            yield remainder
+                        else:
+                            expect_path_value = True
+                        break
+                    if option in short_non_path_value_options:
+                        if remainder:
+                            if executable == "curl" and cls._has_curl_file_operand(remainder):
+                                yield remainder
+                        else:
+                            expect_non_path_value = True
+                        break
+                    if executable == "sed" and option == "i" and remainder:
+                        break
+                    if executable == "curl" and remainder and cls._has_curl_file_operand(remainder):
+                        yield remainder
                         break
             elif argument:
                 yield argument
@@ -536,22 +649,30 @@ class CommandPolicy:
         work_dirs = work_dirs or ((self.work_dir,) if self.work_dir is not None else ())
         try:
             paths = list(work_dirs)
-            for argument in self._file_argument_candidates(executable, args):
-                if executable in {"curl", "wget"} and argument.lower().startswith("file:"):
-                    url = urlsplit(argument)
+            for raw_argument in self._file_argument_candidates(executable, args):
+                candidates = [raw_argument]
+                if executable in {"curl", "wget"} and raw_argument.lower().startswith("file:"):
+                    url = urlsplit(raw_argument)
                     if url.netloc.lower() not in {"", "localhost"} or not url.path.startswith("/"):
                         raise ValueError("unsupported file URL")
-                    argument = unquote(url.path)
+                    candidates = [unquote(url.path)]
                 elif executable == "curl":
-                    form_value = argument.split("=", 1)[-1]
+                    form_value = raw_argument.split("=", 1)[-1]
                     if form_value.startswith(("@", "<")):
-                        argument = form_value[1:].split(";", 1)[0]
-                if mode == "restricted_shell" and argument.startswith("~"):
-                    if self.shell_home is None or (argument != "~" and not argument.startswith("~/")):
-                        raise ValueError("unsupported home path")
-                    paths.append(self.shell_home / argument[2:])
-                else:
-                    paths.extend(cwd / argument for cwd in work_dirs)
+                        candidates = [form_value[1:].split(";", 1)[0]]
+                    elif "@" in raw_argument and not re.match(
+                        r"^[a-z][a-z0-9+.-]*://", raw_argument, re.IGNORECASE
+                    ):
+                        candidates.append(raw_argument.split("@", 1)[1].split(";", 1)[0])
+                for argument in candidates:
+                    if not argument:
+                        continue
+                    if mode == "restricted_shell" and argument.startswith("~"):
+                        if self.shell_home is None or (argument != "~" and not argument.startswith("~/")):
+                            raise ValueError("unsupported home path")
+                        paths.append(self.shell_home / argument[2:])
+                    else:
+                        paths.extend(cwd / argument for cwd in work_dirs)
             if work_dirs and all(
                 any(resolved.is_relative_to(root) for root in self.file_roots)
                 for resolved in (path.resolve(strict=False) for path in paths)
@@ -748,7 +869,7 @@ class CommandPolicy:
                 )
                 if assignment is None:
                     break
-                if assignment.group(1) in _PROTECTED_ENVIRONMENT_OVERRIDES:
+                if _is_protected_environment_override(assignment.group(1)):
                     return self._deny(
                         mode,
                         "protected_environment_override",

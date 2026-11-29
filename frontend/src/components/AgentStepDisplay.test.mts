@@ -15,10 +15,25 @@ const React = require("react");
 const AgentStepDisplay = require("./AgentStepDisplay.tsx").default;
 const steps = [{ id: "thought-1", step_type: "thought", content: "正在推理" }];
 
+const testWebUIConfig = {
+  components: {
+    component_titles: {
+      thought: "🤔 #{index} 思考",
+      tool_call: "🔧 #{index} 工具调用",
+      observation: "👁 #{index} 观察结果",
+      orchestration: "🎯 编排执行 ({count} 个工具)",
+      thinking_chain: "思维链 ({count} 步)",
+      reasoning_collapsed: "展开推理过程",
+      reasoning_expanded: "收起推理过程",
+    },
+  },
+};
+
 function render(defaultCollapsed: boolean) {
   return createRenderer(React.createElement(AgentStepDisplay, {
     steps,
     defaultCollapsed,
+    webUIConfig: testWebUIConfig,
   }));
 }
 
@@ -89,4 +104,202 @@ test('MCP gateway call and observation cards display actual targets while preser
   assert.equal(labels.length,2);
   assert.equal(labels[0].props.title,'call_mcp_tool → rea/open_binary');
   renderer.unmount();
+});
+
+test('OrchestrationView computes completed/failed/total and stage counts from ordinaryStages excluding parallel children', () => {
+  const renderer = createRenderer(React.createElement(AgentStepDisplay, {
+    webUIConfig: testWebUIConfig,
+    steps: [
+      {
+        id: 'orch-plan',
+        step_type: 'orchestration',
+        orchestration_type: 'plan',
+        stages: [
+          {
+            stage_id: 1,
+            parallel: true,
+            tools: [
+              { call_id: 'child-1', name: 'dispatching_parallel_agent', args: { child_id: 'a' }, status: 'completed' },
+              { call_id: 'child-2', name: 'dispatching_parallel_agent', args: { child_id: 'b' }, status: 'completed' },
+            ],
+          },
+          {
+            stage_id: 2,
+            parallel: true,
+            tools: [
+              { call_id: 'tool-1', name: 'read_file', args: { path: 'a.txt' }, status: 'completed' },
+              { call_id: 'tool-2', name: 'write_file', args: { path: 'b.txt' }, status: 'failed' },
+              { call_id: 'child-3', name: 'dispatching_parallel_agent', args: { child_id: 'c' }, status: 'completed' },
+            ],
+          },
+        ],
+        orchestration_summary: {
+          total: 5,
+          completed: 4,
+          failed: 1,
+          skipped: 0,
+          timeout: 0,
+          duration_ms: 800,
+        },
+      },
+    ],
+  }));
+
+  const renderedText = renderer.text(renderer.container);
+  assert.match(renderedText, /🎯 编排执行 \(2 个工具\)/);
+  assert.doesNotMatch(renderedText, /个阶段|Stage \d+/);
+  assert.match(renderedText, /1\/2 成功/);
+  assert.match(renderedText, /完成: 1 \| 失败: 1$/);
+  assert.doesNotMatch(renderedText, /4\/5 成功/);
+  renderer.unmount();
+});
+
+test('OrchestrationToolCard expands to show full arguments, full output, and errors without stage labels', () => {
+  const longCmd = 'find /home/example/project/with/a/very/long/directory/path/exceeding/thirty/characters --name "*.npy"';
+  const longResult = `${'line\n'.repeat(60)}FINAL_RESULT_TAIL_MARKER`;
+  const renderer = createRenderer(React.createElement(AgentStepDisplay, {
+    bubbleCharacterLimit: 20_000,
+    steps: [
+      {
+        id: 'orch-full',
+        step_type: 'orchestration',
+        orchestration_type: 'plan',
+        stages: [
+          {
+            stage_id: 0,
+            parallel: true,
+            tools: [
+              {
+                call_id: 'call-1',
+                name: 'exec_command',
+                args: { command: longCmd },
+                status: 'completed',
+                result_preview: longResult,
+                duration_ms: 100,
+              },
+              {
+                call_id: 'call-2',
+                name: 'read_file',
+                args: { file_path: '/tmp/missing.txt' },
+                status: 'failed',
+                error: 'Permission denied on /tmp/missing.txt',
+                duration_ms: 50,
+              },
+            ],
+          },
+        ],
+        orchestration_summary: {
+          total: 2,
+          completed: 1,
+          failed: 1,
+          skipped: 0,
+          timeout: 0,
+          duration_ms: 150,
+        },
+      },
+    ],
+  }));
+
+  const buttons = renderer.findAll((node: any) => node.type === 'button' && node.props['aria-expanded'] === false);
+  assert.equal(buttons.length, 2);
+  renderer.click(buttons[0]);
+  renderer.click(buttons[1]);
+
+  const renderedText = renderer.text(renderer.container);
+  assert.equal(renderedText.includes(JSON.stringify(longCmd)), true);
+  assert.match(renderedText, /FINAL_RESULT_TAIL_MARKER/);
+  assert.match(renderedText, /Permission denied on \/tmp\/missing\.txt/);
+  renderer.unmount();
+});
+
+test('AgentStepDisplay and AssistantReasoningSection honor custom component_titles templates', () => {
+  const webUIConfig = {
+    components: {
+      component_titles: {
+        thought: '#{index} thought',
+        tool_call: '#{index} tool',
+        observation: '#{index} observation',
+        orchestration: 'Parallel ({count})',
+        thinking_chain: 'Steps ({count})',
+        reasoning_collapsed: 'Show reasoning',
+        reasoning_expanded: 'Hide reasoning',
+      },
+    },
+  };
+  const renderer = createRenderer(React.createElement(AgentStepDisplay, {
+    webUIConfig,
+    steps: [
+      ...Array.from({ length: 40 }, (_, idx) => ({ id: `t-${idx}`, step_type: 'thought' as const, content: 'x' })),
+      { id: 'obs-41', step_type: 'observation' as const, content: 'obs body' },
+      {
+        id: 'orch',
+        step_type: 'orchestration' as const,
+        orchestration_type: 'plan' as const,
+        stages: [{ stage_id: 0, parallel: true, tools: [{ call_id: 'c1', name: 'list_skills', args: {}, status: 'completed' as const }] }],
+      },
+    ],
+  }));
+  const stepText = renderer.text(renderer.container);
+  assert.match(stepText, /Steps \(42\)/);
+  assert.match(stepText, /#1 thought/);
+  assert.match(stepText, /#41 observation/);
+  assert.match(stepText, /Parallel \(1\)/);
+  assert.doesNotMatch(stepText, /👁|🤔|🎯|观察结果|思维链/);
+  renderer.unmount();
+
+  const reasoningRenderer = createRenderer(React.createElement(AssistantReasoningSection, {
+    messageId: 'm1',
+    reasoning: 'thinking...',
+    collapsed: true,
+    defaultExpanded: false,
+    isStreaming: false,
+    webUIConfig,
+    onToggle() {},
+  }));
+  assert.match(reasoningRenderer.text(reasoningRenderer.container), /Show reasoning/);
+  reasoningRenderer.update(React.createElement(AssistantReasoningSection, {
+    messageId: 'm1',
+    reasoning: 'thinking...',
+    collapsed: false,
+    defaultExpanded: true,
+    isStreaming: false,
+    webUIConfig,
+    onToggle() {},
+  }));
+  assert.match(reasoningRenderer.text(reasoningRenderer.container), /Hide reasoning/);
+  reasoningRenderer.unmount();
+});
+
+test('omitted or blank component_titles render no fallback title text', () => {
+  const renderer = createRenderer(React.createElement(AgentStepDisplay, {
+    steps: [
+      { id: 't1', step_type: 'thought', content: 'thought body' },
+      { id: 'obs1', step_type: 'observation', content: 'obs body' },
+      {
+        id: 'orch1',
+        step_type: 'orchestration',
+        orchestration_type: 'plan',
+        stages: [{ stage_id: 0, parallel: true, tools: [{ call_id: 'c1', name: 'read_file', args: {}, status: 'completed' }] }],
+        orchestration_summary: { total: 1, completed: 1, failed: 0, skipped: 0, timeout: 0, duration_ms: 100 },
+      },
+    ],
+  }));
+  const stepText = renderer.text(renderer.container);
+  assert.match(stepText, /thought body/);
+  assert.match(stepText, /obs body/);
+  assert.doesNotMatch(stepText, /思维链|思考|观察结果|编排执行|🤔|👁|🎯|#1|#2/);
+  renderer.unmount();
+
+  const reasoningRenderer = createRenderer(React.createElement(AssistantReasoningSection, {
+    messageId: 'm-empty',
+    reasoning: 'reasoning body',
+    collapsed: false,
+    defaultExpanded: true,
+    isStreaming: false,
+    onToggle() {},
+  }));
+  const reasoningText = reasoningRenderer.text(reasoningRenderer.container);
+  assert.match(reasoningText, /reasoning body/);
+  assert.doesNotMatch(reasoningText, /展开推理过程|收起推理过程/);
+  reasoningRenderer.unmount();
 });

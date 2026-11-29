@@ -8,6 +8,7 @@ import type { AgentRunState, Message } from './message-types.ts';
 import type { CycleSSEEvent } from './cycle-types.ts';
 import { projectTimelineEvent, type TimelineEvent } from './timeline-projection.ts';
 import { applyRetrievedLocalMemories } from './retrieved-local-memory.ts';
+import { collectTrackedAssistantMessageIds } from './dispatch-message.ts';
 
 export interface CycleAgentProjectionOptions {
   setMessages: (update: (previous: Message[]) => Message[]) => void;
@@ -164,8 +165,9 @@ export function createCycleAgentProjection(options: CycleAgentProjectionOptions)
         const finalContent = event.content;
         const run = runRef.current;
         if (run && typeof finalContent === 'string' && finalContent && options.setMessages) {
+          const targetId = run.executionAssistantMessageId ?? run.assistantMessageId;
           options.setMessages((previous) => previous.map((message) => (
-            message.id === run.assistantMessageId
+            message.id === targetId
               && message.role === 'assistant'
               && typeof message.content === 'string'
               && message.content.length === 0
@@ -205,9 +207,16 @@ export function createCycleAgentProjection(options: CycleAgentProjectionOptions)
       currentUserTurn = null;
       const run = runRef.current;
       if (!run) return;
+      const trackedIds = new Set(
+        collectTrackedAssistantMessageIds(
+          run.assistantMessageId,
+          run.projectedAssistantMessageIds,
+          run.executionAssistantMessageId,
+        ),
+      );
       handlers.onDetached?.();
       options.setMessages((previous) => previous.map((message) => (
-        message.id === run.assistantMessageId && message.role === 'assistant'
+        trackedIds.has(message.id) && message.role === 'assistant'
           ? { ...message, isStreaming: false, metadata: { ...message.metadata, cycle_stopped: true } }
           : message
       )));

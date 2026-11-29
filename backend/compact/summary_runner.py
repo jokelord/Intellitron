@@ -47,6 +47,16 @@ def _remove_internal_compact_control_lines(text: str) -> str:
     return "\n".join(lines).strip()
 
 
+def has_unclosed_summary_tag(raw: str) -> bool:
+    """Return True if raw output opens a <summary> block without closing </summary>."""
+    if not raw:
+        return False
+    without_analysis = ANALYSIS_BLOCK_RE.sub("", raw)
+    return bool(SUMMARY_OPEN_RE.search(without_analysis)) and not bool(
+        SUMMARY_CLOSE_RE.search(without_analysis)
+    )
+
+
 def format_compact_summary(raw: str) -> str:
     if not raw:
         return ""

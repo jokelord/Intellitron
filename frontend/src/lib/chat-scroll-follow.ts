@@ -36,20 +36,78 @@ export function attachChatScrollFollow(container: HTMLElement, content?: HTMLEle
   let previousRequest: string | undefined;
   let upwardDistance = 0;
   let awaitingDeparture = false;
+  let programmaticScroll = false;
+  let suppressZoomScroll = false;
+  let clearZoomHandle: { kind: 'raf'; id: number } | { kind: 'timeout'; id: ReturnType<typeof setTimeout> } | null = null;
+  let lastObservedScrollTop = container.scrollTop;
+
+  const cancelClearZoomSuppression = () => {
+    if (!clearZoomHandle) return;
+    if (clearZoomHandle.kind === 'raf' && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(clearZoomHandle.id);
+    } else if (clearZoomHandle.kind === 'timeout') {
+      clearTimeout(clearZoomHandle.id);
+    }
+    clearZoomHandle = null;
+  };
+  const scheduleClearZoomSuppression = () => {
+    cancelClearZoomSuppression();
+    const clear = () => {
+      clearZoomHandle = null;
+      suppressZoomScroll = false;
+    };
+    if (typeof requestAnimationFrame === 'function') {
+      let fired = false;
+      const id = requestAnimationFrame(() => {
+        fired = true;
+        clear();
+      });
+      if (!fired) clearZoomHandle = { kind: 'raf', id };
+    } else {
+      clearZoomHandle = { kind: 'timeout', id: setTimeout(clear, 0) };
+    }
+  };
 
   const lock = () => {
     following = true;
     upwardDistance = 0;
     awaitingDeparture = false;
+    lastObservedScrollTop = container.scrollTop;
   };
   const refresh = () => {
     if (following && !isChatScrolledNearBottom(container)) {
-      container.scrollTo({ top: container.scrollHeight, behavior: 'instant' });
+      programmaticScroll = true;
+      try {
+        container.scrollTo({ top: container.scrollHeight, behavior: 'instant' });
+      } finally {
+        programmaticScroll = false;
+        lastObservedScrollTop = container.scrollTop;
+      }
+    } else {
+      lastObservedScrollTop = container.scrollTop;
     }
   };
   const onScroll = () => {
+    if (programmaticScroll) {
+      lastObservedScrollTop = container.scrollTop;
+      return;
+    }
+    const ignoreZoom = suppressZoomScroll;
+    if (ignoreZoom) {
+      suppressZoomScroll = false;
+      cancelClearZoomSuppression();
+    }
+    const currentScrollTop = container.scrollTop;
+    const movedUp = !ignoreZoom && currentScrollTop < lastObservedScrollTop - CHAT_SCROLL_BOTTOM_THRESHOLD_PX;
+    lastObservedScrollTop = currentScrollTop;
     if (active && following) {
-      refresh();
+      if (movedUp && !isChatScrolledNearBottom(container)) {
+        following = false;
+        upwardDistance = 0;
+        awaitingDeparture = false;
+      } else {
+        refresh();
+      }
     } else if (isChatScrolledNearBottom(container)) {
       // Ignore stale programmatic bottom events until the unlocking wheel moves away.
       if (!awaitingDeparture) lock();
@@ -59,7 +117,14 @@ export function attachChatScrollFollow(container: HTMLElement, content?: HTMLEle
     }
   };
   const onWheel = (event: WheelEvent) => {
-    if (event.ctrlKey || event.deltaY === 0) return;
+    if (event.ctrlKey) {
+      if (active && following) {
+        suppressZoomScroll = true;
+        scheduleClearZoomSuppression();
+      }
+      return;
+    }
+    if (event.deltaY === 0) return;
     // Tool details/input fields with their own scrollbar retain their normal controls.
     if (typeof Element !== 'undefined' && nestedViewportConsumesWheel(container, event)) return;
     if (!active) {
@@ -109,6 +174,8 @@ export function attachChatScrollFollow(container: HTMLElement, content?: HTMLEle
       refresh();
     },
     dispose() {
+      cancelClearZoomSuppression();
+      suppressZoomScroll = false;
       observer?.disconnect();
       container.removeEventListener('wheel', onWheel);
       container.removeEventListener('scroll', onScroll);

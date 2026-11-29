@@ -448,3 +448,78 @@ def test_cancelled_close_waiter_does_not_cancel_context_cleanup(tmp_path, monkey
         finally:
             assert (await runtime.shutdown()).ok
     asyncio.run(run())
+
+
+def test_startup_discovery_failure_logs_warning_with_bounded_stderr_and_keeps_contract(tmp_path, caplog):
+    import logging
+    import sys
+    from backend.mcp.config import parse_mcp_config
+
+    script = (
+        "import os, sys; "
+        "sys.stderr.write('\\x1b[31mREA configuration is invalid: ' + os.environ['DEMO_API_KEY'] + '\\n' + 'X' * 700 + '\\x1b[0m\\n'); "
+        "sys.stderr.flush(); "
+        "sys.exit(1)"
+    )
+    mcp_cfg = parse_mcp_config(
+        {
+            'servers': [
+                {
+                    'name': 'broken_rea',
+                    'command': sys.executable,
+                    'args': ['-c', script],
+                    'env': {'DEMO_API_KEY': 'top-secret-token-value'},
+                    'shutdown_timeout_seconds': 0.5,
+                },
+                {
+                    'name': 'missing_bin',
+                    'command': str(tmp_path / 'does-not-exist'),
+                    'shutdown_timeout_seconds': 0.5,
+                },
+            ]
+        },
+        project_root=tmp_path,
+        default_cwd=tmp_path,
+        termination_grace_seconds=0.05,
+    )
+
+    async def run():
+        runtime = MCPRuntime(mcp_cfg, command_config(tmp_path))
+        try:
+            with caplog.at_level(logging.WARNING, logger='backend.mcp.runtime'):
+                catalog = await runtime.start()
+        finally:
+            assert (await runtime.shutdown()).ok
+        return catalog
+
+    catalog = asyncio.run(run())
+
+    broken = catalog.get_server('broken_rea')
+    assert broken is not None
+    assert broken.available is False
+    assert broken.reason == 'MCP discovery failed'
+    assert broken.reason_code == 'mcp_protocol_error'
+    assert broken.tools == ()
+
+    missing = catalog.get_server('missing_bin')
+    assert missing is not None
+    assert missing.available is False
+    assert missing.reason == 'MCP discovery failed'
+    assert missing.reason_code == 'mcp_protocol_error'
+    assert missing.tools == ()
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING and r.name == 'backend.mcp.runtime']
+    broken_msg = next(m for m in warnings if "'broken_rea'" in m)
+    assert 'code=mcp_protocol_error' in broken_msg
+    assert 'MCPTransportError' in broken_msg
+    assert 'REA configuration is invalid: [REDACTED]' in broken_msg
+    assert 'top-secret-token-value' not in broken_msg
+    assert '\x1b' not in broken_msg
+    assert '\n' not in broken_msg
+    assert 'stderr=' in broken_msg
+    assert '...' in broken_msg
+    assert ('X' * 600) not in broken_msg
+
+    missing_msg = next(m for m in warnings if "'missing_bin'" in m)
+    assert 'code=mcp_protocol_error' in missing_msg
+    assert 'stderr=' not in missing_msg

@@ -28,6 +28,46 @@ from typing import Callable
 
 logger = logging.getLogger(__name__)
 _WORKER_TOKEN_ENV = 'LLM_FETCH_WORKER_TOKEN'
+_SAFE_WORKER_ENV_KEYS = (
+    'PATH',
+    'HOME',
+    'LANG',
+    'LC_ALL',
+    'LC_CTYPE',
+    'PYTHONPATH',
+    'SSL_CERT_FILE',
+    'SSL_CERT_DIR',
+    'REQUESTS_CA_BUNDLE',
+    'CURL_CA_BUNDLE',
+    'HTTP_PROXY',
+    'HTTPS_PROXY',
+    'NO_PROXY',
+    'http_proxy',
+    'https_proxy',
+    'no_proxy',
+    'PLAYWRIGHT_BROWSERS_PATH',
+    'TMPDIR',
+    'TEMP',
+    'TMP',
+    'XDG_CACHE_HOME',
+    'XDG_CONFIG_HOME',
+    'XDG_DATA_HOME',
+    'VIRTUAL_ENV',
+    'FETCH_STARTUP_MARKER',
+)
+
+
+def _build_worker_environment(token: str) -> dict[str, str]:
+    """Build a minimal non-secret environment for isolated fetch workers."""
+    environment: dict[str, str] = {}
+    for key in _SAFE_WORKER_ENV_KEYS:
+        value = os.environ.get(key)
+        if value is not None:
+            environment[key] = value
+    if not environment.get('PATH'):
+        environment['PATH'] = '/usr/bin:/bin'
+    environment[_WORKER_TOKEN_ENV] = token
+    return environment
 
 
 def _kill_detached_descendants(token: str, cleanup_budget: float) -> None:
@@ -109,8 +149,7 @@ class _Worker:
         self.outgoing = queue.SimpleQueue()
         self.token = uuid.uuid4().hex
         self.cleanup_budget = cleanup_budget
-        environment = os.environ.copy()
-        environment[_WORKER_TOKEN_ENV] = self.token
+        environment = _build_worker_environment(self.token)
         self.process = subprocess.Popen(
             [sys.executable, str(Path(__file__).resolve()), '--worker', handler_module],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,

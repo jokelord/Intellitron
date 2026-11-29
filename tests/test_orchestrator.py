@@ -105,3 +105,22 @@ def test_unknown_tool_is_reported_without_crashing_turn():
     result = PlanExecutor().execute(DependencyAnalyzer().analyze([call]), {})[0]
     assert result.status == "failed"
     assert "not found" in result.error
+
+
+def test_executor_emits_full_result_preview_and_preserves_falsy_outputs():
+    long_output = "A" * 500 + "\nTAIL_MARKER"
+    calls = [_call("long", "long"), _call("zero", "zero")]
+    events = []
+    results = PlanExecutor().execute(
+        DependencyAnalyzer().analyze(calls),
+        {"long": _tool(lambda: long_output), "zero": _tool(lambda: 0)},
+        event_callback=events.append,
+    )
+    assert [r.status for r in results] == ["completed", "completed"]
+    completed_events = {
+        evt["call_id"]: evt
+        for evt in events
+        if evt.get("type") == "orchestration_update" and evt.get("status") == "completed"
+    }
+    assert completed_events["long"]["result_preview"] == long_output
+    assert completed_events["zero"]["result_preview"] == "0"

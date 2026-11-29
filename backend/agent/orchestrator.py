@@ -136,14 +136,14 @@ def execute_tool_call(
         else:
             result = ToolResult(call.id, tool_name, "completed", output=output, duration_ms=duration_ms)
         if event_callback:
-            preview = str(result.output or "")[:200]
+            result_text = "" if result.output is None else str(result.output)
             event_callback(
                 {
                     "type": "orchestration_update",
                     "call_id": call.id,
                     "status": result.status,
                     "error": result.error,
-                    "result_preview": preview,
+                    "result_preview": result_text,
                     "duration_ms": duration_ms,
                 }
             )
@@ -191,7 +191,7 @@ class PlanExecutor:
                     )
                 ]
             else:
-                with ThreadPoolExecutor(max_workers=len(stage.tool_calls)) as pool:
+                with ThreadPoolExecutor(max_workers=min(len(stage.tool_calls), 16)) as pool:
                     futures = [
                         pool.submit(
                             execute_tool_call,

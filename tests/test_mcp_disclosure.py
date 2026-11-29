@@ -139,3 +139,35 @@ def test_checked_in_gateway_instructions_and_fallbacks_agree():
     from backend.mcp.disclosure import DEFAULT_MCP_GATEWAY_INSTRUCTIONS
     assert AgentPromptsConfig.mcp_gateway_instructions == DEFAULT_MCP_GATEWAY_INSTRUCTIONS
     assert get_config().agent_prompts.mcp_gateway_instructions == DEFAULT_MCP_GATEWAY_INSTRUCTIONS
+
+
+def test_call_mcp_tool_bounds_oversized_observation_to_max_observation_bytes():
+    import json
+    from backend.agent.mcp_tools import _bound_call_result
+    from backend.mcp.contracts import MCPToolInvocationResult
+
+    huge = MCPToolInvocationResult(
+        status='completed',
+        content=({'type': 'text', 'text': 'X' * (1024 * 1024)},),
+        server_name='fixture',
+        tool_name='dump',
+    )
+    bounded = _bound_call_result(huge, 4096)
+    encoded = bounded.observation.encode('utf-8')
+    assert len(encoded) <= 4096
+    parsed = json.loads(bounded.observation)
+    assert parsed['status'] == 'completed'
+    assert parsed['server'] == 'fixture'
+    assert parsed['name'] == 'dump'
+    assert parsed['structuredContent']['truncated'] is True
+    assert parsed['structuredContent']['original_bytes'] > 1024 * 1024
+    assert parsed['structuredContent']['max_observation_bytes'] == 4096
+
+    # Small results pass through unmodified.
+    small = MCPToolInvocationResult(
+        status='completed',
+        content=({'type': 'text', 'text': 'hello'},),
+        server_name='fixture',
+        tool_name='echo',
+    )
+    assert _bound_call_result(small, 4096) == small

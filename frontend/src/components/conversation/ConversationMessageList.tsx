@@ -3,7 +3,7 @@
 import React from 'react';
 import type { AgentStep } from '@/lib/api';
 import { getManagerDispatchesAfterOrchestrationStep, type ChatSettings, type Message } from '@/lib/message-types';
-import type { WebUIConfig } from '@/lib/web-ui-config';
+import { getWebUIUserBubbleColors, type WebUIConfig } from '@/lib/web-ui-config';
 import { getAssistantRenderableText } from '@/lib/answer-now-ui';
 import { getChatMessageBubbleWidthClass } from '@/lib/chat-message-layout';
 import { CompactSummaryPanel } from '@/components/CompactSummaryPanel';
@@ -39,6 +39,7 @@ export function ConversationMessageList({
   foldThinkingAfterFinalAnswer, stoppedMessageIds, collapsedCompact,
   onToggleCompact, onToggleReasoning, onOpenImage, getUserText, emptyContent,
 }: ConversationMessageListProps) {
+  const userBubbleColors = getWebUIUserBubbleColors(webUIConfig);
   return (
     <main ref={contentRef} className="flex-1 px-4 py-6">
       <div className="max-w-4xl mx-auto space-y-6">
@@ -71,9 +72,12 @@ export function ConversationMessageList({
               >
                 <div
                   className={`px-4 py-3 rounded-2xl ${message.role === 'user'
-                    ? 'bg-blue-500 text-white'
+                    ? 'webui-user-bubble bg-blue-500 text-white'
                     : 'bg-white dark:bg-gray-800 text-gray-900 dark:text-white border border-gray-200 dark:border-gray-700'
                     }`}
+                  style={message.role === 'user'
+                    ? { backgroundColor: userBubbleColors.backgroundColor, color: userBubbleColors.textColor }
+                    : undefined}
                 >
                 {/* 用户消息中的图片缩略图 */}
                 {message.role === 'user' && message.images && message.images.length > 0 && (
@@ -152,6 +156,7 @@ export function ConversationMessageList({
                               steps={orderedLeadingSteps}
                               renderAfterStep={renderManagerDispatchAfterStep}
                               bubbleCharacterLimit={bubbleCharacterLimit}
+                              webUIConfig={webUIConfig}
                               turnComplete={!message.isStreaming}
                               autoFoldOnTurnComplete={foldThinkingAfterFinalAnswer}
                               defaultCollapsed={isCycleMessage ? false : settings.agentMode && !settings.showReasoning}
@@ -164,21 +169,19 @@ export function ConversationMessageList({
                             defaultExpanded={isCycleMessage || settings.showReasoning}
                             isStreaming={Boolean(message.isStreaming)}
                             bubbleCharacterLimit={bubbleCharacterLimit}
+                            webUIConfig={webUIConfig}
                             onToggle={() => onToggleReasoning(message.id)}
                           />
-                          <CollapsibleBubbleContent
-                            content={typeof message.content === 'string'
+                          <MarkdownRenderer>
+                            {typeof message.content === 'string'
                               ? getAssistantRenderableText(message, stoppedMessageIds.has(message.id) || message.metadata?.cycle_stopped === true)
                               : (stoppedMessageIds.has(message.id) || message.metadata?.cycle_stopped === true ? '已停止' : '思考中...')}
-                            limit={bubbleCharacterLimit}
-                            streaming={Boolean(message.isStreaming)}
-                          >
-                            {(displayContent) => <MarkdownRenderer>{displayContent}</MarkdownRenderer>}
-                          </CollapsibleBubbleContent>
+                          </MarkdownRenderer>
                           {orderedTrailingSteps.length > 0 && (
                             <AgentStepDisplay
                               steps={orderedTrailingSteps}
                               bubbleCharacterLimit={bubbleCharacterLimit}
+                              webUIConfig={webUIConfig}
                               turnComplete={!message.isStreaming}
                               autoFoldOnTurnComplete={foldThinkingAfterFinalAnswer}
                               defaultCollapsed={isCycleMessage ? false : settings.agentMode && !settings.showReasoning}
@@ -197,6 +200,7 @@ export function ConversationMessageList({
                     <CollapsibleBubbleContent
                       content={getUserText(message)}
                       limit={bubbleCharacterLimit}
+                      tone="inherit"
                     >
                       {(displayContent) => <p className="whitespace-pre-wrap">{displayContent}</p>}
                     </CollapsibleBubbleContent>
