@@ -3,8 +3,11 @@ import assert from "node:assert/strict";
 
 import { getChatMessageBubbleWidthClass } from "./chat-message-layout.ts";
 
-test("assistant bubbles extend to the user avatar left edge", () => {
-  assert.match(getChatMessageBubbleWidthClass("assistant"), /\bmax-w-\[calc\(100%-3\.75rem\)\]/);
+test("assistant bubbles span full width under the header row", () => {
+  const assistantClass = getChatMessageBubbleWidthClass("assistant");
+  assert.match(assistantClass, /\bw-full\b/);
+  assert.match(assistantClass, /\bmin-w-0\b/);
+  assert.doesNotMatch(assistantClass, /calc\(100%-3\.75rem\)/);
 });
 
 test("user bubbles keep their existing compact width", () => {

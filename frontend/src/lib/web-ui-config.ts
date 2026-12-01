@@ -86,6 +86,10 @@ export interface WebUIConfig {
     agent_steps?: {
       fold_after_final_answer?: boolean;
     };
+    inference_progress_bar?: {
+      enabled?: boolean;
+      alpha?: number;
+    };
     message_templates?: {
       items?: string[];
     };
@@ -127,6 +131,8 @@ export const MESSAGE_TEMPLATE_IMMEDIATE_SEND_STORAGE_KEY = "llm-message-template
 export const DEFAULT_WEBUI_BUBBLE_CHARACTER_LIMIT = 20_000;
 export const DEFAULT_WEBUI_HEADER_BACKGROUND_ALPHA = 0.7;
 export const DEFAULT_WEBUI_FOOTER_BACKGROUND_ALPHA = 0.6;
+export const DEFAULT_WEBUI_INFERENCE_PROGRESS_BAR_ENABLED = true;
+export const DEFAULT_WEBUI_INFERENCE_PROGRESS_BAR_ALPHA = 0.85;
 
 function clampAlpha(value: number): number {
   return Math.max(0, Math.min(1, value));
@@ -154,6 +160,20 @@ export function getWebUIHeaderBackgroundAlpha(config: WebUIConfig | undefined): 
 
 export function getWebUIFooterBackgroundAlpha(config: WebUIConfig | undefined): number {
   return backgroundAlpha(config, "footer_background_alpha", DEFAULT_WEBUI_FOOTER_BACKGROUND_ALPHA);
+}
+
+export function getWebUIInferenceProgressBarAlpha(config: WebUIConfig | undefined): number {
+  const value: unknown = config?.components?.inference_progress_bar?.alpha;
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? clampAlpha(value) : DEFAULT_WEBUI_INFERENCE_PROGRESS_BAR_ALPHA;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return DEFAULT_WEBUI_INFERENCE_PROGRESS_BAR_ALPHA;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? clampAlpha(parsed) : DEFAULT_WEBUI_INFERENCE_PROGRESS_BAR_ALPHA;
+  }
+  return DEFAULT_WEBUI_INFERENCE_PROGRESS_BAR_ALPHA;
 }
 
 export const WEBUI_SKINS: WebUISkinOption[] = [
@@ -435,6 +455,12 @@ export function getWebUIFoldThinkingAfterFinalAnswer(config: WebUIConfig | undef
   return DEFAULT_FOLD_THINKING_AFTER_FINAL_ANSWER;
 }
 
+export function getWebUIInferenceProgressBarEnabled(config: WebUIConfig | undefined): boolean {
+  const value = config?.components?.inference_progress_bar?.enabled;
+  if (typeof value === "boolean") return value;
+  return DEFAULT_WEBUI_INFERENCE_PROGRESS_BAR_ENABLED;
+}
+
 export function getWebUIUserBubbleColors(config?: WebUIConfig): {
   backgroundColor: string;
   textColor: string;
@@ -521,6 +547,7 @@ export function buildWebUIStyleVars(config?: WebUIConfig): WebUIStyleVars {
     "--webui-input-border-radius": px(inputBar.border_radius_px, 16),
     "--webui-header-bg-alpha": String(getWebUIHeaderBackgroundAlpha(config)),
     "--webui-footer-bg-alpha": String(getWebUIFooterBackgroundAlpha(config)),
+    "--webui-inference-progress-bar-alpha": String(getWebUIInferenceProgressBarAlpha(config)),
     "--webui-send-button-width": px(buttons.send?.width_px, 48),
     "--webui-send-button-height": px(buttons.send?.height_px, 48),
     "--webui-stop-button-width": px(buttons.stop?.width_px, 48),

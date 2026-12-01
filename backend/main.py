@@ -997,6 +997,7 @@ def _serialize_web_ui_components(current_config) -> dict:
         "message_bubble": current_config.web_ui.message_bubble,
         "component_titles": current_config.web_ui.component_titles,
         "agent_steps": current_config.web_ui.agent_steps,
+        "inference_progress_bar": current_config.web_ui.inference_progress_bar,
         "message_templates": {
             "items": current_config.web_ui.message_templates,
         },

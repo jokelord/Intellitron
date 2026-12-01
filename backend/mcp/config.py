@@ -7,7 +7,7 @@ import hashlib
 import logging
 import math
 import re
-from backend.security.environment_builder import _PROTECTED_ENVIRONMENT_NAMES
+from backend.security.command_policy import is_protected_environment_name
 from .contracts import canonical_json
 
 logger = logging.getLogger(__name__)
@@ -104,7 +104,7 @@ def parse_mcp_config(raw, *, project_root, default_cwd, termination_grace_second
                     usable_skills.append(skill)
             skills=usable_skills
         env=entry.get('env',{})
-        if not isinstance(env,dict) or any(not isinstance(k,str) or not re.fullmatch('[A-Za-z_][A-Za-z0-9_]*',k) or not isinstance(v,str) or '\0' in v or k in _PROTECTED_ENVIRONMENT_NAMES or k=='LLM_MCP_OWNER_TOKEN' for k,v in env.items()): invalid(path+'.env')
+        if not isinstance(env,dict) or any(not isinstance(k,str) or not re.fullmatch('[A-Za-z_][A-Za-z0-9_]*',k) or not isinstance(v,str) or '\0' in v or is_protected_environment_name(k) or k=='LLM_MCP_OWNER_TOKEN' for k,v in env.items()): invalid(path+'.env')
         cwd=entry.get('cwd',default_cwd)
         if not isinstance(cwd,(str,Path)) or '\0' in str(cwd): invalid(path+'.cwd')
         cwd=Path(cwd).expanduser()

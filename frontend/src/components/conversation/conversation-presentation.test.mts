@@ -440,3 +440,124 @@ test('shared advanced MCP checklists display exact pending/locked selections inc
     r.update(h(Component,{...props,agentMode:false}));assert.equal(boxes().length,0,'plain Chat exposes no MCP checklist');
   }finally{r.unmount();}
 });
+
+test('streaming assistant renders stacked header with avatar and water progress bar above full-width bubble', () => {
+  const Component = component('ConversationMessageList');
+  const props = {
+    ...listProps([
+      message('u1', 'User prompt', { role: 'user' }),
+      message('a1', 'Streaming reply', { role: 'assistant', isStreaming: true }),
+    ]),
+    webUIConfig: {
+      components: {
+        inference_progress_bar: { alpha: 0.62 },
+      },
+    },
+  };
+  const r = createRenderer(h(Component, props));
+  try {
+    const row = r.findOne((n: any) => n.props['data-testid'] === 'assistant-message-row');
+    assert.match(String(row.props.className), /\bflex-col\b/);
+
+    const header = r.findOne((n: any) => n.props['data-testid'] === 'assistant-message-header');
+    assert.equal(row.children[0], header);
+
+    const bubbleWrapper = row.children[1];
+    assert.match(String(bubbleWrapper.props.className), /\bw-full\b/);
+    assert.match(String(bubbleWrapper.props.className), /\bmin-w-0\b/);
+
+    const headerAvatar = header.children[0];
+    assert.ok(headerAvatar);
+    assert.equal(headerAvatar.children.some((n: any) => String(n.props?.className ?? '').includes('bg-nvidia-500')), true);
+
+    const bar = r.findOne((n: any) => n.props['data-testid'] === 'agent-water-progress-bar');
+    assert.equal(bar.props.style.opacity, 0.62);
+    assert.match(String(bar.props.className), /\bbg-transparent\b/);
+    assert.match(String(bar.props.className), /\bborder-0\b/);
+
+    // Ensure zero Tailwind opacity-* classes on progress bar and its canvas
+    const barClasses = String(bar.props.className).split(/\s+/);
+    assert.equal(barClasses.some((name: string) => /^opacity-/.test(name)), false);
+    const canvas = bar.children.find((n: any) => n.type === 'canvas');
+    assert.ok(canvas);
+    assert.equal(String(canvas.props.className).split(/\s+/).some((name: string) => /^opacity-/.test(name)), false);
+
+    // User row remains flex-row-reverse with no progress bar
+    const userRow = r.findOne((n: any) => n.type === 'div' && String(n.props.className).includes('flex-row-reverse'));
+    assert.ok(userRow);
+    assert.equal(r.findAll((n: any) => n.props['data-testid'] === 'agent-water-progress-bar').length, 1);
+
+    // When isStreaming becomes false, progress bar unmounts
+    r.update(h(Component, {
+      ...props,
+      messages: [
+        message('u1', 'User prompt', { role: 'user' }),
+        message('a1', 'Completed reply', { role: 'assistant', isStreaming: false }),
+      ],
+    }));
+    assert.equal(r.findAll((n: any) => n.props['data-testid'] === 'agent-water-progress-bar').length, 0);
+
+    // When settings.showInferenceProgressBar is false, progress bar stays hidden even while streaming
+    r.update(h(Component, {
+      ...props,
+      settings: { ...props.settings, showInferenceProgressBar: false },
+      messages: [
+        message('a1', 'Streaming hidden', { role: 'assistant', isStreaming: true }),
+      ],
+    }));
+    assert.equal(r.findAll((n: any) => n.props['data-testid'] === 'agent-water-progress-bar').length, 0);
+
+    // When settings.showInferenceProgressBar is omitted, webUIConfig.components.inference_progress_bar.enabled controls visibility
+    r.update(h(Component, {
+      ...props,
+      webUIConfig: { components: { inference_progress_bar: { enabled: false, alpha: 0.62 } } },
+      messages: [
+        message('a1', 'Streaming yaml disabled', { role: 'assistant', isStreaming: true }),
+      ],
+    }));
+    assert.equal(r.findAll((n: any) => n.props['data-testid'] === 'agent-water-progress-bar').length, 0);
+  } finally {
+    r.unmount();
+  }
+});
+
+test('settings dialog exposes progress bar showcase toggle and updates pendingSettings', () => {
+  const Component = component('ConversationSettingsDialog');
+  let pending = { ...settings, showInferenceProgressBar: true };
+  const props = {
+    open: true,
+    pendingSettings: pending,
+    setPendingSettings: (update: any) => {
+      pending = typeof update === 'function' ? update(pending) : update;
+    },
+    settingsTab: 'general',
+    setSettingsTab: noop,
+    pendingSkinId: 'default-v1',
+    setPendingSkinId: noop,
+    maxContextLength: 8192,
+    agentToolCatalog: {
+      schema_version: 1,
+      catalog_revision: 'r1',
+      tools: [],
+      default_profile_tools: { manager_agent: [], basic_agent: [] },
+    },
+    sessionRecord: null,
+    toolNotice: null,
+    resetDisabled: false,
+    onReset: noop,
+    onCancel: noop,
+    onDismiss: noop,
+    onConfirm: noop,
+  };
+  const r = createRenderer(h(Component, props));
+  try {
+    const row = r.findOne((n: any) => n.type === 'div' && r.text(n) === '显示推理水波进度条');
+    const toggle = row.children.find((n: any) => n.type === 'button' && n.props.role === 'switch');
+    assert.ok(toggle);
+    assert.equal(toggle.props['aria-checked'], true);
+    r.click(toggle);
+    assert.equal(pending.showInferenceProgressBar, false);
+  } finally {
+    r.unmount();
+  }
+});

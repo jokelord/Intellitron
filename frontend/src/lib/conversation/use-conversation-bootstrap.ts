@@ -6,7 +6,7 @@ import { loadConversationBootstrap, resolveConversationDefaults } from './conver
 import { createVoiceInputConfig } from '../voice-input.ts';
 import { readDictationMagicSendSettings } from '../dictation-magic-send.ts';
 import { readAgentToolServerConfig, getUnknownAgentToolIds } from '../agent-tool-configuration.ts';
-import { applyWebUISkinOverride, readStoredWebUISkinId, getWebUIMessageTemplateDefaults, readStoredWebUIMessageTemplates, resolveWebUIMessageTemplates, readStoredWebUIMessageTemplateImmediateSend, getWebUIFoldThinkingAfterFinalAnswer } from '../web-ui-config.ts';
+import { applyWebUISkinOverride, readStoredWebUISkinId, getWebUIMessageTemplateDefaults, readStoredWebUIMessageTemplates, resolveWebUIMessageTemplates, readStoredWebUIMessageTemplateImmediateSend, getWebUIFoldThinkingAfterFinalAnswer, getWebUIInferenceProgressBarEnabled } from '../web-ui-config.ts';
 import { normalizeCycleConfig, type CycleConfig } from '../cycle-types.ts';
 import type { ConversationState } from './use-conversation-state.ts';
 interface BootstrapOptions {
@@ -99,6 +99,7 @@ export function useConversationBootstrap(options: BootstrapOptions) {
         managerAgentMcpServers: [],
         basicAgentMcpServers: [],
         foldThinkingAfterFinalAnswer: getWebUIFoldThinkingAfterFinalAnswer(config.webUI),
+        showInferenceProgressBar: getWebUIInferenceProgressBarEnabled(config.webUI),
       };
       s.setServerDefaults(defaults);
       const loaded = s.hasLoadedSettingsRef.current;

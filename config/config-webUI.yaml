@@ -79,7 +79,7 @@ webUI:
 
     message_bubble:
       # 用户聊天气泡背景颜色（支持 CSS 颜色值，如 "#3b82f6"、"rgb(59, 130, 246)"）；默认 "#3b82f6"。
-      user_background_color: "rgb(128, 130, 128)"
+      user_background_color: "rgb(100, 80, 19)"
       # 用户聊天气泡文字颜色（支持 CSS 颜色值；更改为浅色背景时可同步调整文字颜色以保持对比度）；默认 "#ffffff"。
       user_text_color: "#ffffff"
 
@@ -129,3 +129,9 @@ webUI:
     agent_steps:
       # 最终答案生成后，自动折叠本轮思维链与推理内容。默认 true。
       fold_after_final_answer: true
+
+    inference_progress_bar:
+      # 是否显示 Agent/助手气泡 SSE 推理水波进度条。默认 true。
+      enabled: true
+      # Agent/助手气泡 SSE 推理水波进度条整体透明度（alpha，0~1，0=完全透明，1=完全不透明）。
+      alpha: 0.35

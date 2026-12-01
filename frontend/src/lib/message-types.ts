@@ -213,6 +213,7 @@ export interface ChatSettings {
   managerAgentMcpServers?: string[];
   basicAgentMcpServers?: string[];
   foldThinkingAfterFinalAnswer?: boolean;
+  showInferenceProgressBar?: boolean;
 }
 
 export interface RuntimeContextConfig {
@@ -244,6 +245,7 @@ export const DEFAULT_SETTINGS: ChatSettings = {
   managerAgentMcpServers: [],
   basicAgentMcpServers: [],
   foldThinkingAfterFinalAnswer: true,
+  showInferenceProgressBar: true,
 };
 
 export function decideChatSettingsPersist(

@@ -378,6 +378,9 @@ class WebUIConfig:
     agent_steps: dict[str, bool] = field(
         default_factory=lambda: {"fold_after_final_answer": True}
     )
+    inference_progress_bar: dict[str, object] = field(
+        default_factory=lambda: {"enabled": True, "alpha": 0.85}
+    )
     message_templates: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -1911,6 +1914,30 @@ class ConfigLoader:
             )
         }
 
+        inference_progress_bar_raw = components.get("inference_progress_bar")
+        inference_progress_bar = (
+            inference_progress_bar_raw if isinstance(inference_progress_bar_raw, dict) else {}
+        )
+        progress_bar_default_enabled = bool(default_config.inference_progress_bar["enabled"])
+        progress_bar_enabled = self._coerce_bool(
+            inference_progress_bar.get("enabled"),
+            progress_bar_default_enabled,
+        )
+        progress_bar_default_alpha = float(default_config.inference_progress_bar["alpha"])
+        raw_progress_alpha = inference_progress_bar.get("alpha")
+        if isinstance(raw_progress_alpha, bool):
+            progress_bar_alpha = progress_bar_default_alpha
+        else:
+            coerced = self._coerce_float(raw_progress_alpha, progress_bar_default_alpha)
+            if not math.isfinite(coerced):
+                progress_bar_alpha = progress_bar_default_alpha
+            else:
+                progress_bar_alpha = max(0.0, min(1.0, coerced))
+        parsed_inference_progress_bar = {
+            "enabled": progress_bar_enabled,
+            "alpha": progress_bar_alpha,
+        }
+
         message_templates_config = components.get("message_templates")
         message_templates_raw = (
             message_templates_config.get("items")
@@ -1968,6 +1995,7 @@ class ConfigLoader:
             component_titles=parsed_component_titles,
             effects=parsed_effects,
             agent_steps=parsed_agent_steps,
+            inference_progress_bar=parsed_inference_progress_bar,
             message_templates=parsed_message_templates,
         )
 

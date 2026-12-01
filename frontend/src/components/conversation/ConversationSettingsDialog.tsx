@@ -170,6 +170,12 @@ export function ConversationSettingsDialog({
               label="答案生成后折叠思维链"
             />
 
+            <ToggleSwitch
+              checked={pendingSettings.showInferenceProgressBar ?? true}
+              onChange={(checked: boolean) => setPendingSettings((prev) => prev ? ({ ...prev, showInferenceProgressBar: checked }) : null)}
+              label="显示推理水波进度条"
+            />
+
           </div>
           </> : null}
 

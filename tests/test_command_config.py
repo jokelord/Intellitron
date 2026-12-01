@@ -391,3 +391,44 @@ def test_missing_mcp_default_cwd_fails_closed(monkeypatch, tmp_path):
     with pytest.raises(ValueError, match='mcp.*cwd'):
         _load_agent_config(monkeypatch, tmp_path, {'work_dir': './missing'},
             mcp={'servers': [{'name': 'fixture', 'command': 'python'}]})
+
+
+@pytest.mark.parametrize(
+    "unsafe_env_name",
+    [
+        "AGENT_GUI_LOGINCTL",
+        "LD_PROFILE",
+        "GIT_EXEC_PATH",
+        "PGPASSWORD",
+        "S3_ACCESS_KEY",
+        "SESSION_COOKIE",
+        "BASH_FUNC_x",
+    ],
+)
+def test_environment_allowlist_rejects_protected_and_secret_names(tmp_path, unsafe_env_name):
+    from backend.security.environment_builder import CommandRuntimeConfig
+
+    with pytest.raises(ValueError, match="environment_allowlist"):
+        CommandRuntimeConfig(
+            command_mode="restricted_shell",
+            allowed_executables=("python",),
+            command_blacklist=None,
+            exec_timeout=10.0,
+            max_exec_timeout_seconds=60.0,
+            max_output_bytes=4096,
+            termination_grace_seconds=0.5,
+            allow_browser=False,
+            work_dir=str(tmp_path),
+            python_executable="/usr/bin/python3",
+            nvm_dir=str(tmp_path / "nvm"),
+            environment_allowlist=(unsafe_env_name,),
+        )
+
+
+def test_default_environment_allowlist_and_command_file_executables():
+    from backend.config import get_config
+    from backend.security.environment_builder import DEFAULT_ENVIRONMENT_ALLOWLIST
+
+    assert "XDG_CURRENT_DESKTOP" in DEFAULT_ENVIRONMENT_ALLOWLIST
+    assert "DESKTOP_SESSION" in DEFAULT_ENVIRONMENT_ALLOWLIST
+    assert "tr" not in get_config().agent.command_file_executables

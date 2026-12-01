@@ -17,12 +17,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Sequence
 
-from backend.security.command_policy import CommandPolicy
+from backend.security.command_policy import CommandPolicy, is_protected_environment_name
 
 
 DEFAULT_ENVIRONMENT_ALLOWLIST = (
     "COLORTERM",
     "DBUS_SESSION_BUS_ADDRESS",
+    "DESKTOP_SESSION",
     "DISPLAY",
     "LANG",
     "LC_ALL",
@@ -31,48 +32,13 @@ DEFAULT_ENVIRONMENT_ALLOWLIST = (
     "TZ",
     "WAYLAND_DISPLAY",
     "XAUTHORITY",
+    "XDG_CURRENT_DESKTOP",
     "XDG_RUNTIME_DIR",
     "XDG_SESSION_TYPE",
 )
 
-_PROTECTED_ENVIRONMENT_NAMES = frozenset(
-    {
-        "HOME",
-        "NVM_DIR",
-        "PATH",
-        "PYTHONHOME",
-        "PYTHONPATH",
-        "UV_PROJECT_ENVIRONMENT",
-        "VIRTUAL_ENV",
-        # Loader, interpreter, shell-startup, and Git hook/configuration
-        # variables can turn an otherwise allowed executable into arbitrary
-        # code execution or redirect it to attacker-controlled state.
-        "BASH_ENV",
-        "ENV",
-        "LD_PRELOAD",
-        "LD_LIBRARY_PATH",
-        "LD_AUDIT",
-        "DYLD_INSERT_LIBRARIES",
-        "DYLD_LIBRARY_PATH",
-        "NODE_OPTIONS",
-        "PYTHONSTARTUP",
-        "PYTHONINSPECT",
-        "PERL5OPT",
-        "RUBYOPT",
-        "GIT_CONFIG_GLOBAL",
-        "GIT_CONFIG_SYSTEM",
-        "GIT_SSH_COMMAND",
-        "GIT_ASKPASS",
-        "SSH_ASKPASS",
-        "CDPATH",
-        "IFS",
-        "SHELLOPTS",
-        "BASHOPTS",
-        "PROMPT_COMMAND",
-    }
-)
 _SECRET_ENVIRONMENT_NAME = re.compile(
-    r"(?:^|_)(?:API_?KEY|CREDENTIALS?|PASSWORD|PASSWD|PRIVATE_?KEY|SECRET|TOKEN)(?:_|$)",
+    r"(?:^|_)(?:ACCESS_?KEY|API_?KEY|BEARER|COOKIE|CREDENTIALS?|JWT|MYSQL_PWD|PASSWD|PASSWORD|PGPASSWORD|PRIVATE_?KEY|SECRET|SIGNING_?KEY|TOKEN)(?:_|$)",
     re.IGNORECASE,
 )
 _SENSITIVE_ENVIRONMENT_PREFIXES = (
@@ -237,7 +203,7 @@ class CommandRuntimeConfig:
             if (
                 not isinstance(value, str)
                 or not _ENVIRONMENT_NAME.fullmatch(value)
-                or value in _PROTECTED_ENVIRONMENT_NAMES
+                or is_protected_environment_name(value)
                 or _SECRET_ENVIRONMENT_NAME.search(value)
                 or value.upper().startswith(_SENSITIVE_ENVIRONMENT_PREFIXES)
             ):

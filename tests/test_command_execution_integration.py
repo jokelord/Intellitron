@@ -588,3 +588,41 @@ def test_agent_tool_factory_binds_already_parsed_runtime_config(tmp_path):
     result = exec_tool.forward(command="pwd")
 
     assert result == f"{tmp_path}\n"
+
+
+def test_exec_command_allows_multiline_quoted_python_after_cd(tmp_path):
+    allowed = tmp_path / "workspace"
+    allowed.mkdir()
+    runtime = _runtime(
+        tmp_path,
+        command_cwd_allowlist=(str(allowed),),
+    )
+    capability = _capability(tmp_path, runtime, session_id="multiline-session")
+
+    result = sys_ops.exec_command(
+        f'cd {allowed} && python -c "\n# comment\nprint(\'multiline-ok\')\n"\n',
+        runtime_config=runtime,
+        session_id=capability.session_id,
+        capability=capability,
+    )
+
+    assert "multiline-ok" in result
+    assert "[stderr]" not in result
+
+
+def test_exec_command_pipes_stderr_to_stdout_with_2_to_1(tmp_path):
+    runtime = _runtime(
+        tmp_path,
+        allowed_executables=("grep", "python", "python3"),
+    )
+    capability = _capability(tmp_path, runtime, session_id="stderr-pipe-session")
+
+    result = sys_ops.exec_command(
+        "python -c \"import sys; print('err', file=sys.stderr)\" 2>&1 | grep err",
+        runtime_config=runtime,
+        session_id=capability.session_id,
+        capability=capability,
+    )
+
+    assert result == "err\n"
+    assert "[stderr]" not in result

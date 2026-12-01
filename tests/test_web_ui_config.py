@@ -506,3 +506,105 @@ async def test_current_config_reports_active_backend_abort_diagnostics(
 
     assert response["inference"]["active_backend"] == active_backend
     assert response["inference"]["supports_targeted_abort"] is supports_targeted_abort
+
+
+def test_web_ui_config_constructor_defaults_inference_progress_bar():
+    assert WebUIConfig().inference_progress_bar == {"enabled": True, "alpha": 0.85}
+
+
+@pytest.mark.parametrize(
+    ("raw_alpha", "expected"),
+    [
+        (0.42, 0.42),
+        ("0.65", 0.65),
+        (-0.5, 0.0),
+        (2.5, 1.0),
+        ("bad", 0.85),
+        (True, 0.85),
+        (False, 0.85),
+        (float("nan"), 0.85),
+        (float("inf"), 0.85),
+        (float("-inf"), 0.85),
+        (None, 0.85),
+    ],
+)
+def test_parse_web_ui_inference_progress_bar_alpha(raw_alpha, expected):
+    loader = ConfigLoader.__new__(ConfigLoader)
+    loader._data = {
+        "webUI": {
+            "components": {
+                "inference_progress_bar": {"alpha": raw_alpha},
+            }
+        }
+    }
+
+    assert loader._parse_web_ui_config().inference_progress_bar == {
+        "enabled": True,
+        "alpha": expected,
+    }
+
+
+@pytest.mark.parametrize(
+    ("raw_enabled", "expected"),
+    [
+        (True, True),
+        (False, False),
+        ("not-a-bool", True),
+        (None, True),
+    ],
+)
+def test_parse_web_ui_inference_progress_bar_enabled(raw_enabled, expected):
+    loader = ConfigLoader.__new__(ConfigLoader)
+    loader._data = {
+        "webUI": {
+            "components": {
+                "inference_progress_bar": {"enabled": raw_enabled},
+            }
+        }
+    }
+
+    assert loader._parse_web_ui_config().inference_progress_bar == {
+        "enabled": expected,
+        "alpha": 0.85,
+    }
+
+
+@pytest.mark.parametrize(
+    "raw_section",
+    [None, "not-an-object", [], 123],
+)
+def test_parse_web_ui_inference_progress_bar_non_dict_defaults(raw_section):
+    loader = ConfigLoader.__new__(ConfigLoader)
+    loader._data = {
+        "webUI": {
+            "components": {
+                "inference_progress_bar": raw_section,
+            }
+        }
+    }
+
+    assert loader._parse_web_ui_config().inference_progress_bar == {
+        "enabled": True,
+        "alpha": 0.85,
+    }
+
+
+@pytest.mark.asyncio
+async def test_current_config_returns_web_ui_inference_progress_bar(monkeypatch):
+    import backend.main as main
+
+    current = ConfigLoader().load(reload=True)
+    replacement = replace(
+        current,
+        web_ui=replace(current.web_ui, inference_progress_bar={"enabled": False, "alpha": 0.6}),
+    )
+    service = type("Service", (), {"active_backend": "sglang"})()
+    monkeypatch.setattr(main, "reload_config", lambda: replacement)
+    monkeypatch.setattr(main, "get_llm_service", lambda: service)
+
+    response = await main.get_current_config()
+
+    assert response["webUI"]["components"]["inference_progress_bar"] == {
+        "enabled": False,
+        "alpha": 0.6,
+    }

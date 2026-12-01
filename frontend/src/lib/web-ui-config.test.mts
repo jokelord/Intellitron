@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 
 import {
   AURORA_GLOW_SKIN_ID,
+  DEFAULT_WEBUI_INFERENCE_PROGRESS_BAR_ALPHA,
+  DEFAULT_WEBUI_INFERENCE_PROGRESS_BAR_ENABLED,
   DEFAULT_WEBUI_SKIN_ID,
   DEFAULT_WEBUI_USER_BUBBLE_BG,
   DEFAULT_WEBUI_USER_BUBBLE_TEXT,
@@ -19,6 +21,8 @@ import {
   getWebUIFoldThinkingAfterFinalAnswer,
   getWebUIFooterBackgroundAlpha,
   getWebUIHeaderBackgroundAlpha,
+  getWebUIInferenceProgressBarAlpha,
+  getWebUIInferenceProgressBarEnabled,
   getWebUIHeaderSubtitle,
   getWebUIMessageTemplateDefaults,
   getWebUIPageHeaderDisplay,
@@ -624,4 +628,49 @@ test("image URL normalization preserves external data blob static and unrelated 
                        "/v1/another-api/image"]) {
     assert.equal(getWebUIAvatarPath({components:{message_avatar:{assistant_image_path:value}}}, "assistant"), value);
   }
+});
+
+test("inference progress bar alpha getter and style var handle defaults, strings, non-finite values, and clamping", () => {
+  assert.equal(DEFAULT_WEBUI_INFERENCE_PROGRESS_BAR_ALPHA, 0.85);
+  assert.equal(getWebUIInferenceProgressBarAlpha(undefined), 0.85);
+  assert.equal(getWebUIInferenceProgressBarAlpha({}), 0.85);
+  assert.equal(getWebUIInferenceProgressBarAlpha({ components: {} }), 0.85);
+  assert.equal(getWebUIInferenceProgressBarAlpha({ components: { inference_progress_bar: {} } }), 0.85);
+
+  assert.equal(getWebUIInferenceProgressBarAlpha({ components: { inference_progress_bar: { alpha: 0.62 } } }), 0.62);
+  assert.equal(getWebUIInferenceProgressBarAlpha({ components: { inference_progress_bar: { alpha: " 0.45 " as unknown as number } } }), 0.45);
+  assert.equal(getWebUIInferenceProgressBarAlpha({ components: { inference_progress_bar: { alpha: "" as unknown as number } } }), 0.85);
+  assert.equal(getWebUIInferenceProgressBarAlpha({ components: { inference_progress_bar: { alpha: "   " as unknown as number } } }), 0.85);
+  assert.equal(getWebUIInferenceProgressBarAlpha({ components: { inference_progress_bar: { alpha: Number.NaN } } }), 0.85);
+  assert.equal(getWebUIInferenceProgressBarAlpha({ components: { inference_progress_bar: { alpha: Number.POSITIVE_INFINITY } } }), 0.85);
+  assert.equal(getWebUIInferenceProgressBarAlpha({ components: { inference_progress_bar: { alpha: -0.25 } } }), 0);
+  assert.equal(getWebUIInferenceProgressBarAlpha({ components: { inference_progress_bar: { alpha: 1.5 } } }), 1);
+
+  assert.equal(buildWebUIStyleVars(undefined)["--webui-inference-progress-bar-alpha"], "0.85");
+  assert.equal(
+    buildWebUIStyleVars({ components: { inference_progress_bar: { alpha: 0.62 } } })["--webui-inference-progress-bar-alpha"],
+    "0.62",
+  );
+});
+
+test("getWebUIInferenceProgressBarEnabled defaults to true and honors explicit boolean", () => {
+  assert.equal(DEFAULT_WEBUI_INFERENCE_PROGRESS_BAR_ENABLED, true);
+  assert.equal(getWebUIInferenceProgressBarEnabled(undefined), true);
+  assert.equal(getWebUIInferenceProgressBarEnabled({}), true);
+  assert.equal(getWebUIInferenceProgressBarEnabled({ components: {} }), true);
+  assert.equal(getWebUIInferenceProgressBarEnabled({ components: { inference_progress_bar: {} } }), true);
+  assert.equal(
+    getWebUIInferenceProgressBarEnabled({
+      components: { inference_progress_bar: { enabled: "false" as unknown as boolean } },
+    }),
+    true,
+  );
+  assert.equal(
+    getWebUIInferenceProgressBarEnabled({ components: { inference_progress_bar: { enabled: true } } }),
+    true,
+  );
+  assert.equal(
+    getWebUIInferenceProgressBarEnabled({ components: { inference_progress_bar: { enabled: false } } }),
+    false,
+  );
 });

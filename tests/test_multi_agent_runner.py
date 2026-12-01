@@ -74,7 +74,7 @@ def test_runner_config_preserves_prompt_compatibility_keys():
 
     assert runner.config.agent_prompts.coordinator_1["instructions"]
     assert runner.config.agent_prompts.basic_agent["instructions"]
-    assert runner.config.agent_prompts.vlm_instructions
+    assert runner.config.agent_prompts.vlm_instructions is None
 
 
 def test_runner_can_build_runtime_context_for_coordinator_2_and_basic_agent():

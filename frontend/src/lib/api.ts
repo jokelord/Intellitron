@@ -563,6 +563,10 @@ export interface ConfigResponse {
       agent_steps?: {
         fold_after_final_answer?: boolean;
       };
+      inference_progress_bar?: {
+        enabled?: boolean;
+        alpha?: number;
+      };
       message_templates?: {
         items?: string[];
       };

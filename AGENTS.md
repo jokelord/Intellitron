@@ -2,37 +2,39 @@
 
 ## 1. 协作规则
 
-### 1.1 Git 命令
-
-强烈不建议使用 `git stash`. 
-使用任何 git 命令前，要征得用户的许可；若使用了任何 git 命令，需要使用**加粗**文字向用户汇报。
-本条原则的优先级 高过任何 skills. 
+### 1.1 git rules （本条原则的优先级 高过任何 skills）
+1. 强烈不建议使用 `git stash`. 
+2. 使用任何 git 命令前，要征得用户的许可；当用户显式要求使用 git 命令 或者 用户许可 agent 使用 git 命令时，不需要向用户汇报具体 git 使用记录。
+3. 若在未得到用户许可的前提下 使用了任何 git 命令，需要使用**加粗**文字向用户汇报。
 
 ### 1.2 主 Agent 与子 Agent
 
-针对正在看本文的你（AI）的要求：主 agent (normally that is you if you are not assigned to be a sub-agent explicitly) 负责信息收集、方案规划、任务分发，各 sub-agents 负责执行具体任务如 editing, coding. 
-若多个 sub-agents 同时工作时，注意它们之间不要有业务冲突，否则会相互干涉。对于类似任务，尽量**复用**同一个 prior context of sub-agent, 原因是：提高 context prefix 的命中率，节约 tokens (this is vital)。
-对于一个 coding plan，主 agent 不要调用超过6个以上的 sub-agents ，而是合理规划任务，并且让 同一个 sub-agent 串行做不同 且相似/相近 的任务，让 sub-agent 复用其 context；如果 sub-agent 触发其 context compact limit 的话，它会自行做压缩的，压缩后根据 summaries 自行继续任务；本条命令 不是“不允许 主 agent 只能调用1个 sub-agent”，而是 主 agent 需要根据 coding plan 来规划不同 sub-agents 的任务，内容跨度大的任务可以交给超过1个 sub-agent 来执行，但记住 整个 life cycle 中 主 agent 调用的 sub-agent 总计不应超过6个。
-强制要求 主 agent 全程 主要使用英语跟各个 sub-agent 交流。
-不能让 sub-agents 写 PRD/ SPEC 文档，必须由 主 agent 来写。
+1. 主 agent 负责信息收集、方案规划、任务分发，各 sub-agents 负责执行具体任务如 editing, coding. 
+2. 若多个 sub-agents 同时工作时，注意它们之间不要有业务冲突，否则会相互干涉。对于类似任务，尽量**复用**同一个 prior context of sub-agent, 原因是：提高 context prefix 的命中率，节约 tokens。对于一个 coding plan，须合理规划任务，并且让 同一个 sub-agent 串行做“不同 且相似/相近 的任务”，让 sub-agent 复用其 context；如果 sub-agent 触发其 context compact limit 的话，它会自行做压缩的，压缩后根据 summaries 自行继续任务；本条命令 不是“不允许 主 agent 只能调用1个 sub-agent”，而是 主 agent 需要根据 coding plan 来规划不同 sub-agents 的任务，记住 整个 life cycle 中 主 agent 调用的 sub-agent 总计不应超过5个。
+3. 强制要求 主 agent 全程 主要使用英语跟各个 sub-agent 交流。
+4. 不能让 sub-agents 写 PRD/ SPEC 文档，必须由 主 agent 来写。
+5. 只有涉及到较大工程变更的（如新增复杂功能、框架变更），才会派 subgent,；对一般的简单任务，无需派 subagent. 
 
 ### 1.3 Superpowers
 
-欢迎使用 skills of Superpowers；但，如果你准备应用它们, 那么记住以下这条命令（overwrite those commands in skills ）：不要在 `/.superpowers` 里面记录 implementing plan 中的每个 coding step 小结（Detailed summaries, such as those prepared for each chapter, should not be included in any documents），那样太费 token 额度了。 不是说“不让写文档了”；对于大的框架变更 以及 较为复杂的新功能增添，是要在 coding 之前写 spec/PRD and implementing plans 的，以上命令只是在说“不要对每个 plan step 都写阶段性小结”。
+1. 欢迎使用 skills of Superpowers；但，如果你准备应用它们, 那么记住以下这条命令（overwrite those commands in skills ）：不要在 `/.superpowers` 里面记录 implementing plan 中的每个 coding step 小结（Detailed summaries, such as those prepared for each chapter, should not be included in any documents），那样太费 token 额度了。 
+2. 不是说“不让写文档了”；对于大的框架变更 以及 较为复杂的新功能增添，是要在 coding 之前写 spec/PRD and implementing plans 的，以上命令只是在说“不要对每个 plan step 都写阶段性小结”。
+3. 小的代码改动，完全不需要写 PRD 或 coding plans. 
 
 ### 1.4 工作树与分支
 
-当 main 中没有 未提交的 代码文件（不包含各类文档）时，不要擅自创建 .worktree/ .worktrees/ .branch ，除非用户指定；
-当 main 中有**大量**代码文件没有 commit 时，可以询问用户是否需要新建 .worktree/ .worktrees/ .branch ；
-通常情况下，以 main 分支为主要工作分支。
+1. 当 main 中没有 未提交的 代码文件（不包含各类文档）时，不要擅自创建 .worktree/ .worktrees/ .branch ，除非用户指定；
+2. 当 main 中有**大量**代码文件没有 commit 时，可以询问用户是否需要新建 .worktree/ .worktrees/ .branch ；
+3. 通常情况下，以 main 分支为主要工作分支。
 
 ### 1.5 日常协作与经验维护
 
-When the user makes an obvious spelling mistake, ask them to confirm the intended spelling before implementing or adopting it, especially in CLI/API names.
-不要将隐私信息写入仓库，如 `/home/user`, 局域网 IP 地址除外。
-写代码块或者代码文件时，尽量遵守模块化设计（方便复用各个基础功能，但不要为了强行遵守而把基础功能打散成数量众多的“颗粒”）。
-如果用户要求“将 编程过程中获取的各类经验方法 汇总成简短的 AGENTS 注意事项”，记住一条规则：本 AGENTS.md 针对每一条经验 只写入150字以内的简短说明，说明的最后 附一句“详情请参考 `/docs/lesson-learnt/踩坑记录n.md` 第几行”（ 或以 “issue 本身”为名字的 md file）。把详细的 "issue description + root cause + verified solution" 详细三要素写入对应 md file. 
-本 `AGENTS.md` 可能有少量过时内容，若其描述 与仓库实际代码不符或冲突，则应以仓库实际代码为准。
+1. When the user makes an obvious spelling mistake, ask them to confirm the intended spelling before implementing or adopting it, especially in CLI/API names.
+2. 不要将隐私信息写入仓库，如 `/home/userABC`, 局域网 IP 地址除外。
+3. 写代码块或者代码文件时，尽量遵守模块化设计（方便复用各个基础功能，但不要为了强行遵守而把基础功能打散成数量众多的“颗粒”）。
+4. 如果用户要求“将 编程过程中获取的各类经验方法 汇总成简短的 AGENTS 注意事项”，记住一条规则：本 AGENTS.md 针对每一条经验 只写入150字以内的简短说明，说明的最后 附一句“详情请参考 `/docs/lesson-learnt/踩坑记录n.md` 第几行”（ 或以 “issue 本身”为名字的 md file）。把详细的 "issue description + root cause + verified solution" 详细三要素写入对应 md file. 
+5. 本 `AGENTS.md` 可能有少量过时内容，若其描述 与仓库实际代码不符或冲突，则应结合仓库实际代码 综合地来看；如果实在有拿不准的地方：一定要先向 user 求证、咨询。
+6. 如果项目文件夹内有任何机密文件，如某个存储了用户 token key 的 `.env` 文件，需要将它们放入 `.gitignore`，并且告知用户最好将机密文件转存至本机的其它路径（非本项目文件夹内）；如果本仓库任何代码调用了机密文件（如上述 `.env`中的密钥），则建议通过 yaml config 灵活配置机密文件的调用路径——让程序读取项目文件之外的机密文件。
 
 ### 1.6 Python 环境与配置
 

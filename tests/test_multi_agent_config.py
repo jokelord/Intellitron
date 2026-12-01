@@ -504,7 +504,7 @@ def test_real_config_files_use_multi_agent_prompt_layout():
     assert cfg.agent_prompts.basic_agent
     assert cfg.agent_prompts.explorer_agent
     assert cfg.agent_prompts.auditor_agent
-    assert cfg.agent_prompts.vlm_instructions
+    assert cfg.agent_prompts.vlm_instructions is None
 
     coordinator_1_routing_prompt = cfg.agent_prompts.coordinator_1["prompt_templates"][
         "routing_turn_prompt"

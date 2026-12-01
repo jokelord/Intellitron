@@ -163,20 +163,20 @@ def _validate_playwright_skill_session(
         return None
 
     try:
-        tokens = CommandPolicy._shell_tokens(command)
+        tokens = CommandPolicy._tokenize_shell(command)
     except ValueError:
         return None
     if not tokens:
         return None
 
-    segments, _ = CommandPolicy._split_shell_segments(tokens)
+    segments = CommandPolicy._split_shell_token_segments(tokens)
     if not segments:
-        if any(token in launchers for token in tokens):
+        if any(token.kind == "word" and token.text in launchers for token in tokens):
             return "命令被安全策略阻断 [invalid_browser_skill_invocation]: malformed shell command containing browser skill launcher"
         return None
 
     invocations: list[tuple[str, list[str]]] = []
-    for segment in segments:
+    for _preceding_op, segment in segments:
         parsed = CommandPolicy._segment_command(segment)
         unwrapped = _unwrap_env_segment_argv(parsed[1]) if parsed is not None else ()
         matched_in_segment = False

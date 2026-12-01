@@ -76,11 +76,32 @@ class TestProfileAwareAgentConstruction:
     def test_build_agent_preserves_legacy_vision_vlm_instructions(self):
         config = deepcopy(get_config())
         config.model.model_type = "vision"
+        config.agent_prompts.vlm_instructions = "Explicit vision instructions for this test."
         runner = _make_runner(config)
 
         agent = runner._build_agent("chat")
 
-        assert runner.config.agent_prompts.vlm_instructions in agent.instructions
+        assert config.agent_prompts.vlm_instructions in agent.initialize_system_prompt()
+
+    @pytest.mark.parametrize(
+        "profile", ["manager_agent", "basic_agent", "coordinator_1", "coordinator_2", None]
+    )
+    def test_default_system_prompt_omits_vlm_instructions_in_vision_mode(self, profile):
+        config = deepcopy(get_config())
+        config.model.model_type = "text"
+        runner = _make_runner(config)
+
+        def render_system_prompt():
+            if profile is None:
+                agent = runner._build_agent("chat")
+            else:
+                agent = runner._build_profile_agent(profile, tool_protocol_override="qwen35-native")
+            return agent.initialize_system_prompt()
+
+        text_prompt = render_system_prompt()
+        runner.config.model.model_type = "vision"
+
+        assert render_system_prompt() == text_prompt
 
     def test_build_profile_agent_hides_all_tools_for_coordinator(self):
         config = deepcopy(get_config())
@@ -211,6 +232,7 @@ class TestProfileAwareAgentConstruction:
     def test_build_profile_agent_applies_vlm_instructions_only_to_coordinator(self):
         config = deepcopy(get_config())
         config.model.model_type = "vision"
+        config.agent_prompts.vlm_instructions = "Explicit vision instructions for this test."
         config.agent.enabled_agent_profiles = ["coordinator_1", "basic_agent"]
         runner = _make_runner(config)
 
@@ -224,6 +246,7 @@ class TestProfileAwareAgentConstruction:
     def test_build_profile_agent_applies_vlm_instructions_to_coordinator_1(self):
         config = deepcopy(get_config())
         config.model.model_type = "vision"
+        config.agent_prompts.vlm_instructions = "Explicit vision instructions for this test."
         config.agent.enabled_agent_profiles = [
             "coordinator_agent",
             "coordinator_1",

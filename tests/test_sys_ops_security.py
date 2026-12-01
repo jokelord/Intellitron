@@ -362,3 +362,41 @@ def test_check_process_terminates_options_and_bounds_output(monkeypatch, tmp_pat
     assert captured["argv"] == ["pgrep", "-af", "--", "-x"]
     assert "[输出已截断]" in result
     assert len(result) < 700
+
+
+def test_playwright_skill_session_allows_stderr_redirection_with_bound_session(
+    monkeypatch, tmp_path
+):
+    launcher = tmp_path / "playwright-browser"
+    launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    launcher.chmod(0o755)
+    runtime = _runtime(
+        tmp_path,
+        allowed_executables=("echo", "env", "printf", str(launcher)),
+    )
+    capability = _capability(tmp_path, runtime, session_id="owner-session")
+    calls = _capture_popen(monkeypatch, tmp_path, runtime=runtime)
+
+    probe_result = sys_ops.exec_command(
+        f"{launcher} --probe-runtime 2>&1",
+        session_id=capability.session_id,
+        capability=capability,
+    )
+    assert "_SpawnStopped" in probe_result
+    assert len(calls) == 1
+
+    open_result = sys_ops.exec_command(
+        f"{launcher} --session-id {capability.session_id} open https://example.com 2>&1",
+        session_id=capability.session_id,
+        capability=capability,
+    )
+    assert "_SpawnStopped" in open_result
+    assert len(calls) == 2
+
+    mismatch_result = sys_ops.exec_command(
+        f"{launcher} --session-id other-session open https://example.com 2>&1",
+        session_id=capability.session_id,
+        capability=capability,
+    )
+    assert "capability_session_mismatch" in mismatch_result
+    assert len(calls) == 2

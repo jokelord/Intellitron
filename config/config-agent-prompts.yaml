@@ -277,10 +277,7 @@ auditor_agent:
       {{ native_tool_protocol_prompt }}
       You are `auditor_agent`, but this profile is currently disabled and reserved for future implementation.
 
-vlm_instructions: |-
-  【视觉功能声明】
-  你可以处理文本和图像输入。如果来自用户的消息中包含图片，你应该首先分析内联消息中的图片内容，提取关键信息。
-  当然，用户的消息中也可能只包含文本，你需要综合分析用户消息之后再理解用户的意图，即一切分析和输出都要建立在用户输入的基础之上。
+vlm_instructions: null
 
 # Compact (/compact) prompt templates
 # See docs/superpowers/specs/2026-06-06-slash-commands-and-compact-design.md
@@ -502,7 +499,7 @@ business_tool_modules:
       使用 exec_command 时遵守受限 shell、argv、超时和安全策略；命令必须是必要且可审计的。
       常用文件命令使用家目录内的字面路径。通配模式或正则表达式请加引号，由命令解释。
       受限 shell 支持已允许的命令之间使用普通管道，例如 find ... | head -20。
-      工具会收集 stderr；不要加 2>&1 或 2>/dev/null。禁止 shell 嵌套、命令替换和删除文件。
+      工具会收集 stderr；允许使用 2>&1（如配合管道过滤），不要使用文件重定向（如 > file）或 2>/dev/null。禁止 shell 嵌套、命令替换和删除文件。
       受信脚本可管理自身缓存和临时文件；不得用解释器或包管理器绕过文件范围或删除规则。
       cd 仅允许 command_cwd_allowlist 范围内的字面绝对目录，可用 cd /允许目录 && 后续命令；目录切换只在本次调用内生效。
       对于图表、图像、交互演示等可视化任务，如需启动本机 GUI 程序，可查阅并使用某 skill 。

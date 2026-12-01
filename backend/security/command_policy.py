@@ -86,14 +86,17 @@ DEFAULT_ALLOWED_EXECUTABLES = (
 )
 
 
-_BUILTIN_RULE_DEFINITIONS = (
-    (r"\bsudo(?:\s|$)", "privilege_escalation", "privilege escalation is not allowed", "both"),
-    (r"\b(?:doas|pkexec)(?:\s|$)", "privilege_escalation", "privilege escalation is not allowed", "both"),
-    (r"\bsu(?:\s|$)", "privilege_escalation", "privilege escalation is not allowed", "both"),
-    (r"\bmkfs(?:\.[A-Za-z0-9_-]+)?(?:\s|$)", "filesystem_format", "filesystem formatting is not allowed", "both"),
-    (r"\b(?:shutdown|reboot|poweroff|halt)(?:\s|$)", "system_power_control", "system power control is not allowed", "both"),
-    (r"\b(?:systemctl|service|init|telinit)(?:\s|$)", "system_process_control", "system service control is not allowed", "both"),
-    (r"\b(?:kill|pkill|killall)(?:\s|$)", "system_process_control", "system process control is not allowed", "both"),
+_BUILTIN_EXECUTABLE_RULE_DEFINITIONS = (
+    (r"\bsudo(?:\s|$)", r"sudo", "privilege_escalation", "privilege escalation is not allowed", "both"),
+    (r"\b(?:doas|pkexec)(?:\s|$)", r"(?:doas|pkexec)", "privilege_escalation", "privilege escalation is not allowed", "both"),
+    (r"\bsu(?:\s|$)", r"su", "privilege_escalation", "privilege escalation is not allowed", "both"),
+    (r"\bmkfs(?:\.[A-Za-z0-9_-]+)?(?:\s|$)", r"mkfs(?:\.[a-z0-9_-]+)?", "filesystem_format", "filesystem formatting is not allowed", "both"),
+    (r"\b(?:shutdown|reboot|poweroff|halt)(?:\s|$)", r"(?:shutdown|reboot|poweroff|halt)", "system_power_control", "system power control is not allowed", "both"),
+    (r"\b(?:systemctl|service|init|telinit)(?:\s|$)", r"(?:systemctl|service|init|telinit)", "system_process_control", "system service control is not allowed", "both"),
+    (r"\b(?:kill|pkill|killall)(?:\s|$)", r"(?:kill|pkill|killall)", "system_process_control", "system process control is not allowed", "both"),
+)
+
+_BUILTIN_TEXT_RULE_DEFINITIONS = (
     (r"(?:^|\s)(?:of=)?/dev/(?:sd|nvme|mmcblk|vd|xvd|loop)[^\s]*", "device_write", "direct device access is not allowed", "both"),
     (r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:", "fork_bomb", "fork bombs are not allowed", "shell"),
 )
@@ -101,7 +104,7 @@ _BUILTIN_RULE_DEFINITIONS = (
 
 _SHELL_INTERPRETERS = frozenset({"bash", "dash", "fish", "ksh", "sh", "zsh"})
 _PIPE_INTERPRETERS = _SHELL_INTERPRETERS | frozenset(
-    {"lua", "node", "perl", "php", "python", "python2", "python3", "ruby"}
+    {"bun", "lua", "node", "perl", "php", "python", "python2", "python3", "ruby"}
 )
 _SHELL_OPERATORS = frozenset({"|", "||", "&&", ";"})
 _SHELL_PUNCTUATION = "|&;<>"
@@ -120,10 +123,11 @@ _SHORT_PATH_OPTIONS = {
     "wget": "OaioP",
 }
 _SHORT_NON_PATH_VALUE_OPTIONS = {
-    "awk": "Fv",
+    "awk": "Fve",
     "cp": "S",
     "mv": "S",
     "curl": "ACdFHemQrtuUwxXYy",
+    "cut": "bcdf",
     "diff": "CDFGIUW",
     "git": "c",
     "grep": "ABCem",
@@ -148,6 +152,8 @@ _PROTECTED_ENVIRONMENT_OVERRIDES = frozenset(
         "PATH",
         "PYTHONHOME",
         "PYTHONPATH",
+        "PYTHONUSERBASE",
+        "PYTHONBREAKPOINT",
         "UV_PROJECT_ENVIRONMENT",
         "VIRTUAL_ENV",
         "BASH_ENV",
@@ -157,6 +163,9 @@ _PROTECTED_ENVIRONMENT_OVERRIDES = frozenset(
         "LD_AUDIT",
         "DYLD_INSERT_LIBRARIES",
         "DYLD_LIBRARY_PATH",
+        "GCONV_PATH",
+        "LOCPATH",
+        "HOSTALIASES",
         "NODE_OPTIONS",
         "PYTHONSTARTUP",
         "PYTHONINSPECT",
@@ -164,7 +173,16 @@ _PROTECTED_ENVIRONMENT_OVERRIDES = frozenset(
         "RUBYOPT",
         "GIT_CONFIG_GLOBAL",
         "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_EXEC_PATH",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_SSH",
         "GIT_SSH_COMMAND",
+        "GIT_PROXY_COMMAND",
+        "GIT_TEMPLATE_DIR",
+        "GIT_UPLOAD_PACK",
+        "GIT_RECEIVE_PACK",
         "GIT_ASKPASS",
         "SSH_ASKPASS",
         "CDPATH",
@@ -174,12 +192,39 @@ _PROTECTED_ENVIRONMENT_OVERRIDES = frozenset(
         "PROMPT_COMMAND",
     }
 )
+_PROTECTED_ENVIRONMENT_PREFIXES = (
+    "AGENT_GUI_",
+    "LD_",
+    "DYLD_",
+    "BASH_FUNC_",
+    "GIT_CONFIG_KEY_",
+    "GIT_CONFIG_VALUE_",
+)
 
 
-def _is_protected_environment_override(name: str | None) -> bool:
+def is_protected_environment_name(name: str | None) -> bool:
     return bool(name) and (
-        name in _PROTECTED_ENVIRONMENT_OVERRIDES or name.startswith("AGENT_GUI_")
+        name in _PROTECTED_ENVIRONMENT_OVERRIDES
+        or name.startswith(_PROTECTED_ENVIRONMENT_PREFIXES)
     )
+
+
+_is_protected_environment_override = is_protected_environment_name
+
+
+class _ShellSyntaxError(ValueError):
+    """Structured restricted-shell tokenization error."""
+
+    def __init__(self, reason_code: str, display_reason: str) -> None:
+        self.reason_code = reason_code
+        self.display_reason = display_reason
+        super().__init__(display_reason)
+
+
+@dataclass(frozen=True)
+class _ShellToken:
+    text: str
+    kind: str  # "word", "operator", or "redirection"
 
 
 class CommandPolicy:
@@ -257,11 +302,26 @@ class CommandPolicy:
             if (
                 not isinstance(executable, str)
                 or not executable.strip()
-                or "\x00" in executable
-                or executable.strip() == "*"
+                or any(ch in executable for ch in "\x00\n\r*?$`|&;<>")
             ):
-                raise ValueError("allowed_executables must contain explicit non-empty names")
-            normalized_executables.append(executable.strip())
+                raise ValueError(
+                    "allowed_executables must contain explicit non-empty names or normalized absolute paths"
+                )
+            item = executable.strip()
+            if "/" in item:
+                if (
+                    not os.path.isabs(item)
+                    or ".." in Path(item).parts
+                    or os.path.normpath(item) != item
+                ):
+                    raise ValueError(
+                        "allowed_executables must contain explicit non-empty names or normalized absolute paths"
+                    )
+            elif any(ch.isspace() for ch in item):
+                raise ValueError(
+                    "allowed_executables must contain explicit non-empty names or normalized absolute paths"
+                )
+            normalized_executables.append(item)
         self.allowed_executables = frozenset(normalized_executables)
         if isinstance(command_cwd_allowlist, (str, bytes)) or not isinstance(
             command_cwd_allowlist, Sequence
@@ -287,16 +347,28 @@ class CommandPolicy:
         self.work_dir = Path(work_dir).expanduser() if work_dir is not None else None
         self.shell_home = Path(shell_home) if shell_home is not None else None
 
-        self._builtin_rules = tuple(
+        self._builtin_executable_rules = tuple(
             _Rule(
-                pattern_text=pattern,
-                pattern=re.compile(pattern, re.IGNORECASE),
+                pattern_text=legacy_pattern,
+                pattern=re.compile(f"^(?:{executable_pattern})$", re.IGNORECASE | re.DOTALL),
                 reason_code=reason_code,
                 display_reason=display_reason,
                 mode=mode,
                 builtin=True,
             )
-            for pattern, reason_code, display_reason, mode in _BUILTIN_RULE_DEFINITIONS
+            for legacy_pattern, executable_pattern, reason_code, display_reason, mode
+            in _BUILTIN_EXECUTABLE_RULE_DEFINITIONS
+        )
+        self._builtin_text_rules = tuple(
+            _Rule(
+                pattern_text=pattern,
+                pattern=re.compile(pattern, re.IGNORECASE | re.DOTALL),
+                reason_code=reason_code,
+                display_reason=display_reason,
+                mode=mode,
+                builtin=True,
+            )
+            for pattern, reason_code, display_reason, mode in _BUILTIN_TEXT_RULE_DEFINITIONS
         )
         self._custom_rules, self._builtin_reason_overrides = self.merge_blacklist(
             custom_blacklist
@@ -325,7 +397,10 @@ class CommandPolicy:
         if isinstance(configured, (str, bytes)) or not isinstance(configured, Sequence):
             raise ValueError("command_blacklist must be a list of rule mappings")
 
-        builtin_by_pattern = {rule.pattern_text: rule for rule in self._builtin_rules}
+        builtin_by_pattern = {
+            rule.pattern_text: rule
+            for rule in (*self._builtin_executable_rules, *self._builtin_text_rules)
+        }
         custom_rules: list[_Rule] = []
         overrides: dict[str, str] = {}
         allowed_keys = {"pattern", "reason", "mode"}
@@ -347,7 +422,7 @@ class CommandPolicy:
                     f"command_blacklist[{index}].mode must be argv, shell, or both"
                 )
             try:
-                compiled = re.compile(pattern_text, re.IGNORECASE)
+                compiled = re.compile(pattern_text, re.IGNORECASE | re.DOTALL)
             except re.error as exc:
                 raise ValueError(
                     f"command_blacklist[{index}].pattern is not a valid regular expression"
@@ -385,10 +460,27 @@ class CommandPolicy:
         requested = "shell" if mode == "restricted_shell" else "argv"
         return rule_mode in {requested, "both"}
 
-    def _match_regex_rules(self, rendered: str, mode: str) -> CommandDecision | None:
-        for rule in self._builtin_rules:
+    def _match_builtin_executable_rules(
+        self, executable_name: str, mode: str
+    ) -> CommandDecision | None:
+        for rule in self._builtin_executable_rules:
+            if self._mode_matches(rule.mode, mode) and rule.pattern.fullmatch(
+                executable_name
+            ):
+                return self._deny(mode, rule.reason_code, rule.display_reason)
+        return None
+
+    def _match_builtin_text_rules(
+        self, rendered: str, mode: str
+    ) -> CommandDecision | None:
+        for rule in self._builtin_text_rules:
             if self._mode_matches(rule.mode, mode) and rule.pattern.search(rendered):
                 return self._deny(mode, rule.reason_code, rule.display_reason)
+        return None
+
+    def _match_custom_rules(
+        self, rendered: str, mode: str
+    ) -> CommandDecision | None:
         for rule in self._custom_rules:
             if self._mode_matches(rule.mode, mode) and rule.pattern.search(rendered):
                 return self._deny(mode, rule.reason_code, rule.display_reason)
@@ -470,7 +562,7 @@ class CommandPolicy:
                         index += 1
                     else:
                         command_index = index
-                if _is_protected_environment_override(protected_name):
+                if is_protected_environment_name(protected_name):
                     return self._deny(
                         mode,
                         "protected_environment_override",
@@ -483,6 +575,17 @@ class CommandPolicy:
                 nested = tuple(args[command_index:])
                 nested_executable = nested[0]
                 nested_name = os.path.basename(nested_executable).lower()
+                nested_builtin_exec = self._match_builtin_executable_rules(
+                    nested_name, mode
+                )
+                if nested_builtin_exec is not None:
+                    return nested_builtin_exec
+                nested_rendered = shlex.join(nested)
+                nested_builtin_text = self._match_builtin_text_rules(
+                    nested_rendered, mode
+                )
+                if nested_builtin_text is not None:
+                    return nested_builtin_text
                 if (
                     "/" in nested_executable
                     and nested_executable not in self.allowed_executables
@@ -503,9 +606,9 @@ class CommandPolicy:
                 )
                 if nested_semantic is not None:
                     return nested_semantic
-                nested_regex = self._match_regex_rules(shlex.join(nested), mode)
-                if nested_regex is not None:
-                    return nested_regex
+                nested_custom = self._match_custom_rules(nested_rendered, mode)
+                if nested_custom is not None:
+                    return nested_custom
                 if not self._executable_allowed(nested_executable):
                     return self._deny(
                         mode,
@@ -538,6 +641,12 @@ class CommandPolicy:
                 )
         if executable == "tar" and args:
             tar_value_options = _SHORT_PATH_OPTIONS["tar"] + _SHORT_NON_PATH_VALUE_OPTIONS["tar"]
+            tar_external_long_options = (
+                "--info-script",
+                "--new-volume-script",
+                "--rsh-command",
+                "--rmt-command",
+            )
             expect_value = False
             for arg_index, arg in enumerate(args):
                 if expect_value:
@@ -550,6 +659,14 @@ class CommandPolicy:
                         mode,
                         "tar_compress_program_not_allowed",
                         "tar external compression program execution is not allowed",
+                    )
+                if arg in tar_external_long_options or any(
+                    arg.startswith(f"{opt}=") for opt in tar_external_long_options
+                ):
+                    return self._deny(
+                        mode,
+                        "tar_external_program_not_allowed",
+                        "tar external program execution is not allowed",
                     )
                 if arg.startswith("--"):
                     continue
@@ -565,6 +682,12 @@ class CommandPolicy:
                             mode,
                             "tar_compress_program_not_allowed",
                             "tar external compression program execution is not allowed",
+                        )
+                    if option == "F":
+                        return self._deny(
+                            mode,
+                            "tar_external_program_not_allowed",
+                            "tar external program execution is not allowed",
                         )
                     if option in tar_value_options:
                         if char_index + 1 >= len(option_chars):
@@ -596,6 +719,8 @@ class CommandPolicy:
         parse_options = True
         expect_path_value = False
         expect_non_path_value = False
+        has_inline_program = False
+        skipped_positional_program = False
         for argument in args:
             if expect_path_value:
                 expect_path_value = False
@@ -610,12 +735,44 @@ class CommandPolicy:
             if parse_options and argument == "--":
                 parse_options = False
             elif parse_options and argument.startswith("--"):
-                _, separator, value = argument.partition("=")
-                if separator and value:
+                opt_name, separator, value = argument.partition("=")
+                if (
+                    (executable in {"grep", "rg"} and opt_name in {"--regexp", "--file"})
+                    or (executable == "sed" and opt_name in {"--expression", "--file"})
+                    or (executable == "awk" and opt_name in {"--source", "--file"})
+                ):
+                    has_inline_program = True
+                if (
+                    (executable in {"grep", "rg"} and opt_name == "--regexp")
+                    or (executable == "sed" and opt_name == "--expression")
+                    or (executable == "awk" and opt_name == "--source")
+                ):
+                    if not separator:
+                        expect_non_path_value = True
+                elif (
+                    executable in {"grep", "rg", "sed", "awk"} and opt_name == "--file"
+                ):
+                    if separator:
+                        if value:
+                            yield value
+                    else:
+                        expect_path_value = True
+                elif separator and value:
                     yield value
             elif parse_options and argument.startswith("-") and len(argument) > 1:
+                if executable == "find" and "=" in argument:
+                    _opt_name, _, val = argument.partition("=")
+                    if val:
+                        yield val
+                    continue
                 for index, option in enumerate(argument[1:], start=1):
                     remainder = argument[index + 1 :]
+                    if (
+                        (executable in {"grep", "rg"} and option in {"e", "f"})
+                        or (executable == "sed" and option in {"e", "f"})
+                        or (executable == "awk" and option in {"e", "f", "E"})
+                    ):
+                        has_inline_program = True
                     if option in short_path_options:
                         if remainder:
                             yield remainder
@@ -635,6 +792,13 @@ class CommandPolicy:
                         yield remainder
                         break
             elif argument:
+                if (
+                    executable in {"grep", "rg", "sed", "awk"}
+                    and not has_inline_program
+                    and not skipped_positional_program
+                ):
+                    skipped_positional_program = True
+                    continue
                 yield argument
 
     def _check_file_arguments(
@@ -751,11 +915,19 @@ class CommandPolicy:
         if normalized is None:
             return self._deny(mode, "invalid_argv", "argv must be a non-empty string sequence")
 
+        matched = self._match_builtin_executable_rules(
+            os.path.basename(normalized[0]).lower(), mode
+        )
+        if matched is not None:
+            return matched
+        rendered = shlex.join(normalized)
+        matched = self._match_builtin_text_rules(rendered, mode)
+        if matched is not None:
+            return matched
         semantic = self._semantic_argv_check(normalized, mode)
         if semantic is not None:
             return semantic
-        rendered = shlex.join(normalized)
-        matched = self._match_regex_rules(rendered, mode)
+        matched = self._match_custom_rules(rendered, mode)
         if matched is not None:
             return matched
         if not self._executable_allowed(normalized[0]):
@@ -767,28 +939,225 @@ class CommandPolicy:
         return self._allow(mode)
 
     @staticmethod
-    def _shell_tokens(command: str) -> list[str]:
-        lexer = shlex.shlex(command, posix=True, punctuation_chars=_SHELL_PUNCTUATION)
-        lexer.whitespace_split = True
-        lexer.commenters = ""
-        return list(lexer)
+    def _tokenize_shell(command: str) -> list[_ShellToken]:
+        tokens: list[_ShellToken] = []
+        buf: list[str] = []
+        in_word = False
+        i = 0
+        n = len(command)
+
+        def flush_word() -> None:
+            nonlocal in_word
+            if in_word:
+                tokens.append(_ShellToken("".join(buf), "word"))
+                buf.clear()
+                in_word = False
+
+        while i < n:
+            ch = command[i]
+            if ch in (" ", "\t"):
+                flush_word()
+                i += 1
+                continue
+            if ch == "\r":
+                raise _ShellSyntaxError("invalid_shell", "carriage returns are not supported")
+            if ch == "\n":
+                flush_word()
+                if tokens and any(c not in " \t\n" for c in command[i + 1 :]):
+                    if all(c in " \t\n\r" for c in command[i + 1 :]):
+                        raise _ShellSyntaxError(
+                            "invalid_shell", "carriage returns are not supported"
+                        )
+                    raise _ShellSyntaxError(
+                        "invalid_shell", "unquoted newlines are not supported"
+                    )
+                i += 1
+                continue
+            if not in_word and ch == "#":
+                raise _ShellSyntaxError(
+                    "invalid_shell", "unquoted shell comments are not supported"
+                )
+            if (
+                not in_word
+                and command.startswith("2>&1", i)
+                and (i + 4 == n or command[i + 4] in " \t\n|&;<>")
+            ):
+                tokens.append(_ShellToken("2>&1", "redirection"))
+                i += 4
+                continue
+            if command.startswith(("$(", "<(", ">("), i) or ch == "`":
+                raise _ShellSyntaxError(
+                    "unsupported_command_substitution",
+                    "command and process substitution are not supported",
+                )
+            if command.startswith(("$'", '$"'), i):
+                raise _ShellSyntaxError(
+                    "invalid_shell", "ANSI-C and locale quoting are not supported"
+                )
+            if ch in _SHELL_PUNCTUATION:
+                flush_word()
+                j = i
+                while j < n and command[j] in _SHELL_PUNCTUATION:
+                    if command.startswith(("<(", ">("), j):
+                        raise _ShellSyntaxError(
+                            "unsupported_command_substitution",
+                            "command and process substitution are not supported",
+                        )
+                    j += 1
+                tokens.append(_ShellToken(command[i:j], "operator"))
+                i = j
+                continue
+            if ch == "\\":
+                if i + 1 >= n:
+                    raise _ShellSyntaxError(
+                        "invalid_shell", "shell quoting is malformed"
+                    )
+                if command[i + 1] in "\n\r":
+                    raise _ShellSyntaxError(
+                        "invalid_shell", "unquoted line continuations are not supported"
+                    )
+                in_word = True
+                buf.append(command[i + 1])
+                i += 2
+                continue
+            if ch == "'":
+                in_word = True
+                i += 1
+                end = command.find("'", i)
+                if end == -1:
+                    raise _ShellSyntaxError(
+                        "invalid_shell", "shell quoting is malformed"
+                    )
+                buf.append(command[i:end])
+                i = end + 1
+                continue
+            if ch == '"':
+                in_word = True
+                i += 1
+                closed = False
+                while i < n:
+                    dch = command[i]
+                    if dch == '"':
+                        i += 1
+                        closed = True
+                        break
+                    if dch == "\\":
+                        if i + 1 >= n:
+                            raise _ShellSyntaxError(
+                                "invalid_shell", "shell quoting is malformed"
+                            )
+                        nxt = command[i + 1]
+                        if nxt == "\n":
+                            i += 2
+                            continue
+                        if nxt in ('"', "\\", "$", "`"):
+                            buf.append(nxt)
+                            i += 2
+                            continue
+                        buf.append("\\" + nxt)
+                        i += 2
+                        continue
+                    if command.startswith("$(", i) or dch == "`":
+                        raise _ShellSyntaxError(
+                            "unsupported_command_substitution",
+                            "command and process substitution are not supported",
+                        )
+                    buf.append(dch)
+                    i += 1
+                if not closed:
+                    raise _ShellSyntaxError(
+                        "invalid_shell", "shell quoting is malformed"
+                    )
+                continue
+            in_word = True
+            buf.append(ch)
+            i += 1
+
+        flush_word()
+        return tokens
 
     @staticmethod
-    def _split_shell_segments(tokens: Sequence[str]) -> tuple[list[list[str]], bool]:
-        segments: list[list[str]] = [[]]
-        has_pipeline = False
+    def _split_shell_token_segments(
+        tokens: Sequence[_ShellToken],
+    ) -> list[tuple[str | None, list[str]]]:
+        segments: list[tuple[str | None, list[str]]] = []
+        preceding_operator: str | None = None
+        words: list[str] = []
+        has_any_token = False
         for token in tokens:
-            if token in _SHELL_OPERATORS:
-                if token == "|":
-                    has_pipeline = True
-                if not segments[-1]:
-                    return [], has_pipeline
-                segments.append([])
+            if token.kind == "operator" and token.text in _SHELL_OPERATORS:
+                if not has_any_token:
+                    return []
+                segments.append((preceding_operator, words))
+                preceding_operator = token.text
+                words = []
+                has_any_token = False
             else:
-                segments[-1].append(token)
-        if not segments[-1]:
-            return [], has_pipeline
-        return segments, has_pipeline
+                has_any_token = True
+                if token.kind != "redirection":
+                    words.append(token.text)
+        if not has_any_token:
+            return []
+        segments.append((preceding_operator, words))
+        return segments
+
+    @classmethod
+    def _shell_tokens(cls, command: str) -> list[str]:
+        return [token.text for token in cls._tokenize_shell(command)]
+
+    @classmethod
+    def _split_shell_segments(cls, tokens: Sequence[str]) -> tuple[list[list[str]], bool]:
+        shell_tokens = [
+            _ShellToken(
+                token,
+                "redirection"
+                if token == "2>&1"
+                else ("operator" if token in _SHELL_OPERATORS else "word"),
+            )
+            for token in tokens
+        ]
+        segments = cls._split_shell_token_segments(shell_tokens)
+        has_pipeline = any(op == "|" for op, _ in segments)
+        return [words for _, words in segments], has_pipeline
+
+    @staticmethod
+    def _is_pipe_interpreter(name: str) -> bool:
+        return name in _PIPE_INTERPRETERS or bool(
+            re.fullmatch(r"python[23](?:\.\d+)?", name)
+        )
+
+    @staticmethod
+    def _unwrap_env_executable(argv: tuple[str, ...]) -> str:
+        current = tuple(argv)
+        while current and os.path.basename(current[0]).lower() == "env":
+            args = current[1:]
+            index = 0
+            command_index: int | None = None
+            while index < len(args):
+                arg = args[index]
+                if arg == "--":
+                    command_index = index + 1
+                    break
+                if arg in {"-u", "--unset"}:
+                    if index + 1 >= len(args):
+                        return ""
+                    index += 2
+                    continue
+                if arg.startswith("--unset="):
+                    index += 1
+                    continue
+                if arg in {"-", "-i", "--ignore-environment", "-0", "--null"}:
+                    index += 1
+                    continue
+                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", arg, re.DOTALL):
+                    index += 1
+                    continue
+                command_index = index
+                break
+            if command_index is None or command_index >= len(args):
+                return ""
+            current = tuple(args[command_index:])
+        return os.path.basename(current[0]).lower() if current else ""
 
     @staticmethod
     def _segment_command(segment: Sequence[str]) -> tuple[str, tuple[str, ...]] | None:
@@ -807,69 +1176,56 @@ class CommandPolicy:
             return self._deny(
                 mode, "shell_mode_disabled", "shell compatibility mode is disabled"
             )
-        if (
-            not isinstance(command, str)
-            or not command.strip()
-            or "\x00" in command
-            or "\n" in command
-            or "\r" in command
-        ):
+        if not isinstance(command, str) or not command.strip():
             return self._deny(mode, "invalid_shell", "shell command must be non-empty text")
-
-        if "$(" in command or "`" in command or "<(" in command or ">(" in command:
+        if "\x00" in command:
             return self._deny(
-                mode,
-                "unsupported_command_substitution",
-                "command and process substitution are not supported",
+                mode, "invalid_shell", "shell command must not contain NUL bytes"
             )
-        if re.search(r"(?:^|[;&|]\s*)eval(?:\s|$)", command, re.IGNORECASE):
-            return self._deny(mode, "unsupported_eval", "eval is not supported")
-        if re.search(r"(?:^|[;&|]\s*)(?:source|\.)(?:\s|$)", command, re.IGNORECASE):
-            return self._deny(mode, "unsupported_source", "source is not supported")
 
-        matched = self._match_regex_rules(command, mode)
+        matched = self._match_builtin_text_rules(command, mode)
         if matched is not None:
             return matched
+
         try:
-            tokens = self._shell_tokens(command)
-        except ValueError:
-            return self._deny(mode, "invalid_shell", "shell quoting is malformed")
+            tokens = self._tokenize_shell(command)
+        except _ShellSyntaxError as exc:
+            return self._deny(mode, exc.reason_code, exc.display_reason)
         if not tokens:
             return self._deny(mode, "invalid_shell", "shell command must be non-empty text")
 
         for token in tokens:
-            if not token or any(char not in _SHELL_PUNCTUATION for char in token):
+            if token.kind != "operator":
                 continue
-            if "<" in token or ">" in token:
+            if "<" in token.text or ">" in token.text:
                 return self._deny(
                     mode,
                     "dangerous_redirection",
-                    "redirection is not supported. Remove 2>&1 or 2>/dev/null; exec_command already captures stderr.",
+                    "redirection is not supported except 2>&1; remove file redirections or 2>/dev/null (exec_command already captures stderr)",
                 )
-            if token == "&":
+            if token.text == "&":
                 return self._deny(
                     mode,
                     "unsupported_background",
                     "background execution is not supported",
                 )
-            if token not in _SHELL_OPERATORS:
+            if token.text not in _SHELL_OPERATORS:
                 return self._deny(mode, "invalid_shell", "unsupported shell operator")
 
-        segments, has_pipeline = self._split_shell_segments(tokens)
+        segments = self._split_shell_token_segments(tokens)
         if not segments:
             return self._deny(mode, "invalid_shell", "shell operator placement is invalid")
 
-        commands: list[str] = []
         work_dirs = (self.work_dir,) if self.work_dir is not None else ()
         dynamic_shell = bool(self.file_executables) and self._has_shell_expansion(command)
-        for segment in segments:
+        for preceding_operator, segment in segments:
             for token in segment:
                 assignment = re.fullmatch(
                     r"([A-Za-z_][A-Za-z0-9_]*)=.*", token, re.DOTALL
                 )
                 if assignment is None:
                     break
-                if _is_protected_environment_override(assignment.group(1)):
+                if is_protected_environment_name(assignment.group(1)):
                     return self._deny(
                         mode,
                         "protected_environment_override",
@@ -880,14 +1236,21 @@ class CommandPolicy:
                 return self._deny(mode, "invalid_shell", "shell command is missing an executable")
             executable, normalized = parsed
             executable_name = os.path.basename(executable).lower()
-            matched = self._match_regex_rules(shlex.join(normalized), mode)
+            if executable_name == "eval":
+                return self._deny(mode, "unsupported_eval", "eval is not supported")
+            if executable_name in {"source", "."}:
+                return self._deny(mode, "unsupported_source", "source is not supported")
+            matched = self._match_builtin_executable_rules(executable_name, mode)
+            if matched is not None:
+                return matched
+            rendered = shlex.join(normalized)
+            matched = self._match_builtin_text_rules(rendered, mode)
             if matched is not None:
                 return matched
             if executable == "cd":
                 decision = self._evaluate_cd(normalized)
                 if not decision.allowed:
                     return decision
-                commands.append(executable_name)
                 work_dirs += (Path(normalized[-1]),)
                 continue
             if "/" in executable and executable not in self.allowed_executables:
@@ -907,22 +1270,33 @@ class CommandPolicy:
             )
             if semantic is not None:
                 return semantic
+            matched = self._match_custom_rules(rendered, mode)
+            if matched is not None:
+                return matched
             if not self._executable_allowed(executable):
                 return self._deny(
                     mode,
                     "executable_not_allowed",
                     "the requested executable is not in the configured allowlist",
                 )
-            commands.append(executable_name)
+            if preceding_operator == "|" and self._is_pipe_interpreter(
+                self._unwrap_env_executable(normalized)
+            ):
+                return self._deny(
+                    mode,
+                    "interpreter_pipeline",
+                    "pipelines into interpreters are not supported",
+                )
 
-        if has_pipeline and any(command_name in _PIPE_INTERPRETERS for command_name in commands):
-            return self._deny(
-                mode,
-                "interpreter_pipeline",
-                "pipelines into interpreters are not supported",
-            )
-
+        matched = self._match_custom_rules(command, mode)
+        if matched is not None:
+            return matched
         return self._allow(mode)
 
 
-__all__ = ["CommandDecision", "CommandPolicy", "DEFAULT_ALLOWED_EXECUTABLES"]
+__all__ = [
+    "CommandDecision",
+    "CommandPolicy",
+    "DEFAULT_ALLOWED_EXECUTABLES",
+    "is_protected_environment_name",
+]
