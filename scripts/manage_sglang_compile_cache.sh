@@ -1,50 +1,83 @@
 #!/usr/bin/env bash
-# Safely inspect, snapshot, restore, and clear persistent SGLang compile caches.
+# Safely inspect, snapshot, restore, and clear SGLang 1.0+ unified compile caches.
 
 set -Eeuo pipefail
 
 PROGRAM_NAME="$(basename "$0")"
 PROJECT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 source "$PROJECT_ROOT/scripts/_workspace_paths.sh"
-COMPILE_CACHE_BASE="$(expand_home_path "${SGLANG_COMPILE_CACHE_BASE:-$HOME}")"
-FLASHINFER_BASE="$(expand_home_path "${FLASHINFER_WORKSPACE_BASE:-$COMPILE_CACHE_BASE}")"
+
+# Official SGLang 1.0+ unified cache root and its derived third-party sub-caches
+# (matching sglang.srt.environ.third_party_cache_defaults() and envs defaults).
+SGLANG_CACHE_ROOT="$(expand_home_path "${SGLANG_CACHE_DIR:-$HOME/.cache/sglang}")"
+FLASHINFER_BASE="$(expand_home_path "${FLASHINFER_WORKSPACE_BASE:-$SGLANG_CACHE_ROOT}")"
 FLASHINFER_CACHE_ROOT="$FLASHINFER_BASE/.cache/flashinfer"
-SGLANG_CACHE_ROOT="$(expand_home_path "${SGLANG_CACHE_DIR:-$COMPILE_CACHE_BASE/.cache/sglang}")"
-TORCH_EXTENSIONS_ROOT="$(expand_home_path "${TORCH_EXTENSIONS_DIR:-$COMPILE_CACHE_BASE/.cache/torch_extensions}")"
-TRITON_CACHE_ROOT="$(expand_home_path "${TRITON_CACHE_DIR:-$COMPILE_CACHE_BASE/.triton/cache}")"
-CUDA_CACHE_ROOT="$(expand_home_path "${CUDA_CACHE_PATH:-$COMPILE_CACHE_BASE/.nv/ComputeCache}")"
-DEEPGEMM_CACHE_ROOT="$(expand_home_path "${SGLANG_DG_CACHE_DIR:-$COMPILE_CACHE_BASE/.cache/deep_gemm}")"
-SNAPSHOT_ROOT="$(expand_home_path "${SGLANG_CACHE_SNAPSHOT_DIR:-$COMPILE_CACHE_BASE/.local/share/llm-deployment/sglang-cache-snapshots}")"
+SGLANG_AUTOTUNE_ROOT="$SGLANG_CACHE_ROOT/flashinfer/autotune"
+TRITON_CACHE_ROOT="$(expand_home_path "${TRITON_CACHE_DIR:-$SGLANG_CACHE_ROOT/triton}")"
+INDUCTOR_CACHE_ROOT="$(expand_home_path "${TORCHINDUCTOR_CACHE_DIR:-$SGLANG_CACHE_ROOT/inductor}")"
+CUDA_CACHE_ROOT="$(expand_home_path "${CUDA_CACHE_PATH:-$SGLANG_CACHE_ROOT/nv}")"
+DEEPGEMM_CACHE_ROOT="$(expand_home_path "${SGLANG_DG_CACHE_DIR:-$SGLANG_CACHE_ROOT/deep_gemm}")"
+TILELANG_CACHE_ROOT="$(expand_home_path "${TILELANG_CACHE_DIR:-$SGLANG_CACHE_ROOT/tilelang}")"
+HUMMING_CACHE_ROOT="$(expand_home_path "${HUMMING_CACHE_DIR:-$SGLANG_CACHE_ROOT/humming/cache}")"
+CUTE_AOT_CACHE_ROOT="$(expand_home_path "${SGLANG_CUTE_AOT_CACHE_DIR:-$SGLANG_CACHE_ROOT/cute_aot}")"
+TORCH_EXTENSIONS_ROOT="$(expand_home_path "${TORCH_EXTENSIONS_DIR:-$HOME/.cache/torch_extensions}")"
+SNAPSHOT_ROOT="$(expand_home_path "${SGLANG_CACHE_SNAPSHOT_DIR:-$HOME/.local/share/llm-deployment/sglang-cache-snapshots}")"
 QUARANTINE_ROOT="$SNAPSHOT_ROOT/quarantine"
 
-declare -a CACHE_LABELS=(
+declare -a COMPONENT_LABELS=(
+    sglang_root
     flashinfer
-    sglang
-    torch_extensions
+    sglang_autotune
     triton
+    inductor
     cuda_compute
     deep_gemm
+    tilelang
+    humming
+    cute_aot
+    torch_extensions
 )
-declare -a CACHE_PATHS=(
-    "$FLASHINFER_CACHE_ROOT"
+declare -a COMPONENT_PATHS=(
     "$SGLANG_CACHE_ROOT"
-    "$TORCH_EXTENSIONS_ROOT"
+    "$FLASHINFER_CACHE_ROOT"
+    "$SGLANG_AUTOTUNE_ROOT"
     "$TRITON_CACHE_ROOT"
+    "$INDUCTOR_CACHE_ROOT"
     "$CUDA_CACHE_ROOT"
     "$DEEPGEMM_CACHE_ROOT"
+    "$TILELANG_CACHE_ROOT"
+    "$HUMMING_CACHE_ROOT"
+    "$CUTE_AOT_CACHE_ROOT"
+    "$TORCH_EXTENSIONS_ROOT"
+)
+
+declare -a LEGACY_LABELS=(
+    legacy_flashinfer
+    legacy_triton
+    legacy_cuda
+    legacy_deep_gemm
+)
+declare -a LEGACY_PATHS=(
+    "$HOME/.cache/flashinfer"
+    "$HOME/.triton/cache"
+    "$HOME/.nv/ComputeCache"
+    "$HOME/.cache/deep_gemm"
 )
 
 usage() {
     cat <<EOF
 用法: $PROGRAM_NAME <命令> [参数]
 
+基于 SGLang 1.0+ 官方统一缓存目录（SGLANG_CACHE_DIR，默认 ~/.cache/sglang）进行
+检查、校验、固化快照、隔离清理与恢复。
+
 命令:
   status
-      显示所有 SGLang/FlashInfer 编译缓存的位置、大小和最近修改时间。
+      显示官方统一缓存根目录、各编译子缓存以及遗留旧版缓存的位置与大小。
   verify
       校验 autotune JSON、共享库 ELF，并用 ninja -n 检查未完成/失效的构建。
   snapshot [名称]
-      将全部缓存固化到独立快照（zstd 单线程压缩 + SHA-256）。
+      将统一缓存目录及外部覆盖缓存固化到独立快照（zstd 单线程压缩 + SHA-256）。
   list
       列出已完成快照和隔离区。
   restore <名称> --yes
@@ -57,10 +90,10 @@ usage() {
 clear 范围:
   flashinfer-current  当前 FlashInfer 版本的 JIT + SGLang autotune（推荐）
   flashinfer-all      所有 FlashInfer JIT + SGLang autotune 版本
-  all                 全部已管理缓存（FlashInfer/SGLang/Torch/Triton/CUDA/DeepGEMM）
+  all                 全部受管缓存（SGLANG_CACHE_DIR 统一根目录及外部覆盖目录）
 
 环境变量:
-  SGLANG_COMPILE_CACHE_BASE  持久缓存基目录，默认: $HOME
+  SGLANG_CACHE_DIR           SGLang 官方统一缓存根目录，默认: \$HOME/.cache/sglang
   SGLANG_CACHE_SNAPSHOT_DIR  快照目录，默认: $SNAPSHOT_ROOT
   FLASHINFER_VERSION         覆盖自动检测到的当前 FlashInfer 版本
 
@@ -89,7 +122,49 @@ latest_mtime() {
         return
     fi
     find "$path" -type f -printf '%T@ %TY-%Tm-%Td %TH:%TM:%TS\n' 2>/dev/null \
-        | awk '$1 > newest { newest=$1; value=substr($0, index($0, $2)) } END { print value }'
+        | awk '$1 > newest { newest=$1; value=substr($0, index($0, $2)) } END { print (value ? value : "-") }'
+}
+
+is_under_sglang_root() {
+    local candidate="$1"
+    [[ "$candidate" == "$SGLANG_CACHE_ROOT" || "$candidate" == "$SGLANG_CACHE_ROOT"/* ]]
+}
+
+# Build deduplicated archive/clear target list so sub-caches already inside
+# SGLANG_CACHE_ROOT are handled once via SGLANG_CACHE_ROOT rather than duplicated.
+collect_top_level_targets() {
+    TOP_TARGET_LABELS=("sglang_cache")
+    TOP_TARGET_PATHS=("$SGLANG_CACHE_ROOT")
+
+    local i path label existing seen
+    for i in "${!COMPONENT_LABELS[@]}"; do
+        label="${COMPONENT_LABELS[$i]}"
+        path="${COMPONENT_PATHS[$i]}"
+        if is_under_sglang_root "$path"; then
+            continue
+        fi
+        seen=0
+        for existing in "${TOP_TARGET_PATHS[@]}"; do
+            if [[ "$path" == "$existing" || "$path" == "$existing"/* ]]; then
+                seen=1
+                break
+            fi
+        done
+        if (( seen == 0 )); then
+            TOP_TARGET_LABELS+=("$label")
+            TOP_TARGET_PATHS+=("$path")
+        fi
+    done
+}
+
+current_sglang_version() {
+    local python_bin="$PROJECT_ROOT/.sglang/bin/python"
+    if [[ -x "$python_bin" ]]; then
+        "$python_bin" -c \
+            'import importlib.metadata; print(importlib.metadata.version("sglang"))' \
+            2>/dev/null && return
+    fi
+    printf '%s\n' 'unknown'
 }
 
 current_flashinfer_version() {
@@ -141,10 +216,10 @@ validate_managed_path() {
     local path
 
     [[ -n "$candidate" && "$candidate" == /* ]] || fail "缓存路径必须是绝对路径: $candidate"
-    [[ "$candidate" != "/" && "$candidate" != "$HOME" && "$candidate" != "$COMPILE_CACHE_BASE" ]] \
+    [[ "$candidate" != "/" && "$candidate" != "$HOME" && "$candidate" != "$HOME/.cache" ]] \
         || fail "拒绝操作过宽路径: $candidate"
 
-    for path in "${CACHE_PATHS[@]}"; do
+    for path in "${COMPONENT_PATHS[@]}"; do
         if [[ "$candidate" == "$path" || "$candidate" == "$path"/* ]]; then
             allowed=1
             break
@@ -154,21 +229,42 @@ validate_managed_path() {
 }
 
 show_status() {
-    local i path count
+    local i path exists legacy_found=0 active_path is_active
     printf '%-18s %-9s %-10s %-26s %s\n' "CACHE" "EXISTS" "SIZE" "LATEST" "PATH"
-    for i in "${!CACHE_LABELS[@]}"; do
-        path="${CACHE_PATHS[$i]}"
+    for i in "${!COMPONENT_LABELS[@]}"; do
+        path="${COMPONENT_PATHS[$i]}"
         if [[ -e "$path" ]]; then
-            count="yes"
+            exists="yes"
         else
-            count="no"
+            exists="no"
         fi
         printf '%-18s %-9s %-10s %-26s %s\n' \
-            "${CACHE_LABELS[$i]}" "$count" "$(human_size "$path")" \
+            "${COMPONENT_LABELS[$i]}" "$exists" "$(human_size "$path")" \
             "$(latest_mtime "$path")" "$path"
     done
+
+    for i in "${!LEGACY_LABELS[@]}"; do
+        path="${LEGACY_PATHS[$i]}"
+        [[ -e "$path" ]] || continue
+        is_active=0
+        for active_path in "${COMPONENT_PATHS[@]}"; do
+            if [[ "$path" == "$active_path" ]]; then
+                is_active=1
+                break
+            fi
+        done
+        (( is_active == 0 )) || continue
+        if (( legacy_found == 0 )); then
+            echo
+            echo "检测到 SGLang <1.0 遗留缓存目录（未被 SGLang 1.0+ 默认使用，确认新缓存正常后可自行清理）:"
+            legacy_found=1
+        fi
+        printf '  %-18s %-10s %s\n' "${LEGACY_LABELS[$i]}" "$(human_size "$path")" "$path"
+    done
+
     echo
-    echo "FlashInfer 当前版本: $(current_flashinfer_version)"
+    echo "SGLang 当前版本: $(current_sglang_version)"
+    echo "FlashInfer 当前版本: $(current_flashinfer_version 2>/dev/null || echo 'unknown')"
     echo "快照目录: $SNAPSHOT_ROOT"
     echo "当前 shell 编译并发: MAX_JOBS=${MAX_JOBS:-unset}, TRITON_NUM_COMPILE_THREADS=${TRITON_NUM_COMPILE_THREADS:-unset}"
     echo "NVFP4 低内存建议值: MAX_JOBS=1, TRITON_NUM_COMPILE_THREADS=1"
@@ -184,6 +280,7 @@ show_status() {
 
 verify_json_files() {
     local bad=0 json_file
+    [[ -d "$SGLANG_AUTOTUNE_ROOT" ]] || return 0
     while IFS= read -r -d '' json_file; do
         if ! python3 - "$json_file" <<'PY' >/dev/null 2>&1
 import json
@@ -195,28 +292,35 @@ PY
             echo "损坏 JSON: $json_file" >&2
             bad=1
         fi
-    done < <(find "$SGLANG_CACHE_ROOT" -type f -name '*.json' -print0 2>/dev/null)
+    done < <(find "$SGLANG_AUTOTUNE_ROOT" -type f -name '*.json' -print0 2>/dev/null)
     return "$bad"
 }
 
 verify_shared_libraries() {
     local version current_root bad=0 so_file
+    local -a roots=()
     version="$(current_flashinfer_version)"
     current_root="$FLASHINFER_CACHE_ROOT/$version"
+    [[ -d "$current_root" ]] && roots+=("$current_root")
+    [[ -d "$TORCH_EXTENSIONS_ROOT" ]] && roots+=("$TORCH_EXTENSIONS_ROOT")
+    (( ${#roots[@]} > 0 )) || return 0
     while IFS= read -r -d '' so_file; do
         if [[ ! -s "$so_file" ]] || ! readelf -h "$so_file" >/dev/null 2>&1; then
             echo "损坏或不完整共享库: $so_file" >&2
             bad=1
         fi
-    done < <(find "$current_root" "$TORCH_EXTENSIONS_ROOT" \
-        -type f -name '*.so' -print0 2>/dev/null)
+    done < <(find "${roots[@]}" -type f -name '*.so' -print0 2>/dev/null)
     return "$bad"
 }
 
 report_pending_ninja_work() {
     local version current_root build_file build_dir output step_summary pending=0
+    local -a roots=()
     version="$(current_flashinfer_version)"
     current_root="$FLASHINFER_CACHE_ROOT/$version"
+    [[ -d "$current_root" ]] && roots+=("$current_root")
+    [[ -d "$TORCH_EXTENSIONS_ROOT" ]] && roots+=("$TORCH_EXTENSIONS_ROOT")
+    (( ${#roots[@]} > 0 )) || return 0
     while IFS= read -r -d '' build_file; do
         build_dir="$(dirname "$build_file")"
         if ! output="$(ninja -C "$build_dir" -n 2>&1)"; then
@@ -229,8 +333,7 @@ report_pending_ninja_work() {
             echo "待编译/失效构建 ${step_summary:-'(任务数未知)'}: $build_dir"
             pending=1
         fi
-    done < <(find "$current_root" "$TORCH_EXTENSIONS_ROOT" \
-        -type f -name build.ninja -print0 2>/dev/null)
+    done < <(find "${roots[@]}" -type f -name build.ninja -print0 2>/dev/null)
     return "$pending"
 }
 
@@ -290,8 +393,9 @@ extract_archive() {
 
 create_snapshot() {
     local requested_name="${1:-}"
-    local timestamp name temp_dir final_dir extension i path archive filename
+    local timestamp name temp_dir final_dir extension i path label archive filename
     require_idle
+    collect_top_level_targets
     timestamp="$(date +%Y%m%d_%H%M%S)"
     name="${requested_name:-cache_$timestamp}"
     [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || fail "快照名称只能包含字母、数字、点、下划线和短横线"
@@ -304,14 +408,15 @@ create_snapshot() {
     extension="$(snapshot_extension)"
     : >"$temp_dir/paths.tsv"
 
-    for i in "${!CACHE_LABELS[@]}"; do
-        path="${CACHE_PATHS[$i]}"
+    for i in "${!TOP_TARGET_LABELS[@]}"; do
+        label="${TOP_TARGET_LABELS[$i]}"
+        path="${TOP_TARGET_PATHS[$i]}"
         [[ -e "$path" ]] || continue
-        filename="${CACHE_LABELS[$i]}$extension"
+        filename="${label}${extension}"
         archive="$temp_dir/$filename"
-        echo "固化 ${CACHE_LABELS[$i]}: $path"
+        echo "固化 $label: $path"
         create_archive "$path" "$archive"
-        printf '%s\t%s\t%s\n' "${CACHE_LABELS[$i]}" "$path" "$filename" >>"$temp_dir/paths.tsv"
+        printf '%s\t%s\t%s\n' "$label" "$path" "$filename" >>"$temp_dir/paths.tsv"
     done
 
     [[ -s "$temp_dir/paths.tsv" ]] || fail "没有可固化的缓存"
@@ -322,7 +427,9 @@ create_snapshot() {
     {
         echo "created_at=$(date --iso-8601=seconds)"
         echo "host=$(hostname)"
-        echo "flashinfer_version=$(current_flashinfer_version)"
+        echo "sglang_version=$(current_sglang_version)"
+        echo "sglang_cache_dir=$SGLANG_CACHE_ROOT"
+        echo "flashinfer_version=$(current_flashinfer_version 2>/dev/null || echo 'unknown')"
         echo "max_jobs=${MAX_JOBS:-unset}"
         echo "triton_num_compile_threads=${TRITON_NUM_COMPILE_THREADS:-unset}"
     } >"$temp_dir/metadata.txt"
@@ -387,24 +494,25 @@ clear_cache() {
     done
     require_yes "$confirmation"
     require_idle
-    version="$(current_flashinfer_version)"
     timestamp="clear_$(date +%Y%m%d_%H%M%S)_$scope"
     quarantine_dir="$QUARANTINE_ROOT/$timestamp"
 
     case "$scope" in
         flashinfer-current)
+            version="$(current_flashinfer_version)"
             move_to_quarantine "$FLASHINFER_CACHE_ROOT/$version" "flashinfer-$version" "$quarantine_dir"
-            move_to_quarantine "$SGLANG_CACHE_ROOT/flashinfer/autotune/$version" \
+            move_to_quarantine "$SGLANG_AUTOTUNE_ROOT/$version" \
                 "sglang-autotune-$version" "$quarantine_dir"
             ;;
         flashinfer-all)
             move_to_quarantine "$FLASHINFER_CACHE_ROOT" "flashinfer" "$quarantine_dir"
-            move_to_quarantine "$SGLANG_CACHE_ROOT/flashinfer/autotune" \
+            move_to_quarantine "$SGLANG_AUTOTUNE_ROOT" \
                 "sglang-flashinfer-autotune" "$quarantine_dir"
             ;;
         all)
-            for i in "${!CACHE_LABELS[@]}"; do
-                move_to_quarantine "${CACHE_PATHS[$i]}" "${CACHE_LABELS[$i]}" "$quarantine_dir"
+            collect_top_level_targets
+            for i in "${!TOP_TARGET_LABELS[@]}"; do
+                move_to_quarantine "${TOP_TARGET_PATHS[$i]}" "${TOP_TARGET_LABELS[$i]}" "$quarantine_dir"
             done
             ;;
         *) fail "无效 scope: ${scope:-<空>}" ;;

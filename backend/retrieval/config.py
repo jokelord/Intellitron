@@ -69,6 +69,8 @@ class RetrievalConfig:
     fusion_rank_constant: int = 1
     min_lexical_coverage: float = .25
     ranking_mode: str = 'hybrid'
+    include_source_paths: bool = False
+    clear_historical_memories: bool = False
 
     def __post_init__(self):
         mode = self.ranking_mode

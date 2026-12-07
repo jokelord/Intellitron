@@ -129,10 +129,12 @@ class TokenCounter:
     def _try_load_tokenizer(self, model_path: str) -> None:
         try:
             from transformers import AutoTokenizer
+            from ..utils.terminal_progress import transformers_progress_hook
 
-            self._tokenizer = AutoTokenizer.from_pretrained(
-                os.path.expanduser(model_path), trust_remote_code=True
-            )
+            with transformers_progress_hook(scope='分词器', logger=logger):
+                self._tokenizer = AutoTokenizer.from_pretrained(
+                    os.path.expanduser(model_path), trust_remote_code=True
+                )
             self._model_path = model_path
             self._use_real_tokenizer = True
             logger.info(

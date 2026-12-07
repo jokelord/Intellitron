@@ -62,15 +62,22 @@ def chunk(label):
     return label + '|' + 'x' * 12
 
 
-async def memory_service(tmp_path, scores, *, distance=None, top_k=6, max_chars=6000, notes=None):
+async def memory_service(tmp_path, scores, *, distance=None, top_k=6, max_chars=6000, notes=None,
+                         include_source_paths=None):
     root = tmp_path / 'notes'
     root.mkdir()
     for name, labels in (notes or {'private.md': [f'A{x:02}' for x in range(36)]}).items():
-        (root / name).write_text(''.join(chunk(label) for label in labels))
+        target = root / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(''.join(chunk(label) for label in labels))
     config = LocalMemoryConfig(source_dir='notes', state_dir='index')
+    retrieval_updates = {'top_k': top_k, 'candidate_k': 64, 'max_injected_chars': max_chars, 'timeout_ms': 5000}
+    if distance is not None:
+        retrieval_updates['adjacent_distance'] = distance
+    if include_source_paths is not None:
+        retrieval_updates['include_source_paths'] = include_source_paths
     config = replace(config, chunking=replace(config.chunking, max_chars=16, overlap_chars=0, max_tokens=64),
-        retrieval=replace(config.retrieval, **({'adjacent_distance': distance} if distance is not None else {}), top_k=top_k,
-            candidate_k=64, max_injected_chars=max_chars, timeout_ms=5000))
+        retrieval=replace(config.retrieval, **retrieval_updates))
     service = LocalMemoryService(config, project_root=tmp_path, encoder=ScoredEncoder(scores))
     await service.start()
     await service._startup_task
@@ -93,8 +100,10 @@ def test_radius_two_unions_adjacent_seeds_in_source_order_without_low_score_filt
             assert result.model_user_content.count(chunk('A08')) == 1
             assert 'private.md' not in result.model_user_content
             lines = result.model_user_content.splitlines()
+            assert any(line.startswith('[Local memory reference:') for line in lines)
+            assert lines[-1] == '[End of local memory reference]'
             starts = [json.loads(lines[i + 1])['text'][:3] for i, line in enumerate(lines)
-                      if line == '[原文片段不连续]']
+                      if line == '[Non-adjacent excerpt]']
             assert starts == ['A06', 'A16', 'A31']
             payloads = [json.loads(line) for line in lines if line.startswith('{')]
             assert all(set(payload) == {'text'} for payload in payloads)
@@ -126,8 +135,8 @@ def test_neighbors_do_not_cross_files_and_groups_follow_seed_rank(tmp_path):
             result = await service.prepare_user_turn('question', enabled=True, context_validator=lambda _: True)
             assert labels(result) == ['B00','B01','A02','A03']
             lines = result.model_user_content.splitlines()
-            assert lines.count('[原文片段不连续]') == 1
-            boundary = lines.index('[原文片段不连续]')
+            assert lines.count('[Non-adjacent excerpt]') == 1
+            boundary = lines.index('[Non-adjacent excerpt]')
             assert json.loads(lines[boundary - 1])['text'] == chunk('B01')
             assert json.loads(lines[boundary + 1])['text'] == chunk('A02')
         finally:
@@ -157,13 +166,13 @@ def test_context_budget_retries_complete_smaller_radii_before_dropping_seeds(tmp
 @pytest.mark.parametrize('budget', ['tail', 'candidate'])
 def test_character_budget_retries_radius_one_without_cutting_arbitrary_neighbors(tmp_path, budget):
     async def scenario():
-        service = await memory_service(tmp_path, {'A02': .99}, max_chars=180 if budget == 'tail' else 6000,
+        service = await memory_service(tmp_path, {'A02': .99}, max_chars=385 if budget == 'tail' else 6000,
             notes={'a.md': ['A00','A01','A02','A03','A04']})
         try:
             result = await service.prepare_user_turn('question', enabled=True, context_validator=lambda _: True,
-                context_budget_chars=180 if budget == 'candidate' else None)
+                context_budget_chars=385 if budget == 'candidate' else None)
             assert labels(result) == ['A01','A02','A03']
-            assert len(result.model_user_content) - (len('question') if budget == 'tail' else 0) <= 180
+            assert len(result.model_user_content) - (len('question') if budget == 'tail' else 0) <= 385
         finally:
             await service.shutdown()
     asyncio.run(scenario())
@@ -200,11 +209,11 @@ def test_zero_radius_seed_fallback_counts_discontinuities_against_context_budget
                 context_validator=lambda candidate: sum(line.startswith('{') for line in candidate.splitlines()) <= len(selected))
             assert labels(seed_only) == selected
             budget = len('\n'.join(line for line in seed_only.model_user_content.splitlines()
-                                   if line != '[原文片段不连续]'))
+                                   if line != '[Non-adjacent excerpt]'))
 
             bounded = await service.prepare_user_turn('question', enabled=True,
                 context_budget_chars=budget, context_validator=lambda _: True)
-            assert labels(bounded) == selected[:7]
+            assert labels(bounded) == selected[:5]
             assert len(bounded.model_user_content) <= budget
         finally:
             await service.shutdown()
@@ -296,7 +305,164 @@ def test_equal_score_seeds_use_ordinal_order_even_on_same_line(tmp_path):
         try:
             result = await service.prepare_user_turn('question', enabled=True, context_validator=lambda _: True)
             assert labels(result) == ['A00','A01']
-            assert '[原文片段不连续]' not in result.model_user_content
+            assert '[Non-adjacent excerpt]' not in result.model_user_content
         finally:
             await service.shutdown()
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(('yaml_snippet', 'expected'), [
+    ('adjacent_distance: 2', False),
+    ('include_source_paths: true', True),
+    ('include_source_paths: false', False),
+])
+def test_include_source_paths_yaml_switch(tmp_path, yaml_snippet, expected):
+    path = tmp_path / 'config.yaml'
+    path.write_text(f'local_memory:\n  retrieval:\n    {yaml_snippet}\n')
+    config = load_local_memory_config(path, tmp_path)
+    assert config.retrieval.include_source_paths is expected
+
+
+@pytest.mark.parametrize('value', ['"true"', '1', '0', 'null'])
+def test_include_source_paths_rejects_non_boolean(tmp_path, value):
+    path = tmp_path / 'config.yaml'
+    path.write_text(f'local_memory:\n  retrieval:\n    include_source_paths: {value}\n')
+    with pytest.raises(ValueError, match='include_source_paths'):
+        load_local_memory_config(path, tmp_path)
+
+
+@pytest.mark.parametrize(('yaml_snippet', 'expected'), [
+    ('adjacent_distance: 2', False),
+    ('clear_historical_memories: true', True),
+    ('clear_historical_memories: false', False),
+])
+def test_clear_historical_memories_yaml_switch(tmp_path, yaml_snippet, expected):
+    path = tmp_path / 'config.yaml'
+    path.write_text(f'local_memory:\n  retrieval:\n    {yaml_snippet}\n')
+    config = load_local_memory_config(path, tmp_path)
+    assert config.retrieval.clear_historical_memories is expected
+
+
+@pytest.mark.parametrize('value', ['"true"', '1', '0', 'null'])
+def test_clear_historical_memories_rejects_non_boolean(tmp_path, value):
+    path = tmp_path / 'config.yaml'
+    path.write_text(f'local_memory:\n  retrieval:\n    clear_historical_memories: {value}\n')
+    with pytest.raises(ValueError, match='clear_historical_memories'):
+        load_local_memory_config(path, tmp_path)
+
+
+def _extract_prose_paths(model_user_content: str) -> list[str]:
+    header_line = next(line for line in model_user_content.splitlines() if line.startswith('[Local memory reference:'))
+    marker = 'Original source file paths: '
+    assert marker in header_line
+    return json.loads(header_line.split(marker, 1)[1][:-1])
+
+
+def test_include_source_paths_appends_unique_paths_in_seed_order_and_supports_grep(tmp_path, monkeypatch):
+    from backend.tools.search_ops import grep_search
+
+    async def scenario():
+        notes = {
+            'sub/a.md': [f'A{x:02}' for x in range(12)],
+            'b.md': [f'B{x:02}' for x in range(12)],
+        }
+        service = await memory_service(
+            tmp_path,
+            {'B05': .99, 'A02': .95, 'A09': .90},
+            distance=2,
+            top_k=3,
+            notes=notes,
+            include_source_paths=True,
+        )
+        try:
+            assert service.status_snapshot()['applied']['include_source_paths'] is True
+            result = await service.prepare_user_turn('question', enabled=True, context_validator=lambda _: True)
+            assert result.status == 'matched'
+            path_b = str((tmp_path / 'notes/b.md').resolve())
+            path_a = str((tmp_path / 'notes/sub/a.md').resolve())
+            assert _extract_prose_paths(result.model_user_content) == [path_b, path_a]
+            lines = result.model_user_content.splitlines()
+            payloads = [json.loads(line) for line in lines if line.startswith('{')]
+            assert all(set(payload) == {'text'} for payload in payloads)
+
+            # Verify the emitted path works directly with the Agent grep_search tool.
+            fake_cfg = type('Cfg', (), {'agent': type('AgentCfg', (), {'search_whitelist_paths': [str(tmp_path)]})()})()
+            monkeypatch.setattr('backend.tools.search_ops.get_config', lambda: fake_cfg)
+            grepped = grep_search('A09', path=path_a, output_mode='content')
+            assert 'A09|' in grepped
+        finally:
+            await service.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_include_source_paths_deduplicates_same_file_and_drops_budget_excluded_seed(tmp_path):
+    async def scenario():
+        notes = {
+            'same.md': [f'A{x:02}' for x in range(20)],
+            'dropped.md': [f'B{x:02}' for x in range(6)],
+        }
+        service = await memory_service(
+            tmp_path,
+            {'A02': .99, 'A15': .95, 'B02': .90},
+            distance=2,
+            top_k=3,
+            notes=notes,
+            include_source_paths=True,
+        )
+        try:
+            same_result = await service.prepare_user_turn(
+                'question',
+                enabled=True,
+                context_validator=lambda text: 'B02|' not in text,
+            )
+            assert '[Non-adjacent excerpt]' in same_result.model_user_content
+            path_same = str((tmp_path / 'notes/same.md').resolve())
+            path_dropped = str((tmp_path / 'notes/dropped.md').resolve())
+            assert _extract_prose_paths(same_result.model_user_content) == [path_same]
+            assert path_dropped not in same_result.model_user_content
+        finally:
+            await service.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_toggling_include_source_paths_reuses_index_without_reencoding(tmp_path):
+    async def scenario():
+        notes_dir = tmp_path / 'notes'
+        notes_dir.mkdir()
+        (notes_dir / 'a.md').write_text(chunk('A00'))
+        encoder = ScoredEncoder({'A00': .99})
+        encode_calls = []
+        original_encode_docs = encoder.encode_documents
+
+        def tracked_encode_docs(texts):
+            encode_calls.append(list(texts))
+            return original_encode_docs(texts)
+
+        encoder.encode_documents = tracked_encode_docs
+
+        base = LocalMemoryConfig(source_dir='notes', state_dir='index')
+        first_cfg = replace(base, retrieval=replace(base.retrieval, include_source_paths=False))
+        first = LocalMemoryService(first_cfg, project_root=tmp_path, encoder=encoder)
+        await first.start()
+        try:
+            await first._startup_task
+            res_off = await first.prepare_user_turn('question', enabled=True, context_validator=lambda _: True)
+            assert 'notes/a.md' not in res_off.model_user_content
+            assert len(encode_calls) == 1
+        finally:
+            await first.shutdown()
+
+        second_cfg = replace(base, retrieval=replace(base.retrieval, include_source_paths=True))
+        second = LocalMemoryService(second_cfg, project_root=tmp_path, encoder=encoder)
+        await second.start()
+        try:
+            await second._startup_task
+            assert len(encode_calls) == 1
+            res_on = await second.prepare_user_turn('question', enabled=True, context_validator=lambda _: True)
+            assert _extract_prose_paths(res_on.model_user_content) == [str((notes_dir / 'a.md').resolve())]
+        finally:
+            await second.shutdown()
+
     asyncio.run(scenario())

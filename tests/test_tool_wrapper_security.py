@@ -180,7 +180,7 @@ def test_model_supplied_session_id_is_rejected_and_not_in_schema(tmp_path):
 
     assert "session_id" not in tool.inputs
     result = tool.forward(command="printf ok", session_id="attacker-session")
-    assert "[session_identity_override]" in result
+    assert "[internal_argument_override]" in result
 
 
 def test_image_loader_uses_capability_image_roots_and_session_identity(tmp_path):

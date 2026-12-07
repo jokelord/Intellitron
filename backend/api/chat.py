@@ -43,7 +43,7 @@ from ..compact.orchestrator import CompactOrchestrator
 from ..compact.prompt_plan import build_reliable_source_with_compact_system
 from ..compact.types import CompactRequest, CompactEvent, CompactEventKind
 from ..utils.logger import DebugLogger, get_logger
-from .chat_session_store import ChatSessionRecord, ChatSessionStore, chat_session_registry
+from .chat_session_store import ChatSessionRecord, ChatSessionStore, chat_content_text, chat_session_registry
 from .chat_local_memory import ChatMemoryTurn, ChatMemoryAborted
 from ..request_lifecycle import (
     RequestLifecycleCapacityError,
@@ -922,6 +922,25 @@ async def create_chat_completion(request: ChatCompletionRequest, raw_request: Re
         if registry is not None and lifecycle_token is not None:
             registry.abandon(lifecycle_token)
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    memory_service = getattr(raw_request.app.state, "local_memory_service", None)
+    can_retrieve_local_memory = (
+        not _ordinary_chat_history(request) or request.chat_history_start_ref is not None
+    )
+    raw_user_content = deepcopy(request.messages[-1].content) if request.messages else ""
+    clear_historical_memories = bool(
+        request.enable_local_memory
+        and can_retrieve_local_memory
+        and request.messages
+        and request.messages[-1].role == "user"
+        and chat_content_text(raw_user_content).strip()
+        and memory_service is not None
+        and getattr(getattr(memory_service, "config", None), "enabled", True)
+        and getattr(
+            getattr(getattr(memory_service, "config", None), "retrieval", None),
+            "clear_historical_memories",
+            False,
+        )
+    )
     if existing_chat is not None:
         try:
             canonical_messages, bootstrap_updates = existing_chat.resolve_chat_bootstrap(
@@ -929,7 +948,10 @@ async def create_chat_completion(request: ChatCompletionRequest, raw_request: Re
                 allow_image_omission=request.vision_automation is not None)
             retiring_bootstrap = existing_chat.bootstrap_retirements(canonical_messages)
             canonical_messages, history_updates, retiring = existing_chat.resolve_local_memory_history(
-                canonical_messages, allow_image_omission=request.vision_automation is not None)
+                canonical_messages,
+                allow_image_omission=request.vision_automation is not None,
+                clear_historical_memories=clear_historical_memories,
+            )
             final_messages = _prepare_chat_messages_for_llm(messages, canonical_messages)
         except ValueError as exc:
             if registry is not None and lifecycle_token is not None:
@@ -946,13 +968,13 @@ async def create_chat_completion(request: ChatCompletionRequest, raw_request: Re
     if (request.chat_history_start_ref and ":bootstrap:" in request.chat_history_start_ref
             and not (existing_chat and request.chat_history_start_ref in existing_chat.local_memory_bootstrap_snapshot())):
         initial_bootstrap_updates = {request.chat_history_start_ref: deepcopy(request.messages[:-1])}
-    memory_turn = ChatMemoryTurn(service=getattr(raw_request.app.state, "local_memory_service", None),
+    memory_turn = ChatMemoryTurn(service=memory_service,
         enabled=request.enable_local_memory, request_id=req_id,
-        raw_content=deepcopy(request.messages[-1].content) if request.messages else "",
+        raw_content=raw_user_content,
         record=existing_chat, updates=history_updates, retiring=retiring,
         history_start_ref=request.chat_history_start_ref, bootstrap_updates=bootstrap_updates,
         initial_bootstrap_updates=initial_bootstrap_updates, retiring_bootstrap=retiring_bootstrap,
-        can_retrieve=not _ordinary_chat_history(request) or request.chat_history_start_ref is not None)
+        can_retrieve=can_retrieve_local_memory)
 
     # 处理流式请求
     if request.stream:

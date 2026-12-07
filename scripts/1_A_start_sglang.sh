@@ -208,17 +208,12 @@ export PYTORCH_ALLOC_CONF=
 # 延迟加载 CUDA 模块，减少驻留内存
 export CUDA_MODULE_LOADING=
 # export CUDA_MODULE_LOADING=LAZY
-# 将各编译缓存显式固定在持久化 home 下，避免临时目录或不同启动入口造成缓存漂移。
-# 可在启动前用 SGLANG_COMPILE_CACHE_BASE 覆盖，但切换路径会造成一次 cache miss。
-SGLANG_COMPILE_CACHE_BASE="$(expand_home_path "${SGLANG_COMPILE_CACHE_BASE:-$HOME}")"
-export FLASHINFER_WORKSPACE_BASE="$(expand_home_path "${FLASHINFER_WORKSPACE_BASE:-$SGLANG_COMPILE_CACHE_BASE}")"
-export SGLANG_CACHE_DIR="$(expand_home_path "${SGLANG_CACHE_DIR:-$SGLANG_COMPILE_CACHE_BASE/.cache/sglang}")"
-export TORCH_EXTENSIONS_DIR="$(expand_home_path "${TORCH_EXTENSIONS_DIR:-$SGLANG_COMPILE_CACHE_BASE/.cache/torch_extensions}")"
-export TRITON_CACHE_DIR="$(expand_home_path "${TRITON_CACHE_DIR:-$SGLANG_COMPILE_CACHE_BASE/.triton/cache}")"
-export CUDA_CACHE_PATH="$(expand_home_path "${CUDA_CACHE_PATH:-$SGLANG_COMPILE_CACHE_BASE/.nv/ComputeCache}")"
-export SGLANG_DG_CACHE_DIR="$(expand_home_path "${SGLANG_DG_CACHE_DIR:-$SGLANG_COMPILE_CACHE_BASE/.cache/deep_gemm}")"
-mkdir -p "$SGLANG_CACHE_DIR" "$TORCH_EXTENSIONS_DIR" "$TRITON_CACHE_DIR" \
-    "$CUDA_CACHE_PATH" "$SGLANG_DG_CACHE_DIR"
+# SGLang 1.0.0+ 原生通过 SGLANG_CACHE_DIR 统一收敛 Triton / FlashInfer / TorchInductor /
+# CUDA ComputeCache / DeepGEMM / TileLang / Humming / CuTe AOT 编译缓存（详见 sglang.srt.environ）。
+# 此处仅固定官方入口变量 SGLANG_CACHE_DIR，不再手动覆写各子库缓存变量；
+# 如确需单库覆盖，可在启动前显式传入对应环境变量（SGLang 内部使用 setdefault 保留外部覆盖）。
+export SGLANG_CACHE_DIR="$(expand_home_path "${SGLANG_CACHE_DIR:-$HOME/.cache/sglang}")"
+mkdir -p "$SGLANG_CACHE_DIR"
 
 # PyTorch C++/CUDA extension 使用 Ninja；不限制时默认 CPU 数 + 2 个 worker，
 # 每个 nvcc/cicc 在 Jetson UMA 上都可能占用 1GB 以上内存。
@@ -229,11 +224,15 @@ mkdir -p "$SGLANG_CACHE_DIR" "$TORCH_EXTENSIONS_DIR" "$TRITON_CACHE_DIR" \
 [ -n "$COMPILE_MAX_JOBS" ] && export MAX_JOBS="$COMPILE_MAX_JOBS"
 [ -n "$TRITON_COMPILE_THREADS" ] && export TRITON_NUM_COMPILE_THREADS="$TRITON_COMPILE_THREADS"
 
-echo "🧱 编译缓存与并发:"
-echo "   FlashInfer: $FLASHINFER_WORKSPACE_BASE/.cache/flashinfer"
-echo "   SGLang:    $SGLANG_CACHE_DIR"
-echo "   MAX_JOBS:  ${MAX_JOBS:-library default}"
-echo "   Triton:    ${TRITON_NUM_COMPILE_THREADS:-library default} compile thread(s)"
+echo "🧱 编译缓存与并发 (SGLang 1.0 官方统一缓存):"
+echo "   SGLANG_CACHE_DIR: $SGLANG_CACHE_DIR"
+echo "   FlashInfer: ${FLASHINFER_WORKSPACE_BASE:-$SGLANG_CACHE_DIR}/.cache/flashinfer"
+echo "   Triton:     ${TRITON_CACHE_DIR:-$SGLANG_CACHE_DIR/triton}"
+echo "   Inductor:   ${TORCHINDUCTOR_CACHE_DIR:-$SGLANG_CACHE_DIR/inductor}"
+echo "   CUDA:       ${CUDA_CACHE_PATH:-$SGLANG_CACHE_DIR/nv}"
+echo "   DeepGEMM:   ${SGLANG_DG_CACHE_DIR:-$SGLANG_CACHE_DIR/deep_gemm}"
+echo "   MAX_JOBS:   ${MAX_JOBS:-library default}"
+echo "   Triton thr: ${TRITON_NUM_COMPILE_THREADS:-library default} compile thread(s)"
 echo ""
 
 
@@ -260,7 +259,7 @@ ARGS=(python3 -m sglang.launch_server
 [ -n "$MAMBA_SSM_DTYPE" ] && ARGS+=(--mamba-ssm-dtype "$MAMBA_SSM_DTYPE")
 [ -n "$FP8_GEMM_BACKEND" ] && ARGS+=(--fp8-gemm-backend "$FP8_GEMM_BACKEND")
 [ -n "$FP4_GEMM_BACKEND" ] && ARGS+=(--fp4-gemm-backend "$FP4_GEMM_BACKEND")
-[ "$DISABLE_CUDA_GRAPH" = "true" ] && ARGS+=(--disable-cuda-graph)
+[ "$DISABLE_CUDA_GRAPH" = "true" ] && ARGS+=(--disable-decode-cuda-graph --disable-prefill-cuda-graph)
 [ -n "$REASONING_PARSER" ] && ARGS+=(--reasoning-parser "$REASONING_PARSER")
 [ -n "$CHAT_TEMPLATE" ] && ARGS+=(--chat-template "$CHAT_TEMPLATE")
 [ -n "$TOOL_CALL_PARSER" ] && ARGS+=(--tool-call-parser "$TOOL_CALL_PARSER")
@@ -279,7 +278,7 @@ ARGS=(python3 -m sglang.launch_server
 [ -n "$MOE_RUNNER_BACKEND" ] && ARGS+=(--moe-runner-backend "$MOE_RUNNER_BACKEND")
 [ -n "$SCHEDULE_POLICY" ] && ARGS+=(--schedule-policy "$SCHEDULE_POLICY")
 [ "$ENABLE_CACHE_REPORT" = "true" ] && ARGS+=(--enable-cache-report)
-[ -n "$CUDA_GRAPH_MAX_BS" ] && ARGS+=(--cuda-graph-max-bs "$CUDA_GRAPH_MAX_BS")
+[ -n "$CUDA_GRAPH_MAX_BS" ] && ARGS+=(--cuda-graph-max-bs-decode "$CUDA_GRAPH_MAX_BS")
 [ -n "$MAX_MAMBA_CACHE_SIZE" ] && ARGS+=(--max-mamba-cache-size "$MAX_MAMBA_CACHE_SIZE")
 [ "$SKIP_SERVER_WARMUP" = "true" ] && ARGS+=(--skip-server-warmup)
 # --dtype：设置计算数据类型，float16 可使 visual encoder prefill 更快（相比默认 bfloat16 降低 TTFT 20-40%）

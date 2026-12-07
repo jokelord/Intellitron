@@ -44,6 +44,13 @@ def _launch_with_argv_recorder(
         "    'external_model_package': os.environ.get('SGLANG_EXTERNAL_MODEL_PACKAGE'),\n"
         "    'pythonpath': os.environ.get('PYTHONPATH', '').split(os.pathsep),\n"
         "    'uniform_q_len_compat': os.environ.get('LLM_DEPLOYMENT_FLASHINFER_PREFILL_UNIFORM_Q_LEN_COMPAT'),\n"
+        "    'sglang_cache_dir': os.environ.get('SGLANG_CACHE_DIR'),\n"
+        "    'third_party_cache_overrides': {\n"
+        "        k: os.environ.get(k) for k in (\n"
+        "            'FLASHINFER_WORKSPACE_BASE', 'TORCH_EXTENSIONS_DIR',\n"
+        "            'TRITON_CACHE_DIR', 'CUDA_CACHE_PATH', 'SGLANG_DG_CACHE_DIR',\n"
+        "        )\n"
+        "    },\n"
         "}))\n"
     )
     argv_file = tmp_path / "argv.json"
@@ -55,11 +62,11 @@ def _launch_with_argv_recorder(
         PATH=f"{Path(sys.executable).parent}:{env.get('PATH', '')}",
         PYTHONPATH=os.pathsep.join((str(tmp_path),str(PROJECT_ROOT))),
         SGLANG_TEST_ARGV=str(argv_file),
-        SGLANG_COMPILE_CACHE_BASE=str(tmp_path / "cache"),
+        SGLANG_CACHE_DIR=str(tmp_path / "cache/sglang"),
         LLM_DEPLOYMENT_FLASHINFER_PREFILL_UNIFORM_Q_LEN_COMPAT="1",
     )
     for name in (
-        "FLASHINFER_WORKSPACE_BASE", "SGLANG_CACHE_DIR", "TORCH_EXTENSIONS_DIR",
+        "FLASHINFER_WORKSPACE_BASE", "TORCH_EXTENSIONS_DIR",
         "TRITON_CACHE_DIR", "CUDA_CACHE_PATH", "SGLANG_DG_CACHE_DIR",
     ):
         env.pop(name, None)
@@ -150,3 +157,16 @@ def test_launcher_expands_model_and_draft_paths_for_runtime_user(tmp_path: Path,
     assert argv[argv.index("--speculative-draft-model-path") + 1] == str(home / "models/draft")
     assert argv[argv.index("--speculative-algorithm") + 1] == "EAGLE"
     assert argv[argv.index("--chat-template") + 1] == str(home / "chat.jinja")
+
+
+def test_launcher_delegates_third_party_caches_to_sglang_and_uses_v1_cuda_graph_flags(tmp_path: Path):
+    payload = _launch_with_argv_recorder(
+        tmp_path, {"disable_cuda_graph": True, "cuda_graph_max_bs": 4}
+    )
+    assert payload["sglang_cache_dir"] == str(tmp_path / "cache/sglang")
+    assert all(v is None for v in payload["third_party_cache_overrides"].values())
+    assert "--disable-cuda-graph" not in payload["argv"]
+    assert "--disable-decode-cuda-graph" in payload["argv"]
+    assert "--disable-prefill-cuda-graph" in payload["argv"]
+    assert "--cuda-graph-max-bs" not in payload["argv"]
+    assert payload["argv"][payload["argv"].index("--cuda-graph-max-bs-decode") + 1] == "4"

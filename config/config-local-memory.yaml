@@ -65,6 +65,10 @@ local_memory:
     top_k: 20
     # 每个种子在同文件同版本中前后扩展的块数；非负整数，0 仅使用种子。
     adjacent_distance: 2
+    # 是否在注入用户消息尾部的本地记忆说明文字中附上匹配片段的唯一原始文件路径（便于本地 Agent 按需 grep 原文）。
+    include_source_paths: true
+    # 是否在每轮提取本轮记忆时清除上下文中历史轮次已注入的记忆；默认 false 以保持 context prefix cache 稳定。
+    clear_historical_memories: true
     # 完整引用尾部字符上限；不足先逐级缩小统一扩展距离，再移除最弱种子。
     max_injected_chars: 12000
     # 检索等待预算（毫秒），包含排队、编码、来源核验与组装。

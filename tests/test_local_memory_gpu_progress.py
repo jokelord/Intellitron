@@ -18,6 +18,8 @@ def test_deployed_local_memory_prefers_cuda():
     root = Path(__file__).resolve().parents[1]
     config = load_local_memory_config(root / 'config/config-local-memory.yaml', root)
     assert (config.embedding.device, config.embedding.dtype, config.embedding.batch_size) == ('cuda', 'auto', 128)
+    assert config.retrieval.include_source_paths is True
+    assert config.retrieval.clear_historical_memories is False
 
 
 def test_cuda_oom_retries_in_order_with_smaller_batches():

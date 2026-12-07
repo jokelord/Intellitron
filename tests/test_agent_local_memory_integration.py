@@ -797,3 +797,184 @@ async def test_new_text_only_memory_does_not_rewrite_accepted_source_bearing_his
     await runner.run_sync(session.session_id, RAW, enable_local_memory=True)
     tasks = [step.task for step in session.agent.memory.steps if isinstance(step, TaskStep)]
     assert tasks == [old_task, ENRICHED]
+
+
+def _messages_text(messages) -> str:
+    parts = []
+    for message in messages:
+        content = getattr(message, "content", None)
+        if content is None and isinstance(message, dict):
+            content = message.get("content")
+        if isinstance(content, str):
+            parts.append(content)
+        elif isinstance(content, list):
+            for item in content:
+                if isinstance(item, dict) and isinstance(item.get("text"), str):
+                    parts.append(item["text"])
+    return "\n".join(parts)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("profile", ["basic_agent", "coordinator_1"])
+@pytest.mark.parametrize("protocol", ["legacy_text", "qwen35-native"])
+async def test_clear_historical_memories_clears_prior_agent_turns_on_new_retrieval(stream, profile, protocol):
+    runner, service = make_runner(profile, protocol)
+    captured = []
+    suffixes = {
+        "First task.": '\n\n[Local memory reference]\n{"text":"mem-one"}\n[End of local memory reference]',
+        "Second task.": '\n\n[Local memory reference]\n{"text":"mem-two"}\n[End of local memory reference]',
+        "Third task.": "",
+    }
+
+    async def prepare(raw, *, enabled, **kwargs):
+        suffix = suffixes.get(raw, "") if enabled else ""
+        if enabled and suffix:
+            return SimpleNamespace(
+                raw_user_text=raw,
+                model_user_content=raw + suffix,
+                status="matched",
+                sources=(MemorySource("notes.md", 1, 2),),
+                memory_texts=(f"chunk-{raw}",),
+            )
+        return SimpleNamespace(
+            raw_user_text=raw,
+            model_user_content=raw,
+            status="no_match" if enabled else "disabled",
+            sources=(),
+            memory_texts=(),
+        )
+
+    runner.local_memory_service.config = SimpleNamespace(
+        enabled=True,
+        retrieval=SimpleNamespace(clear_historical_memories=True),
+    )
+    runner.local_memory_service.prepare_user_turn = prepare
+
+    def chat(**kwargs):
+        captured.append(deepcopy(kwargs["messages"]))
+        if kwargs.get("stream"):
+            return iter([{"content": "Saved answer."}])
+        return GenerationResult(text="Saved answer.")
+
+    service.chat.side_effect = chat
+    sid = str(uuid4())
+
+    async def run_turn(text, *, enable_local_memory=True):
+        if stream:
+            _ = [e async for e in runner.run_stream(sid, text, enable_local_memory=enable_local_memory)]
+        else:
+            await runner.run_sync(sid, text, enable_local_memory=enable_local_memory)
+        session = runner.sessions.get(sid)
+        await asyncio.wait_for(
+            asyncio.to_thread(session.wait_for_run_scopes, session.capture_active_run_scopes()),
+            2,
+        )
+        return session
+
+    session = await run_turn("First task.", enable_local_memory=True)
+    assert any("mem-one" in step.task for step in session.agent.memory.steps if isinstance(step, TaskStep))
+    session.last_compactable_llm_messages = [{"role": "user", "content": "stale-mem-one"}]
+
+    calls_before_t2 = len(captured)
+    await run_turn("Second task.", enable_local_memory=True)
+    t2_prompt = "\n".join(_messages_text(msgs) for msgs in captured[calls_before_t2:])
+    assert "First task." in t2_prompt
+    assert "mem-one" not in t2_prompt
+    assert "Second task." in t2_prompt
+    assert "mem-two" in t2_prompt
+    tasks = [step.task for step in session.agent.memory.steps if isinstance(step, TaskStep)]
+    assert all("mem-one" not in task for task in tasks)
+    assert any("mem-two" in task for task in tasks)
+    assert session.last_compactable_llm_messages is None or "stale-mem-one" not in str(session.last_compactable_llm_messages)
+    retrieved_events = [e for e in session.timeline_events if e.get("kind") == "local_memory_retrieved"]
+    assert len(retrieved_events) == 2
+    boundaries = session.behavior_records.get("prefix_boundaries") or []
+    assert any(item.get("reason") == "local_memory_historical_omission" for item in boundaries)
+
+    calls_before_t3 = len(captured)
+    await run_turn("Third task.", enable_local_memory=True)
+    t3_prompt = "\n".join(_messages_text(msgs) for msgs in captured[calls_before_t3:])
+    assert "Second task." in t3_prompt
+    assert "mem-two" not in t3_prompt
+    assert "Third task." in t3_prompt
+    tasks_after_t3 = [step.task for step in session.agent.memory.steps if isinstance(step, TaskStep)]
+    assert all("mem-two" not in task for task in tasks_after_t3)
+    assert len([e for e in session.timeline_events if e.get("kind") == "local_memory_retrieved"]) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("clear_flag,turn2_enabled,expect_turn1_kept", [
+    (False, True, True),
+    (True, False, True),
+])
+async def test_clear_historical_memories_preserves_history_when_disabled_or_turn_off(
+    clear_flag, turn2_enabled, expect_turn1_kept
+):
+    runner, _ = make_runner("basic_agent", "qwen35-native")
+    runner.local_memory_service.config = SimpleNamespace(
+        enabled=True,
+        retrieval=SimpleNamespace(clear_historical_memories=clear_flag),
+    )
+    sid = str(uuid4())
+    await runner.run_sync(sid, RAW, enable_local_memory=True)
+    await runner.run_sync(sid, "Follow up.", enable_local_memory=turn2_enabled)
+    session = runner.sessions.get(sid)
+    tasks = [step.task for step in session.agent.memory.steps if isinstance(step, TaskStep)]
+    assert (tasks[0] == ENRICHED) is expect_turn1_kept
+
+
+@pytest.mark.asyncio
+async def test_clear_historical_memories_not_committed_on_preaccept_error_or_abort():
+    runner, service = make_runner("basic_agent", "qwen35-native")
+    runner.local_memory_service.config = SimpleNamespace(
+        enabled=True,
+        retrieval=SimpleNamespace(clear_historical_memories=True),
+    )
+    sid = str(uuid4())
+    await runner.run_sync(sid, RAW, enable_local_memory=True)
+    session = runner.sessions.get(sid)
+    assert [s.task for s in session.agent.memory.steps if isinstance(s, TaskStep)] == [ENRICHED]
+
+    def fail_before_accept(**kwargs):
+        raise RuntimeError("upstream rejected")
+
+    service.chat.side_effect = fail_before_accept
+    _ = [e async for e in runner.run_stream(sid, "Turn two.", enable_local_memory=True)]
+    await asyncio.wait_for(
+        asyncio.to_thread(session.wait_for_run_scopes, session.capture_active_run_scopes()),
+        2,
+    )
+    assert [s.task for s in session.agent.memory.steps if isinstance(s, TaskStep)][0] == ENRICHED
+
+
+@pytest.mark.asyncio
+async def test_clear_historical_memories_survives_vision_placeholder_replacement():
+    from PIL import Image
+    from backend.vision.history_omission import (
+        commit_agent_history_image_omission,
+        stage_agent_history_image_omission,
+    )
+
+    runner, service = make_runner("basic_agent", "qwen35-native")
+    runner.local_memory_service.config = SimpleNamespace(
+        enabled=True,
+        retrieval=SimpleNamespace(clear_historical_memories=True),
+    )
+    sid = str(uuid4())
+    await runner.run_sync(sid, RAW, enable_local_memory=True)
+    session = runner.sessions.get(sid)
+    first_task = next(step for step in session.agent.memory.steps if isinstance(step, TaskStep))
+    first_task.task_images = [Image.new("RGB", (8, 8), "red")]
+
+    staged = stage_agent_history_image_omission(session, None, omit_history=True)
+    assert staged.replacements
+    commit_agent_history_image_omission(session, staged)
+    replaced = next(step for step in session.agent.memory.steps if isinstance(step, TaskStep))
+    assert getattr(replaced, "_local_memory_cleared_task", None) == RAW
+
+    await runner.run_sync(sid, "Next turn.", enable_local_memory=True)
+    tasks = [step for step in session.agent.memory.steps if isinstance(step, TaskStep)]
+    assert tasks[0].task == RAW
+    assert getattr(tasks[0], "historical_image_placeholder", "")
+    assert tasks[1].task == ENRICHED

@@ -7,6 +7,7 @@ owned model snapshots construct input; the display journal remains transport-onl
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 import uuid
@@ -20,6 +21,9 @@ from backend.session_hub_runtime import (
     SessionHubEntry,
     SessionHubRuntime,
 )
+
+logger = logging.getLogger(__name__)
+LOCAL_MEMORY_OMISSION_REASON = "local_memory_historical_omission"
 
 # Existing retention policy. Configuration migration is outside Task 2.
 DEFAULT_TTL_SECONDS = 6 * 3600
@@ -223,7 +227,14 @@ class ChatSessionRecord:
                 raise ValueError("chat_bootstrap_system_mismatch")
         return prefix + resolved[system_count:], {}
 
-    def resolve_local_memory_history(self, messages, *, current_user_is_new=True, allow_image_omission=False):
+    def resolve_local_memory_history(
+        self,
+        messages,
+        *,
+        current_user_is_new=True,
+        allow_image_omission=False,
+        clear_historical_memories=False,
+    ):
         resolved = deepcopy(list(messages))
         updates = {}
         seen = set()
@@ -237,6 +248,7 @@ class ChatSessionRecord:
             boundary = boundaries.get(metadata.get("summary_id")) if metadata.get("compact_summary") else None
             if boundary is not None and message.content == boundary[0]:
                 retiring.update(boundary[1])
+        clear_turn = bool(clear_historical_memories and current_user_is_new)
         for index, message in enumerate(resolved):
             if getattr(message, "role", None) != "user" or (current_user_is_new and index == len(resolved) - 1):
                 continue
@@ -265,13 +277,21 @@ class ChatSessionRecord:
             raw, suffix = snapshots[turn]
             if content != raw:
                 if content == append_chat_memory_suffix(raw, suffix):
+                    if clear_turn:
+                        message.content = deepcopy(raw)
+                        updates[turn] = None
                     continue
                 projected = _image_omission_projection(raw, content, allow_image_omission)
                 if projected is None:
                     raise ValueError("chat_canonical_history_mismatch")
                 content = projected
-                updates[turn] = (deepcopy(content), suffix)
-            message.content = append_chat_memory_suffix(content, suffix)
+                if not clear_turn:
+                    updates[turn] = (deepcopy(content), suffix)
+            if clear_turn:
+                message.content = content
+                updates[turn] = None
+            else:
+                message.content = append_chat_memory_suffix(content, suffix)
         if set(snapshots) - seen - retiring:
             raise ValueError("chat_canonical_history_ref_required")
         return resolved, updates, frozenset(retiring)
@@ -292,7 +312,22 @@ class ChatSessionRecord:
             self._retired_memory_turns.update(retiring)
             for turn in retiring:
                 self._local_memory_turns.pop(turn, None)
-            self._local_memory_turns.update({turn: deepcopy(value) for turn, value in updates.items() if turn not in retiring})
+            cleared_count = 0
+            for turn, value in updates.items():
+                if turn in retiring:
+                    continue
+                if value is None:
+                    if self._local_memory_turns.pop(turn, None) is not None:
+                        cleared_count += 1
+                else:
+                    self._local_memory_turns[turn] = deepcopy(value)
+            if cleared_count:
+                logger.info(
+                    "[prefix-boundary] reason=%s session_id=%s omitted_turns=%s",
+                    LOCAL_MEMORY_OMISSION_REASON,
+                    self.session_id,
+                    cleared_count,
+                )
             if suffix:
                 self._local_memory_turns[turn_index] = (deepcopy(raw_content), suffix)
             return True

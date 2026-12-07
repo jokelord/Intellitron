@@ -30,6 +30,7 @@ def test_skill_loader_expands_launcher_path() -> None:
 @pytest.mark.parametrize("profile", ["manager_agent", "basic_agent"])
 def test_agent_prompt_delegates_gui_resolution_to_skill(profile: str) -> None:
     from backend.agent.agent_runner import AgentRunner
+    from backend.agent.mcp_tools import MCPGatewayTool
     from backend.agent.tool_configuration import AgentToolConfigurationRequest
     from backend.config import get_config
 
@@ -44,7 +45,10 @@ def test_agent_prompt_delegates_gui_resolution_to_skill(profile: str) -> None:
     )
     agent = runner._build_profile_agent(profile, tool_snapshot=snapshot)
     prompt = agent.initialize_system_prompt()
-    assert {tool.name for tool in agent.tools_and_managed_agents} == (
+    assert {
+        tool.name for tool in agent.tools_and_managed_agents
+        if not isinstance(tool, MCPGatewayTool)
+    } == (
         {"exec_command", "dispatching_parallel_agent"}
         if profile == "manager_agent" else {"exec_command"}
     )

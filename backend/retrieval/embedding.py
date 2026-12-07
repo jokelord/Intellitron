@@ -1,12 +1,15 @@
 """Offline transformer text embeddings and content-verified model artifacts."""
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path, PurePosixPath
 import stat
 
 from .config import EmbeddingConfig, resolve_local_memory_path
 from .safe_fs import atomic_json, open_directory, read_json
+
+logger = logging.getLogger(__name__)
 
 ARTIFACT_MANIFEST = 'artifact-manifest.json'
 _ARTIFACT_READ_SIZE = 1024 * 1024
@@ -204,10 +207,12 @@ class LocalEmbeddingEncoder:
 
         # Validate local files and metadata before loading native weights.
         from transformers import AutoModel, AutoTokenizer
+        from ..utils.terminal_progress import transformers_progress_hook
 
-        self.tokenizer = AutoTokenizer.from_pretrained(str(path), local_files_only=True, trust_remote_code=False)
-        self.model = AutoModel.from_pretrained(str(path), local_files_only=True, trust_remote_code=False,
-                                               dtype=self.dtype).to(self.device)
+        with transformers_progress_hook(scope='本地记忆', context='编码器', logger=logger):
+            self.tokenizer = AutoTokenizer.from_pretrained(str(path), local_files_only=True, trust_remote_code=False)
+            self.model = AutoModel.from_pretrained(str(path), local_files_only=True, trust_remote_code=False,
+                                                   dtype=self.dtype).to(self.device)
         if self.device == 'cpu':
             self.model = self.model.float()
         self.model.eval()

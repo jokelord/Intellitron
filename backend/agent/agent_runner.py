@@ -494,19 +494,60 @@ from backend.utils.logger import get_logger
 logger = get_logger(__name__)
 
 
+LOCAL_MEMORY_OMISSION_REASON = "local_memory_historical_omission"
+
+
 @dataclass
 class _LocalMemoryTurn:
     session: "AgentSession"
     run_scope_id: str
     raw_content: str
     model_content: str
-    event: dict[str, Any]
+    event: dict[str, Any] | None
+    historical_clears: tuple[tuple[TaskStep, str], ...] = ()
     accepted: bool = False
     emitted: bool = False
+    historical_committed: bool = False
 
     def _can_accept_under_lock(self) -> bool:
         return (not self.session.aborted and self.run_scope_id in self.session.active_run_scope_ids
                 and not run_abort_manager.is_aborted(self.run_scope_id))
+
+    def pending_historical_projections(self) -> dict[int, str]:
+        if self.historical_committed or not self.historical_clears:
+            return {}
+        return {id(step): cleared_text for step, cleared_text in self.historical_clears}
+
+    def commit_historical_clears(self) -> int:
+        if self.historical_committed or not self.historical_clears:
+            return 0
+        omitted = 0
+        for step, cleared_text in self.historical_clears:
+            if getattr(step, "task", None) != cleared_text:
+                step.task = cleared_text
+                omitted += 1
+            if hasattr(step, "_local_memory_cleared_task"):
+                delattr(step, "_local_memory_cleared_task")
+        self.historical_committed = True
+        if omitted:
+            session = self.session
+            session.last_compactable_llm_messages = None
+            session.last_compactable_llm_tools = None
+            session.last_compactable_memory_steps = None
+            session.last_compactable_agent_name = None
+            boundaries = list(session.behavior_records.get("prefix_boundaries") or ())
+            boundaries.append({
+                "reason": LOCAL_MEMORY_OMISSION_REASON,
+                "omitted_step_count": omitted,
+            })
+            session.behavior_records["prefix_boundaries"] = boundaries[-32:]
+            logger.info(
+                "[prefix-boundary] reason=%s session_id=%s omitted_steps=%s",
+                LOCAL_MEMORY_OMISSION_REASON,
+                session.session_id,
+                omitted,
+            )
+        return omitted
 
     def accept(self, commit: Callable[[], None], *, provider_accepted=False) -> bool:
         session = self.session
@@ -515,14 +556,16 @@ class _LocalMemoryTurn:
                           if provider_accepted else self._can_accept_under_lock())
             if not can_commit:
                 return False
+            self.commit_historical_clears()
             commit()
             if not self.accepted:
                 self.accepted = True
-                session.timeline_events.append(self.event)
+                if self.event is not None:
+                    session.timeline_events.append(self.event)
             return True
 
     def take_event(self) -> dict[str, Any] | None:
-        if self.accepted and not self.emitted:
+        if self.accepted and not self.emitted and self.event is not None:
             self.emitted = True
             return {"type": "timeline_event", "event": self.event}
         return None
@@ -1319,7 +1362,16 @@ class SmartToolCallingAgent(ToolCallingAgent):
         tool_call.function.arguments = normalized_args
         return tool_call
 
-    def write_memory_to_messages(self, summary_mode: bool = False, *, computer_use_history_stage=AUTO_PROJECTION, consume_tool_images: bool = True, committed_results_only: bool = False, task_projection: tuple[TaskStep, str] | None = None) -> list[ChatMessage]:
+    def write_memory_to_messages(
+        self,
+        summary_mode: bool = False,
+        *,
+        computer_use_history_stage=AUTO_PROJECTION,
+        consume_tool_images: bool = True,
+        committed_results_only: bool = False,
+        task_projection: tuple[TaskStep, str] | None = None,
+        task_projections: dict[int, str] | None = None,
+    ) -> list[ChatMessage]:
         """Serialize canonical memory while preserving trusted tool observations.
 
         smolagents 图片有两个来源：
@@ -1523,9 +1575,14 @@ class SmartToolCallingAgent(ToolCallingAgent):
 
         for memory_step in steps:
             if isinstance(memory_step, TaskStep):
+                projected_task = None
                 if task_projection is not None and memory_step is task_projection[0]:
+                    projected_task = task_projection[1]
+                elif task_projections is not None and id(memory_step) in task_projections:
+                    projected_task = task_projections[id(memory_step)]
+                if projected_task is not None:
                     memory_step = copy(memory_step)
-                    memory_step.task = task_projection[1]
+                    memory_step.task = projected_task
                 if self.native_tool_protocol and getattr(memory_step, "canonical_routing_tail", False):
                     from backend.llm_service import Message
                     content = [{"type": "image", "image": image} for image in (memory_step.task_images or ())]
@@ -2169,16 +2226,26 @@ class SmartToolCallingAgent(ToolCallingAgent):
             computer_use_history_stage_for_request(session) if enable_computer_use_projection else None
         )
         memory_turn = _local_memory_turn.get()
-        task_projection = None
+        task_projections = None
         on_provider_accept = None
         if memory_turn is not None and memory_turn.session is session:
+            pending_projections = memory_turn.pending_historical_projections()
             task = next((step for step in reversed(self.memory.steps) if isinstance(step, TaskStep)), None)
-            if task is not None and task.task == memory_turn.raw_content:
-                task_projection = (task, memory_turn.model_content)
+            current_needs_commit = (
+                task is not None
+                and memory_turn.model_content != memory_turn.raw_content
+                and task.task == memory_turn.raw_content
+            )
+            if current_needs_commit:
+                pending_projections[id(task)] = memory_turn.model_content
+            if pending_projections:
+                task_projections = pending_projections
 
                 def commit_task():
-                    task.task = memory_turn.model_content
-                    self.task = task.task
+                    if current_needs_commit:
+                        task.task = memory_turn.model_content
+                        task._local_memory_cleared_task = memory_turn.raw_content
+                        self.task = task.task
                     memory_step.model_input_messages = input_messages
 
                 def on_provider_accept():
@@ -2186,10 +2253,10 @@ class SmartToolCallingAgent(ToolCallingAgent):
 
         memory_messages = self.write_memory_to_messages(
             computer_use_history_stage=computer_use_history_stage,
-            **({"task_projection": task_projection} if task_projection is not None else {}),
+            **({"task_projections": task_projections} if task_projections is not None else {}),
         )
         input_messages = memory_messages.copy()
-        if task_projection is None:
+        if task_projections is None:
             memory_step.model_input_messages = input_messages
         accept_kwargs = {"on_provider_accept": on_provider_accept} if on_provider_accept is not None else {}
 
@@ -5220,7 +5287,16 @@ class AgentRunner:
             yield {"kind": "result", "route": {"kind": "passthrough"}}
             return
 
-        routing_messages = list(coordinator_agent.write_memory_to_messages())
+        routing_projections = (
+            memory_turn.pending_historical_projections()
+            if memory_turn is not None and memory_turn.session is session
+            else None
+        )
+        routing_messages = list(
+            coordinator_agent.write_memory_to_messages(
+                **({"task_projections": routing_projections} if routing_projections else {})
+            )
+        )
         coordinator_content: list[dict] = []
         if pil_images:
             coordinator_content.extend({"type": "image", "image": img} for img in pil_images)
@@ -5247,6 +5323,14 @@ class AgentRunner:
                 task = self._native_routing_task(routing_messages[-1])
             else:
                 task = TaskStep(task=message, task_images=pil_images)
+            if memory_turn.model_content != memory_turn.raw_content:
+                task._local_memory_cleared_task = (
+                    self._build_coordinator_turn_message(
+                        memory_turn.raw_content, routing_source, session=session
+                    )
+                    if coordinator_agent.native_tool_protocol
+                    else memory_turn.raw_content
+                )
 
             def commit():
                 coordinator_agent.memory.steps.append(task)
@@ -5603,6 +5687,10 @@ class AgentRunner:
         call = route["control_call"]
         # Store the exact accepted routing tail; no UI dispatch text enters memory.
         task = self._native_routing_task(user_message)
+        if memory_turn is not None and memory_turn.model_content != memory_turn.raw_content:
+            task._local_memory_cleared_task = self._build_coordinator_turn_message(
+                memory_turn.raw_content, "coordinator_1", session=session
+            )
         step = ActionStep(step_number=len(session.agent.memory.steps) + 1, timing=Timing(start_time=time.time(), end_time=time.time()),
             model_output=native_control_prose(chat_message.content or ""),
             tool_calls=[MemoryToolCall(name="switch_agent", arguments=call.function.arguments, id=call.id)])
@@ -5694,7 +5782,16 @@ class AgentRunner:
             getattr(coordinator_agent, "model", None), LocalLLMModel
         ):
             return {"kind": "passthrough"}
-        routing_messages = list(coordinator_agent.write_memory_to_messages())
+        routing_projections = (
+            memory_turn.pending_historical_projections()
+            if memory_turn is not None and memory_turn.session is session
+            else None
+        )
+        routing_messages = list(
+            coordinator_agent.write_memory_to_messages(
+                **({"task_projections": routing_projections} if routing_projections else {})
+            )
+        )
         coordinator_content: list[dict] = []
         if pil_images:
             coordinator_content.extend({"type": "image", "image": img} for img in pil_images)
@@ -5792,9 +5889,19 @@ class AgentRunner:
         if getattr(session, "tool_protocol", "legacy_text") == "qwen35-native" and native_turn is not None:
             user_message, assistant_message = native_turn
             task = self._native_routing_task(user_message)
+            is_native_routing = True
         else:
             assistant_message = None
             task = TaskStep(task=message, task_images=pil_images)
+            is_native_routing = False
+        if memory_turn is not None and memory_turn.model_content != memory_turn.raw_content:
+            task._local_memory_cleared_task = (
+                self._build_coordinator_turn_message(
+                    memory_turn.raw_content, "coordinator_1", session=session
+                )
+                if is_native_routing
+                else memory_turn.raw_content
+            )
         step = ActionStep(
             step_number=self._next_action_step_number(runtime_agent),
             timing=Timing(start_time=0.0, end_time=0.0),
@@ -8047,7 +8154,7 @@ class AgentRunner:
                     messages.append(Message(role="user", content=str(obs)))
         return messages
 
-    def _should_auto_compact_session(self, session) -> bool:
+    def _should_auto_compact_session(self, session, *, task_projections=None) -> bool:
         """Check whether the session's memory exceeds the compact threshold."""
         if self.compact_orchestrator is None:
             return False
@@ -8084,6 +8191,8 @@ class AgentRunner:
             ):
                 if accepts_var_kw or key in write_params:
                     write_kwargs[key] = value
+            if task_projections and (accepts_var_kw or "task_projections" in write_params):
+                write_kwargs["task_projections"] = task_projections
             chat_messages = list(write_memory_fn(**write_kwargs))
             messages = _chat_messages_to_backend_messages(chat_messages)
             backend = self.llm_service.active_backend or "sglang"
@@ -8709,7 +8818,49 @@ class AgentRunner:
             logger.info("[prefix-boundary] reason=%s session_id=%s omitted_results=%s",
                         TOOL_FEEDBACK_OMISSION_REASON, session.session_id, count)
 
-    def _local_memory_context_validator(self, session, pil_images, enable_thinking):
+    def _should_clear_historical_local_memory(self) -> bool:
+        service = getattr(self, "local_memory_service", None)
+        if service is None:
+            return False
+        service_cfg = getattr(service, "config", None)
+        if service_cfg is not None:
+            if not getattr(service_cfg, "enabled", True):
+                return False
+            retrieval_cfg = getattr(service_cfg, "retrieval", None)
+            if retrieval_cfg is not None:
+                return bool(getattr(retrieval_cfg, "clear_historical_memories", False))
+        config_memory = getattr(self.config, "local_memory", None)
+        if config_memory is not None and not getattr(config_memory, "enabled", True):
+            return False
+        return bool(
+            getattr(
+                getattr(config_memory, "retrieval", None),
+                "clear_historical_memories",
+                False,
+            )
+        )
+
+    @staticmethod
+    def _historical_local_memory_clears(session: AgentSession) -> tuple[tuple[TaskStep, str], ...]:
+        if session is None or getattr(session, "is_child_context", False):
+            return ()
+        steps = getattr(getattr(getattr(session, "agent", None), "memory", None), "steps", None) or ()
+        clears: list[tuple[TaskStep, str]] = []
+        for step in steps:
+            if isinstance(step, TaskStep) and hasattr(step, "_local_memory_cleared_task"):
+                cleared = getattr(step, "_local_memory_cleared_task")
+                if isinstance(cleared, str) and step.task != cleared:
+                    clears.append((step, cleared))
+        return tuple(clears)
+
+    def _local_memory_context_validator(
+        self,
+        session,
+        pil_images,
+        enable_thinking,
+        *,
+        historical_task_projections: dict[int, str] | None = None,
+    ):
         """Freeze an actual prompt/template budget without altering canonical memory.
 
         The initialized inference tokenizer must count tools, runtime context,
@@ -8770,7 +8921,8 @@ class AgentRunner:
                 raise ValueError("model_serializer_unavailable")
             messages = list(agent.write_memory_to_messages(
                 computer_use_history_stage=None, consume_tool_images=False,
-                committed_results_only=True))
+                committed_results_only=True,
+                **({"task_projections": historical_task_projections} if historical_task_projections else {})))
             marker = "__local_memory_candidate_" + uuid.uuid4().hex + "__"
             if routing:
                 content = [{"type": "image", "image": image} for image in pil_images or ()]
@@ -8830,7 +8982,12 @@ class AgentRunner:
                     tool_protocol=session.tool_protocol, current_agent_name=source,
                     runtime_context=session.runtime_context,
                     max_agent_switches_per_turn=session.max_agent_switches_per_turn)
-                projected_steps = [copy(step) for step in agent.memory.steps]
+                projected_steps = []
+                for step in agent.memory.steps:
+                    copied = copy(step)
+                    if historical_task_projections and id(step) in historical_task_projections:
+                        copied.task = historical_task_projections[id(step)]
+                    projected_steps.append(copied)
                 generated_reserve = 0
                 for index, target in enumerate(path):
                     is_initial_route = routing and index == 0
@@ -8923,8 +9080,17 @@ class AgentRunner:
                 return False
         return fits
 
-    async def _prepare_local_memory_turn(self, session, run_scope_id, message,
-                                         pil_images, enable_thinking, enabled):
+    async def _prepare_local_memory_turn(
+        self,
+        session,
+        run_scope_id,
+        message,
+        pil_images,
+        enable_thinking,
+        enabled,
+        *,
+        historical_task_projections: dict[int, str] | None = None,
+    ):
         from ..retrieval.contracts import PreparedUserTurn
         service = getattr(self, "local_memory_service", None)
         if service is None:
@@ -8936,18 +9102,44 @@ class AgentRunner:
             return PreparedUserTurn(message, message, "aborted")
         return await service.prepare_user_turn(message, enabled=enabled,
             is_aborted=aborted,
-            context_validator=(self._local_memory_context_validator(session, pil_images, enable_thinking)
-                               if enabled else None))
+            context_validator=(self._local_memory_context_validator(
+                session,
+                pil_images,
+                enable_thinking,
+                historical_task_projections=historical_task_projections,
+            ) if enabled else None))
 
     @staticmethod
-    def _stage_local_memory_turn(session, run_scope_id, prepared):
+    def _stage_local_memory_turn(
+        session,
+        run_scope_id,
+        prepared,
+        *,
+        historical_clears: tuple[tuple[TaskStep, str], ...] = (),
+    ):
         """Freeze the model text and its display snapshot until provider acceptance."""
         texts = getattr(prepared, "memory_texts", ())
-        if getattr(prepared, "status", None) != "matched" or not texts:
+        has_new_memory = getattr(prepared, "status", None) == "matched" and bool(texts)
+        if not has_new_memory and not historical_clears:
             return None
-        return _LocalMemoryTurn(session, run_scope_id, prepared.raw_user_text, prepared.model_user_content,
-            {"kind": "local_memory_retrieved", "session_id": session.session_id,
-             "turn_index": session.event_hub_turn_index, "chunks": [{"text": text} for text in texts]})
+        event = (
+            {
+                "kind": "local_memory_retrieved",
+                "session_id": session.session_id,
+                "turn_index": session.event_hub_turn_index,
+                "chunks": [{"text": text} for text in texts],
+            }
+            if has_new_memory
+            else None
+        )
+        return _LocalMemoryTurn(
+            session,
+            run_scope_id,
+            prepared.raw_user_text,
+            prepared.model_user_content if has_new_memory else prepared.raw_user_text,
+            event,
+            historical_clears=tuple(historical_clears),
+        )
 
     async def run_stream(
         self,
@@ -8997,7 +9189,29 @@ class AgentRunner:
 
             # Auto-compact runs only after staged admission is accepted and
             # remains under the outer run-scope cleanup owner.
-            if allow_auto_compact and self._should_auto_compact_session(session):
+            should_clear_historical = bool(
+                enable_local_memory
+                and str(message or "").strip()
+                and self._should_clear_historical_local_memory()
+            )
+            pre_compact_projections = (
+                {id(step): text for step, text in self._historical_local_memory_clears(session)}
+                if should_clear_historical
+                else None
+            )
+            if allow_auto_compact:
+                if pre_compact_projections:
+                    try:
+                        should_auto_compact = self._should_auto_compact_session(
+                            session, task_projections=pre_compact_projections
+                        )
+                    except TypeError:
+                        should_auto_compact = self._should_auto_compact_session(session)
+                else:
+                    should_auto_compact = self._should_auto_compact_session(session)
+            else:
+                should_auto_compact = False
+            if should_auto_compact:
                 async for ev in self._run_compact_then_continue(
                     session,
                     trigger="auto",
@@ -9021,16 +9235,24 @@ class AgentRunner:
             pil_images = self._decode_request_images(images)
             yield f"data: {json.dumps({'type': 'session_start', 'session_id': session.session_id}, ensure_ascii=False)}\n\n"
 
+            historical_clears = (
+                self._historical_local_memory_clears(session)
+                if should_clear_historical
+                else ()
+            )
+            historical_projections = {id(step): text for step, text in historical_clears} or None
             prepared_turn = await self._prepare_local_memory_turn(
-                session, run_scope_id, message, pil_images, enable_thinking, enable_local_memory)
+                session, run_scope_id, message, pil_images, enable_thinking, enable_local_memory,
+                historical_task_projections=historical_projections)
             model_message = prepared_turn.model_user_content
             if session.check_aborted() or run_abort_manager.is_aborted(run_scope_id):
                 yield f"data: {json.dumps({'type': 'aborted', 'session_id': session.session_id})}\n\n"
                 yield f"data: {json.dumps({'type': 'done', 'session_id': session.session_id})}\n\n"
                 return
 
-            memory_turn = (self._stage_local_memory_turn(session, run_scope_id, prepared_turn)
-                           if enable_local_memory else None)
+            memory_turn = (self._stage_local_memory_turn(
+                session, run_scope_id, prepared_turn, historical_clears=historical_clears)
+                if enable_local_memory else None)
             memory_kwargs = {"memory_turn": memory_turn} if memory_turn is not None else {}
 
             if not self._entry_uses_coordinator_routing(session):
@@ -9333,17 +9555,25 @@ class AgentRunner:
                 current_message=message,
             )
             pil_images = self._decode_request_images(images)
+            historical_clears = (
+                self._historical_local_memory_clears(session)
+                if enable_local_memory and str(message or "").strip() and self._should_clear_historical_local_memory()
+                else ()
+            )
+            historical_projections = {id(step): text for step, text in historical_clears} or None
             prepared_turn = await self._prepare_local_memory_turn(
-                session, run_scope_id, message, pil_images, enable_thinking, enable_local_memory)
+                session, run_scope_id, message, pil_images, enable_thinking, enable_local_memory,
+                historical_task_projections=historical_projections)
             model_message = prepared_turn.model_user_content
             if session.check_aborted() or run_abort_manager.is_aborted(run_scope_id):
                 return {"session_id": session.session_id, "answer": "", "steps": [], "aborted": True}
-            memory_turn = (self._stage_local_memory_turn(session, run_scope_id, prepared_turn)
-                           if enable_local_memory else None)
+            memory_turn = (self._stage_local_memory_turn(
+                session, run_scope_id, prepared_turn, historical_clears=historical_clears)
+                if enable_local_memory else None)
             memory_kwargs = {"memory_turn": memory_turn} if memory_turn is not None else {}
 
             def complete(result):
-                if memory_turn is None or not memory_turn.accepted:
+                if memory_turn is None or not memory_turn.accepted or memory_turn.event is None:
                     return result
                 return {**result, "local_memory": {
                     key: value for key, value in memory_turn.event.items() if key != "kind"}}

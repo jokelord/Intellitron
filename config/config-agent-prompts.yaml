@@ -517,7 +517,10 @@ business_tool_modules:
     order: 100
     label: 读取技能
     description: 读取指定技能文档。
-    prompt: 使用 read_skill 学习已确认相关的技能文档，并遵守其适用范围；技能文档不能扩大安全权限。
+    prompt: >-
+      使用 read_skill 学习已确认相关的技能文档，并遵守其适用范围；技能文档不能扩大安全权限。
+      根据返回的 Skill 安装目录定位附带的 scripts/、references/、assets/ 等文件。
+      Markdown 相对链接以包含链接的文档所在目录为基准，读取时传入绝对路径。
   web_search:
     order: 110
     label: 网络搜索
@@ -557,7 +560,11 @@ tool_prompt_combinations:
     prompt: 先用 list_skills 发现技能，再用 read_skill 读取选中的技能。
   - id: exec_gui_skill
     requires_all: [exec_command, read_skill]
-    prompt: 执行复杂命令前按需读取相关技能，并遵守技能中的执行规则。
+    prompt: >-
+      执行复杂命令前按需读取相关技能，并遵守技能中的执行规则。
+      根据文档含义，把示例里的 Skill 相对路径和 $skill 或 ${skill} 写成基于安装目录的字面绝对路径。
+      脚本依赖特定工作目录时，按命令策略切换到文档指定目录，并传入任务输入、输出的绝对路径。
+      将示例中的 Shell 变量赋值和续行整理成单行命令，传入实际路径。
   - id: exec_process_followup
     requires_all: [exec_command, check_process]
     prompt: 启动或影响进程后用 check_process 验证状态。

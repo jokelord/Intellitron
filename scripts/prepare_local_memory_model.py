@@ -29,9 +29,11 @@ def main():
         print('Local encoder artifact already validated.')
         return
     from huggingface_hub import snapshot_download
+    from backend.utils.terminal_progress import make_unified_tqdm_class
     snapshot_download(repo_id=config.model_id, revision=config.revision, local_dir=path,
                       allow_patterns=['*.json', '*.safetensors', '*.txt', '*.model', '*.bin'],
-                      ignore_patterns=['onnx/*', 'openvino/*', 'pytorch_model.bin'])
+                      ignore_patterns=['onnx/*', 'openvino/*', 'pytorch_model.bin'],
+                      tqdm_class=make_unified_tqdm_class(scope='本地记忆', context='下载模型'))
     write_artifact_manifest(path, model_id=config.model_id, revision=config.revision)
     print('Prepared pinned local encoder and artifact checksums.')
 

@@ -661,6 +661,8 @@ def stage_agent_history_image_omission(
         # serialization policy across this permitted image-only boundary.
         if getattr(step, "canonical_routing_tail", False):
             replacement.canonical_routing_tail = True
+        if hasattr(step, "_local_memory_cleared_task"):
+            replacement._local_memory_cleared_task = getattr(step, "_local_memory_cleared_task")
         projected_steps[index] = replacement
         replacements.append(
             _TaskImageReplacement(

@@ -8,6 +8,7 @@ Skills 存储在 backend/skills/ 目录下，每个 skill 使用 Anthropic 风�
 
 import json
 import re
+import shlex
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,16 @@ import yaml
 _SKILL_NAME_RE = re.compile(r"^[a-z0-9-]{1,64}$")
 _XML_TAG_RE = re.compile(r"<[^>]+>")
 _RESERVED_NAME_PARTS = ("anthropic", "claude")
+_SHELL_SKILL_ALIAS = r"(?:\$\{skill\}|\$skill)(?=$|[\s/\"'`])"
+_SKILL_PLACEHOLDER_RE = re.compile(
+    r"(?P<template>\{\{(?:SKILL_DIR|SESSION_ID)\}\})"
+    rf"|(?<![\\$]){_SHELL_SKILL_ALIAS}"
+)
+_SHELL_QUOTED_SEGMENT_RE = re.compile(
+    r'''\\[^\r\n]|'[^'\r\n]*'|"(?:\\[^\r\n]|[^"\\\r\n])*"'''
+    # Keep recognizing directly quoted aliases at the start of multiline arguments.
+    rf'''|(?<![\\$])['"](?={_SHELL_SKILL_ALIAS})[^\r\n]+'''
+)
 
 
 def _get_skills_dir() -> Path:
@@ -197,30 +208,74 @@ def list_skills() -> str:
     return _list_skills()
 
 
+def _render_skill_placeholders(content: str, skill_dir: Path) -> str:
+    """Render known placeholders once and quote shell aliases as literal paths."""
+    directory = str(skill_dir)
+    session_id = ""
+    if "{{SESSION_ID}}" in content:
+        try:
+            from backend.agent.agent_runner import current_session_context
+        except ImportError:
+            pass
+        else:
+            session_id = current_session_context.get() or ""
+
+    quoted_segments = _SHELL_QUOTED_SEGMENT_RE.finditer(content)
+    segment = next(quoted_segments, None)
+
+    def replace(match: re.Match[str]) -> str:
+        nonlocal segment
+        template = match["template"]
+        if template == "{{SESSION_ID}}":
+            return session_id
+        if template == "{{SKILL_DIR}}":
+            return directory
+
+        while segment is not None and segment.end() <= match.start():
+            segment = next(quoted_segments, None)
+        quote = content[segment.start()] if segment and segment.start() < match.start() else None
+
+        if quote == '"':
+            if any(char in directory for char in '\\"$`'):
+                # Close and reopen the quote around a shell-literal part of the same word.
+                return f'"{shlex.quote(directory)}"'
+            return directory
+        if quote == "'":
+            return directory.replace("'", "'\\''")
+        return shlex.quote(directory)
+
+    return _SKILL_PLACEHOLDER_RE.sub(replace, content)
+
+
 def read_skill(skill_name: str) -> str:
     """
-    读取指定 Skill 的详细指令内容。
+    读取指定 Skill 的指令和安装目录。用该目录定位 Skill 附带的脚本和文件。
 
     Args:
         skill_name: Skill 名称（frontmatter name 或 backend/skills/ 下的子目录名）
 
     Returns:
-        SKILL.md 的完整文本内容，或错误信息
+        展开路径占位符的完整 SKILL.md 和绝对安装目录，或错误信息
     """
-    skills_dir = _get_skills_dir()
-    requested_aliases = _alias_values(skill_name)
-    skill_dir = None
+    skills_dir = _get_skills_dir().absolute()
     records = _iter_skill_records(skills_dir)
 
-    for record in records:
-        record_aliases = _alias_values(record["directory"]) | _alias_values(
-            record["name"]
-        )
-        if requested_aliases & record_aliases:
-            skill_dir = skills_dir / record["directory"]
-            break
+    declared_matches = [
+        record for record in records
+        if record["error"] is None and record["name"] == skill_name
+    ]
+    directory_matches = [record for record in records if record["directory"] == skill_name]
+    matches = declared_matches or directory_matches
+    if not matches:
+        requested_aliases = _alias_values(skill_name)
+        matches = [
+            record for record in records
+            if not requested_aliases.isdisjoint(
+                _alias_values(record["directory"]) | _alias_values(record["name"])
+            )
+        ]
 
-    if skill_dir is None:
+    if not matches:
         available = sorted(
             {
                 alias
@@ -229,24 +284,18 @@ def read_skill(skill_name: str) -> str:
             }
         )
         return f"Skill '{skill_name}' 不存在。可用的 Skills: {available}"
+    if len(matches) > 1:
+        directories = sorted(record["directory"] for record in matches)
+        return f"Skill '{skill_name}' 匹配多个安装目录 {directories}"
 
+    skill_dir = skills_dir / matches[0]["directory"]
     skill_path = skill_dir / "SKILL.md"
-    if not skill_path.exists():
-        return f"Skill '{skill_name}' 目录存在但缺少 SKILL.md 文件"
-
-    with open(skill_path, "r", encoding="utf-8") as f:
-        content = f.read()
-
-    # 将 {{SKILL_DIR}} 占位符替换为实际的 skill 目录绝对路径
-    content = content.replace("{{SKILL_DIR}}", str(skill_dir))
-
-    # 将 {{SESSION_ID}} 占位符替换为当前会话 ID
     try:
-        from backend.agent.agent_runner import current_session_context
+        content = skill_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return f"Skill '{skill_name}' 目录存在但缺少 SKILL.md 文件"
+    except (OSError, UnicodeError) as exc:
+        return f"读取 Skill '{skill_name}' 失败: {exc}"
 
-        _session_id = current_session_context.get() or ""
-        content = content.replace("{{SESSION_ID}}", _session_id)
-    except Exception:
-        content = content.replace("{{SESSION_ID}}", "")
-
-    return content
+    content = _render_skill_placeholders(content, skill_dir)
+    return f"{content}\n\nSkill 安装目录\n{skill_dir}"

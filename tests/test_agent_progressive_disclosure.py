@@ -206,7 +206,7 @@ def test_skill_contents_and_server_binding_only_appear_after_read(tmp_path, monk
             listed = json.loads(observation(step))
             assert listed['skills'][0]['mcp_servers'] == ['fixture']
             step, _ = await asyncio.to_thread(execute_gateway, runner, session, scope, 'read_skill', {'skill_name': 'fixture-skill'})
-            assert observation(step) == full_body
+            assert observation(step) == f'{full_body}\n\nSkill 安装目录\n{folder}'
             assert 'Final full-body sentinel.' in message_text(session.agent.write_memory_to_messages())
             assert not runtime.connections
         finally:
@@ -497,8 +497,9 @@ def test_installed_rea_skill_parser_gateways_evidence_and_context_isolation(tmp_
                 skill = next(item for item in listed['skills'] if item['name'] == 'reverse-engineer-anything')
                 assert skill['mcp_servers'] == ['rea']
                 body = await invoke(first, scope, 'read_skill', {'skill_name': 'reverse-engineer-anything'})
-                original = (Path(__file__).resolve().parents[1] / 'backend/skills/reverse-engineer-anything/SKILL.md').read_text()
-                assert body == original
+                folder = Path(__file__).resolve().parents[1] / 'backend/skills/reverse-engineer-anything'
+                original = (folder / 'SKILL.md').read_text()
+                assert body == f'{original}\n\nSkill 安装目录\n{folder}'
                 schema_before = [tool.mcp_gateway_schema for tool in first.agent.tools.values()
                                  if hasattr(type(tool), 'mcp_gateway_schema')]
                 await invoke(first, scope, 'read_tool', {'tools': [

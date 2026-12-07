@@ -656,3 +656,206 @@ def test_admitted_bootstrap_is_replayable_without_committing_failed_or_empty_mem
         assert response.status_code == 200, response.text
         assert [message.content for message in service.calls[-1]["messages"]][:2] == ["Imported.", RAW]
         assert not record.local_memory_source_turns()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_chat_clear_historical_memories_clears_prior_turn_and_keeps_followups_and_compact_valid(stream):
+    suffixes = {
+        "Turn one.": '\n\n[Local memory reference]\n{"text":"mem-1"}\n[End of local memory reference]',
+        "Turn two.": '\n\n[Local memory reference]\n{"text":"mem-2"}\n[End of local memory reference]',
+    }
+
+    class ClearableMemory:
+        config = SimpleNamespace(enabled=True, retrieval=SimpleNamespace(clear_historical_memories=True))
+
+        def __init__(self):
+            self.calls = []
+
+        async def prepare_user_turn(self, raw, *, enabled, **kwargs):
+            self.calls.append((raw, enabled))
+            if not enabled:
+                return PreparedUserTurn(raw, raw, "disabled")
+            suffix = suffixes.get(raw, "")
+            if suffix:
+                return PreparedUserTurn(raw, raw + suffix, "matched", memory_texts=(f"quoted-{raw}",))
+            return PreparedUserTurn(raw, raw, "no_match")
+
+    memory, service = ClearableMemory(), Service()
+    app, sid = app_for(memory), "chat-clear-history-" + uuid4().hex
+    compact_captured = []
+
+    class Compact:
+        async def run_compact(self, req):
+            compact_captured.append(req)
+            yield CompactEvent.completed("summary-cleared", "Summary.")
+
+    app.state.compact_orchestrator = Compact()
+    anchor = f"chat:{sid}:1:user"
+
+    with patch("backend.api.chat.get_llm_service", return_value=service), TestClient(app) as client:
+        t1 = wire(sid, stream, True, [
+            {"role": "system", "content": "Stable system."},
+            {"role": "user", "content": "Turn one."},
+        ])
+        assert client.post("/v1/chat/completions", json=t1).status_code == 200
+        assert service.calls[-1]["messages"][-1].content == "Turn one." + suffixes["Turn one."]
+
+        t2 = {
+            **wire(sid, stream, True, [
+                {"role": "system", "content": "Stable system."},
+                {"role": "user", "content": "Turn one.", "metadata": {"chat_turn_ref": f"chat:{sid}:1:user"}},
+                {"role": "assistant", "content": "Answer."},
+                {"role": "user", "content": "Turn two."},
+            ]),
+            "chat_history_start_ref": anchor,
+        }
+        assert client.post("/v1/chat/completions", json=t2).status_code == 200
+        assert [m.content for m in service.calls[-1]["messages"]] == [
+            "Stable system.",
+            "Turn one.",
+            "Answer.",
+            "Turn two." + suffixes["Turn two."],
+        ]
+        record = app.state.chat_session_store.get(sid)
+        assert record.local_memory_source_turns() == frozenset({2})
+        replay = client.get(f"/v1/session/{sid}/events")
+        assert replay.status_code == 200
+        assert replay.text.count('"kind": "local_memory_retrieved"') == 2
+
+        # Turn 3 with local memory OFF must accept Turn 1's chat_turn_ref without 409 and keep Turn 1 cleared.
+        t3 = {
+            **wire(sid, stream, False, [
+                {"role": "system", "content": "Stable system."},
+                {"role": "user", "content": "Turn one.", "metadata": {"chat_turn_ref": f"chat:{sid}:1:user"}},
+                {"role": "assistant", "content": "Answer."},
+                {"role": "user", "content": "Turn two.", "metadata": {"chat_turn_ref": f"chat:{sid}:2:user"}},
+                {"role": "assistant", "content": "Answer."},
+                {"role": "user", "content": "Turn three."},
+            ]),
+            "chat_history_start_ref": anchor,
+        }
+        res_t3 = client.post("/v1/chat/completions", json=t3)
+        assert res_t3.status_code == 200, res_t3.text
+        assert [m.content for m in service.calls[-1]["messages"]] == [
+            "Stable system.",
+            "Turn one.",
+            "Answer.",
+            "Turn two." + suffixes["Turn two."],
+            "Answer.",
+            "Turn three.",
+        ]
+
+        compact = client.post("/v1/compact/run", json={
+            "mode": "chat",
+            "session_id": sid,
+            "chat_history_start_ref": anchor,
+            "messages": [
+                {"role": "system", "content": "Stable system."},
+                {"role": "user", "content": "Turn one.", "metadata": {"chat_turn_ref": f"chat:{sid}:1:user"}},
+                {"role": "assistant", "content": "Answer."},
+                {"role": "user", "content": "Turn two.", "metadata": {"chat_turn_ref": f"chat:{sid}:2:user"}},
+                {"role": "assistant", "content": "Answer."},
+            ],
+        })
+        assert compact.status_code == 200, compact.text
+        assert [m.content for m in compact_captured[0].body_messages] == [
+            "Stable system.",
+            "Turn one.",
+            "Answer.",
+            "Turn two." + suffixes["Turn two."],
+            "Answer.",
+        ]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_chat_clear_historical_memories_no_match_clears_and_failure_preserves(stream):
+    class ClearableMemory:
+        config = SimpleNamespace(enabled=True, retrieval=SimpleNamespace(clear_historical_memories=True))
+
+        async def prepare_user_turn(self, raw, *, enabled, **kwargs):
+            if not enabled:
+                return PreparedUserTurn(raw, raw, "disabled")
+            if raw == "Turn one.":
+                return PreparedUserTurn(raw, raw + SUFFIX, "matched", memory_texts=(QUOTED,))
+            return PreparedUserTurn(raw, raw, "no_match")
+
+    memory, service = ClearableMemory(), Service()
+    app, sid = app_for(memory), "chat-clear-nomatch-" + uuid4().hex
+    anchor = f"chat:{sid}:1:user"
+    with patch("backend.api.chat.get_llm_service", return_value=service), TestClient(app) as client:
+        assert client.post("/v1/chat/completions", json=wire(sid, stream, True, [
+            {"role": "system", "content": "Stable system."},
+            {"role": "user", "content": "Turn one."},
+        ])).status_code == 200
+        record = app.state.chat_session_store.get(sid)
+        assert record.local_memory_source_turns() == frozenset({1})
+
+        orig_stream, orig_sync = service.chat_stream_async, service.chat_async
+
+        async def fail_stream(**kwargs):
+            raise RuntimeError("provider rejected")
+            yield {}
+
+        async def fail_sync(**kwargs):
+            raise RuntimeError("provider rejected")
+
+        service.chat_stream_async, service.chat_async = fail_stream, fail_sync
+        failed = {
+            **wire(sid, stream, True, [
+                {"role": "system", "content": "Stable system."},
+                {"role": "user", "content": "Turn one.", "metadata": {"chat_turn_ref": f"chat:{sid}:1:user"}},
+                {"role": "assistant", "content": "Answer."},
+                {"role": "user", "content": "Turn two."},
+            ]),
+            "chat_history_start_ref": anchor,
+        }
+        client.post("/v1/chat/completions", json=failed)
+        # Pre-acceptance rejection must keep Turn 1's memory intact.
+        assert record.local_memory_source_turns() == frozenset({1})
+
+        service.chat_stream_async, service.chat_async = orig_stream, orig_sync
+        succeeded = {
+            **wire(sid, stream, True, [
+                {"role": "system", "content": "Stable system."},
+                {"role": "user", "content": "Turn one.", "metadata": {"chat_turn_ref": f"chat:{sid}:1:user"}},
+                {"role": "assistant", "content": "Answer."},
+                {"role": "user", "content": "Turn two."},
+            ]),
+            "chat_history_start_ref": anchor,
+        }
+        assert client.post("/v1/chat/completions", json=succeeded).status_code == 200
+        assert [m.content for m in service.calls[-1]["messages"]] == [
+            "Stable system.",
+            "Turn one.",
+            "Answer.",
+            "Turn two.",
+        ]
+        assert record.local_memory_source_turns() == frozenset()
+        replay = client.get(f"/v1/session/{sid}/events")
+        assert replay.text.count('"kind": "local_memory_retrieved"') == 1
+
+
+def test_chat_clear_historical_memories_default_false_preserves_prior_turn():
+    memory, service = Memory(), Service()
+    memory.config = SimpleNamespace(enabled=True, retrieval=SimpleNamespace(clear_historical_memories=False))
+    app, sid = app_for(memory), "chat-keep-history-" + uuid4().hex
+    anchor = f"chat:{sid}:1:user"
+    with patch("backend.api.chat.get_llm_service", return_value=service), TestClient(app) as client:
+        assert client.post("/v1/chat/completions", json=wire(sid, True, True)).status_code == 200
+        second = {
+            **wire(sid, True, True, [
+                {"role": "system", "content": "Stable system."},
+                {"role": "user", "content": RAW, "metadata": {"chat_turn_ref": f"chat:{sid}:1:user"}},
+                {"role": "assistant", "content": "Answer."},
+                {"role": "user", "content": "Second."},
+            ]),
+            "chat_history_start_ref": anchor,
+        }
+        assert client.post("/v1/chat/completions", json=second).status_code == 200
+        assert [m.content for m in service.calls[-1]["messages"]] == [
+            "Stable system.",
+            RAW + SUFFIX,
+            "Answer.",
+            "Second." + SUFFIX,
+        ]
+        assert app.state.chat_session_store.get(sid).local_memory_source_turns() == frozenset({1, 2})

@@ -1,31 +1,47 @@
-# 【LLM-Test 后端依赖】
+# 【LLM-Test 后端与推理依赖（SGLang 1.0.0 / CUDA 13.0 / Jetson Thor aarch64）】
 # ============================================================
-# ⚠️ 重要：Python 版本必须是 3.12（PyTorch 不支持 3.14）
+# ⚠️ 重要：Python 版本必须是 3.12（使用 uv 管理 .sglang 虚拟环境）
+# 安装 uv（如尚未安装）：
+#   curl -LsSf https://astral.sh/uv/install.sh | sh
 # ============================================================
-
+#
 # ============================================================
-# ⚠️ 重要：安装 uv 包管理器（如果尚未安装）
-# 使用 curl 下载脚本并通过 sh 执行：
-# curl -LsSf https://astral.sh/uv/install.sh | sh
-# 如果系统没有 curl，可以使用 wget：
-# wget -qO- https://astral.sh/uv/install.sh | sh
+# 推荐完整安装步骤（按顺序执行）
 # ============================================================
-
+# 1. 先从 PyTorch cu130 源安装匹配的 CUDA 13.0 PyTorch 三件套：
+#    uv pip install torch==2.14.1+cu130 torchvision==0.29.1+cu130 torchaudio==2.11.0+cu130 \
+#      --index-url https://download.pytorch.org/whl/cu130 \
+#      --extra-index-url https://pypi.org/simple \
+#      --index-strategy unsafe-best-match
+#
+# 2. 安装 SGLang 1.0.0 与本项目后端/Agent 依赖：
+#    （SGLang 1.0.0 的 sglang / sglang-kernel==0.4.11 / sgl-deep-ep / sgl-deep-gemm /
+#      sgl-flash-mla / flashinfer-python[cu13]==0.7.4 等均已提供官方 PyPI aarch64 wheel）
+#    uv pip install -r requirements/requirements_for_sglang.txt \
+#      --extra-index-url https://download.pytorch.org/whl/cu130 \
+#      --index-strategy unsafe-best-match
+#
+# 3. 安装与 flashinfer-python==0.7.4 精确匹配的 FlashInfer 预编译内核与 cubin：
+#    uv pip install flashinfer-cubin==0.7.4 --index-url https://flashinfer.ai/whl
+#    # Jetson Thor (SM110a) 仅拉取 shim + sm110a provider（~208 MB，避免下载其余架构的 ~1.7 GB）：
+#    uv pip install --no-deps flashinfer-jit-cache==0.7.4+cu130 --index-url https://flashinfer.ai/whl/cu130
+#    uv pip install flashinfer-jit-cache-sm110a==0.7.4+cu130 --index-url https://flashinfer.ai/whl/cu130
+#    # 如需跨多种 GPU 架构通用，可直接安装全架构 shim：
+#    # uv pip install flashinfer-jit-cache==0.7.4+cu130 --index-url https://flashinfer.ai/whl/cu130
+#
+# 编译缓存说明：
+#   SGLang 1.0.0+ 原生通过单一环境变量 SGLANG_CACHE_DIR（默认 ~/.cache/sglang）统一管理
+#   Triton / FlashInfer / TorchInductor / CUDA ComputeCache / DeepGEMM / TileLang / Humming 缓存。
+#   scripts/1_A_start_sglang.sh 与 scripts/manage_sglang_compile_cache.sh 已对齐该官方路径。
 # ============================================================
-# 核心依赖
-# 直接 uv pip install -r requirements_for_sglang.txt
-# 但有些依赖需要特殊安装，比如指定 CUDA 版本的 torch，详见注释
-# ============================================================
-
-# 用户备忘：sglang 0.5.18 之后 升级了 pytorch 版本至 torch 2.13.0，并且统一了多个依赖的编译缓存文件路径——估计与我们 `scripts/1_A_start_sglang.sh` 中设定的不一致。要求：以更新后的官方路径为准。
 
 # 配置文件解析；远程访问安全模块复用 PyYAML 读取安全配置与用户密码簿。
 PyYAML>=6.0
 
 # Web 框架；远程访问安全接口与帐号校验复用现有 FastAPI、Pydantic。
 fastapi>=0.104.0
-# 安全网关 WebSocket 回归使用 websockets-sansio，要求 Uvicorn 0.35.0 起支持。
-uvicorn[standard]>=0.35.0
+# SGLang 1.0.0 要求 uvicorn>=0.51；安全网关 WebSocket 回归依赖 websockets-sansio。
+uvicorn[standard]>=0.51
 # 安全网关回归显式使用异步 WebSocket 客户端及 proxy=None，避免依赖传递安装。
 websockets>=15.0
 pydantic>=2.5.0
@@ -34,74 +50,42 @@ pydantic>=2.5.0
 python-multipart>=0.0.6
 httpx>=0.25.0
 
-# 模型和推理
-# Verified working together in the current .sglang environment.
-transformers==5.12.1
+# SGLang 1.0.0 推理引擎与模型核心依赖（与 .sglang 实测兼容版本对齐）
+# PyTorch 需先按上方步骤 1 从 cu130 源安装：
+#   torch==2.14.1+cu130, torchvision==0.29.1+cu130, torchaudio==2.11.0+cu130
+sglang==1.0.0
+transformers==5.19.0
 huggingface-hub==1.31.0
-tokenizers==0.22.2
+tokenizers==0.23.2
 
-sentencepiece>=0.2.0          # Qwen3/Qwen3-VL tokenizer（不由 sglang[all] 自动安装）
+sentencepiece==0.2.1          # SGLang 1.0.0 固定版本（0.2.2 在部分多模态 tokenizer 存在兼容问题）
 einops>=0.8.0                 # Qwen-VL 视觉 attention（ViT 内部 einsum 操作）
-timm>=1.0.0                   # 视觉编码器骨干网络（Qwen3-VL SigLIP/ViT backbone）
+timm==1.0.25                  # 视觉编码器骨干网络（与 SGLang 1.0.0 要求一致）
 
 # 本地浏览器语音输入的 CPU ONNX VAD（安装到同一 .sglang uv 环境）
 silero-vad==6.2.0
 
-# SGLang 推理引擎 (需要特殊安装，详见注释) 
-sglang==0.5.17
-# uv pip install --upgrade --prerelease=allow sglang==0.5.17
-# 可不用装 sglang[all] 
-
-# 特殊步骤：装 sglang-kernel wheel
-# uv pip uninstall sglang-kernel || true && uv pip install --no-deps whl/sglang_kernel-0.4.6.post1+cu130-cp310-abi3-manylinux2014_aarch64.whl
-
-# flash-cubin 版本可能和 flashinfer-python 版本不一致，可能会导致某些 sglang 版本报错，最好去自己下、自己安装： `https://github.com/flashinfer-ai/flashinfer/releases/tag/v0.6.17` 
-
-# 💌 特殊步骤：sglang 0.5.17 版本的 [torch 2.11.0]👇
-# uv pip install torch==2.11.0 torchvision==0.26.0 torchaudio==2.11.0 --index-url https://download.pytorch.org/whl/cu130
-
-# LLM工具调用
+# LLM 工具调用与网页检索
 smolagents==1.22.0
 litellm==1.82.3
 mcp==1.26.0
 curl_cffi>=0.15.0
 trafilatura>=2.0.0
 readability-lxml>=0.8.4.1
-# 某个需要单独下载的子依赖
 chardet>=7.4.3
 crawl4ai==0.9.3
 # Directly pin the Python binding used by the browser skill.  Crawl4AI also
 # depends on Playwright, but a transitive-only dependency would let an
 # environment refresh silently change the tested browser/runtime pairing.
 playwright==1.63.0
-
-
 # 浏览器 skill 复用本环境中的 Python Playwright（crawl4ai 的依赖），不需要安装 npm 全局 playwright-cli。
 
-
 # ============================================================
-# LLM 推理依赖的正确与错误示例
-# ============================================================
-
-# PyTorch - 必须使用 NVIDIA PyPI 源安装（从 0.5.11 起，pytorch 从 2.9 升级到了 2.11
-# ✅ 正确:
-#   uv pip install torch==2.11.0 torchvision==0.26.0 torchaudio==2.11.0 --index-url https://download.pytorch.org/whl/cu130
-# ❌ 错误:
-#   pip install torch  # 标准源没有 aarch64 版本或无 GPU 加速
-
-# SGLang - 推理引擎
-# ✅ 正确:
-#   uv pip install sglang==0.5.15
-#   uv pip install whl/sglang_kernel-0.4.4+cu130-cp310-abi3-manylinux2014_aarch64.whl
-# ❌ 错误:
-#   pip install sglang  # 可能版本不匹配或缺少依赖
-
-# ============================================================
-# 工具库
+# 工具库与文档处理
 # ============================================================
 
-# 图片处理
-Pillow>=10.0.0
+# 图片处理（SGLang 1.0.0 Rust 多模态管线要求 pillow<13）
+Pillow>=10.0.0,<13
 
 # read_file v7 document processing (model serving remains isolated)
 PyMuPDF>=1.26.0,<2.0
@@ -112,31 +96,10 @@ CairoSVG>=2.8.0,<3.0
 defusedxml>=0.7.1,<1.0
 ImageHash>=4.3.2,<5.0
 
-# 日志彩色输出
+# 日志彩色输出与系统监控
 colorama>=0.4.6
-
-# 系统监控
 psutil>=5.9.0
-
-# 类型检查存根
 types-psutil>=5.9.0
-
-# 配置文件解析 (标准库已包含 configparser)
-
-# ============================================================
-# 开发依赖 (可选)
-# ============================================================
-
-# 代码格式化
-# black>=23.0.0
-# isort>=5.12.0
-
-# 类型检查
-# mypy>=1.7.0
-
-# 测试框架
-# pytest>=7.4.0
-# pytest-asyncio>=0.21.0
 
 # Agent 本地语义记忆（复用已有 transformers/torch encoder）
 zvec==0.8.1
