@@ -73,7 +73,7 @@ webUI:
       # 用户消息头像图片路径；为空时使用默认图标。图片会以几何中心为中心裁切成圆角正方形。
       user_image_path: "~/Project/LLM-deployment/frontend/public/me.jpg"
       # 助手消息头像图片路径；为空时使用默认图标。图片会以几何中心为中心裁切成圆角正方形。
-      assistant_image_path: "~/Project/LLM-deployment/frontend/public/shige-avatar.png"
+      assistant_image_path: "~/Project/LLM-deployment/frontend/public/blue-knight-1.png"
       # 消息头像尺寸，单位 px；有效范围 24-96，超出范围会自动夹紧。
       size_px: 48
 
@@ -97,11 +97,11 @@ webUI:
 
     welcome:
       # 空会话欢迎标题（Text 模式与 Vision 模式共用）。
-      title: "💧"
+      title: null
       # Vision 模式空会话提示说明（仅在 Vision 模式展示）。
       vision_tips: "Tips: 点击“➕” 展开多模态复合输入功能"
       # 空会话欢迎图标图片路径（Text 模式与 Vision 模式共用）；为空时使用默认图标。支持透明图片，图片大于画布时按比例压缩。
-      icon_image_path: "~/Project/LLM-deployment/frontend/public/shige-welcome.png"
+      icon_image_path: "~/Project/LLM-deployment/frontend/public/qwen.png"
 
     message_templates:
       # 首次加载或用户选择“恢复默认”时使用；浏览器编辑不会回写此文件。

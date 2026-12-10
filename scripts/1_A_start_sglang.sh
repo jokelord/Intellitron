@@ -99,6 +99,14 @@ print('\n'.join([
     sh('MAMBA_FULL_MEMORY_RATIO',      yget(sg, 'mamba_full_memory_ratio')),
     sh('MAMBA_RADIX_CACHE_STRATEGY',   yget(sg, 'mamba_radix_cache_strategy')),
     sh('MAMBA_SSM_DTYPE',              yget(sg, 'mamba_ssm_dtype')),
+    sh('LINEAR_ATTN_BACKEND',          yget(sg, 'linear_attn_backend')),
+    sh('LINEAR_ATTN_PREFILL_BACKEND',  yget(sg, 'linear_attn_prefill_backend')),
+    sh('LINEAR_ATTN_DECODE_BACKEND',   yget(sg, 'linear_attn_decode_backend')),
+    sh('LINEAR_ATTN_VERIFY_BACKEND',   yget(sg, 'linear_attn_verify_backend')),
+    sh('PLE_OFFLOAD_EMBEDDING',        yget(sg, 'ple_offload_embedding')),
+    sh('PLE_OFFLOAD_BACKEND',          yget(sg, 'ple_offload_backend')),
+    sh('PLE_OFFLOAD_DIR',              os.path.expanduser(yget(sg, 'ple_offload_dir'))),
+    sh('QSA_INDEXER_DTYPE',            yget(sg, 'qsa_indexer_dtype')),
     sh('FP8_GEMM_BACKEND',             yget(sg, 'fp8_gemm_backend')),
     sh('FP4_GEMM_BACKEND',             yget(sg, 'fp4_gemm_backend')),
     sh('DISABLE_CUDA_GRAPH',           yget(sg, 'disable_cuda_graph')),
@@ -257,6 +265,19 @@ ARGS=(python3 -m sglang.launch_server
 [ -n "$MAMBA_FULL_MEMORY_RATIO" ] && ARGS+=(--mamba-full-memory-ratio "$MAMBA_FULL_MEMORY_RATIO")
 [ -n "$MAMBA_RADIX_CACHE_STRATEGY" ] && ARGS+=(--mamba-radix-cache-strategy "$MAMBA_RADIX_CACHE_STRATEGY")
 [ -n "$MAMBA_SSM_DTYPE" ] && ARGS+=(--mamba-ssm-dtype "$MAMBA_SSM_DTYPE")
+[ -n "$LINEAR_ATTN_BACKEND" ] && ARGS+=(--linear-attn-backend "$LINEAR_ATTN_BACKEND")
+[ -n "$LINEAR_ATTN_PREFILL_BACKEND" ] && ARGS+=(--linear-attn-prefill-backend "$LINEAR_ATTN_PREFILL_BACKEND")
+[ -n "$LINEAR_ATTN_DECODE_BACKEND" ] && ARGS+=(--linear-attn-decode-backend "$LINEAR_ATTN_DECODE_BACKEND")
+[ -n "$LINEAR_ATTN_VERIFY_BACKEND" ] && ARGS+=(--linear-attn-verify-backend "$LINEAR_ATTN_VERIFY_BACKEND")
+case "$PLE_OFFLOAD_EMBEDDING" in
+    true)  ARGS+=(--ple-offload-embedding) ;;
+    false) ARGS+=(--no-ple-offload-embedding) ;;
+    '')    ;;
+    *)     echo "❌ ple_offload_embedding 必须是 true、false 或 null，当前值: $PLE_OFFLOAD_EMBEDDING"; exit 1 ;;
+esac
+[ -n "$PLE_OFFLOAD_BACKEND" ] && ARGS+=(--ple-offload-backend "$PLE_OFFLOAD_BACKEND")
+[ -n "$PLE_OFFLOAD_DIR" ] && ARGS+=(--ple-offload-dir "$PLE_OFFLOAD_DIR")
+[ -n "$QSA_INDEXER_DTYPE" ] && ARGS+=(--qsa-indexer-dtype "$QSA_INDEXER_DTYPE")
 [ -n "$FP8_GEMM_BACKEND" ] && ARGS+=(--fp8-gemm-backend "$FP8_GEMM_BACKEND")
 [ -n "$FP4_GEMM_BACKEND" ] && ARGS+=(--fp4-gemm-backend "$FP4_GEMM_BACKEND")
 [ "$DISABLE_CUDA_GRAPH" = "true" ] && ARGS+=(--disable-decode-cuda-graph --disable-prefill-cuda-graph)

@@ -681,3 +681,147 @@ def test_generate_uses_text_adapter_for_new_protocol(read_file_tool):
 
     assert result.tool_calls[0].function.name == "read_file"
     assert result.tool_calls[0].function.arguments == {"file_path": "/tmp/a"}
+
+
+def _make_native_step_agent(chunks_list: list[dict]):
+    from smolagents.memory import ActionStep, TaskStep
+    from smolagents.tools import Tool
+    from backend.agent.agent_runner import SmartToolCallingAgent
+
+    executed: list[str] = []
+
+    class RecordingReadFile(Tool):
+        name = "read_file"
+        description = "Read a file."
+        inputs = {
+            "file_path": {
+                "type": "string",
+                "description": "Path to file.",
+            }
+        }
+        output_type = "string"
+
+        def forward(self, file_path: str) -> str:
+            executed.append(file_path)
+            return f"contents:{file_path}"
+
+    service = SimpleNamespace(
+        config=SimpleNamespace(
+            model=SimpleNamespace(max_image_dimension=1280),
+            inference=SimpleNamespace(
+                tool_protocol="qwen35-native",
+                capture_raw_tool_calls=False,
+            ),
+        ),
+        chat=lambda **kwargs: iter(chunks_list),
+        get_stream_usage=lambda *args, **kwargs: None,
+        discard_stream_usage=lambda *args, **kwargs: None,
+    )
+    session = SimpleNamespace(
+        tool_protocol="qwen35-native",
+        session_id="native-step-test",
+        current_agent_name="basic_agent",
+    )
+    model = LocalLLMModel(llm_service=service, session=session)
+    agent = SmartToolCallingAgent(
+        tools=[RecordingReadFile()],
+        model=model,
+        stream_outputs=True,
+        tool_protocol="qwen35-native",
+        verbosity_level=0,
+    )
+    agent._agent_session = session
+    agent.memory.steps = [TaskStep(task="Inspect files")]
+    return agent, ActionStep(step_number=1, timing=SimpleNamespace(start_time=0.0, end_time=0.0)), executed
+
+
+def test_native_step_stream_executes_inline_qwen4_multi_tool_calls():
+    from smolagents.agents import ActionOutput
+    from smolagents.models import ChatMessageStreamDelta
+    from backend.agent.agent_runner import RawToolCallDebug
+
+    raw = (
+        "Now let me read the core logic files."
+        "<tool_call>\n<function=read_file>\n<parameter=file_path>\n/tmp/a.swift\n</parameter>\n</function>\n</tool_call>"
+        "<tool_call>\n<function=read_file>\n<parameter=file_path>\n/tmp/b.swift\n</parameter>\n</function>\n</tool_call>"
+    )
+    chunks = [{"content": raw[i : i + 7]} for i in range(0, len(raw), 7)]
+    agent, step, executed = _make_native_step_agent(chunks)
+
+    events = list(agent._step_stream(step))
+    action_outputs = [e for e in events if isinstance(e, ActionOutput)]
+    debug_events = [e for e in events if isinstance(e, RawToolCallDebug)]
+    visible_text = "".join(
+        e.content or ""
+        for e in events
+        if isinstance(e, ChatMessageStreamDelta) and not getattr(e, "reasoning", False)
+    )
+
+    assert executed == ["/tmp/a.swift", "/tmp/b.swift"]
+    assert action_outputs and action_outputs[-1].is_final_answer is False
+    assert visible_text == "Now let me read the core logic files."
+    assert "<tool_call>" not in visible_text
+    assert [(d.source, d.raw_tool_call) for d in debug_events] == [("model_text", raw)]
+
+
+def test_native_step_stream_rejects_inline_qwen4_unknown_param_with_parsing_error():
+    from smolagents.utils import AgentParsingError
+
+    raw = (
+        "Let me start by reading all the specified files."
+        "<tool_call>\n<function=read_file>\n<parameter=path>\n/tmp/AppDelegate.swift\n</parameter>\n</function>\n</tool_call>"
+    )
+    chunks = [{"content": raw[i : i + 9]} for i in range(0, len(raw), 9)]
+    agent, step, executed = _make_native_step_agent(chunks)
+
+    with pytest.raises(AgentParsingError, match="path"):
+        list(agent._step_stream(step))
+    assert executed == []
+
+
+def test_native_step_stream_handles_qwen4_provider_tool_calls_and_rejects_invalid_param():
+    from smolagents.agents import ActionOutput
+    from smolagents.utils import AgentParsingError
+
+    valid_chunks = [
+        {"content": "Now let me read the core logic files."},
+        {
+            "tool_calls": [
+                {
+                    "index": 0,
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": '{"file_path":"/tmp/a.swift"}'},
+                },
+                {
+                    "index": 1,
+                    "id": "call_2",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": '{"file_path":"/tmp/b.swift"}'},
+                },
+            ]
+        },
+    ]
+    agent, step, executed = _make_native_step_agent(valid_chunks)
+    events = list(agent._step_stream(step))
+    action_outputs = [e for e in events if isinstance(e, ActionOutput)]
+    assert executed == ["/tmp/a.swift", "/tmp/b.swift"]
+    assert action_outputs and action_outputs[-1].is_final_answer is False
+
+    invalid_chunks = [
+        {"content": "Let me start by reading."},
+        {
+            "tool_calls": [
+                {
+                    "index": 0,
+                    "id": "call_bad",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": '{"path":"/tmp/AppDelegate.swift"}'},
+                }
+            ]
+        },
+    ]
+    agent_bad, step_bad, executed_bad = _make_native_step_agent(invalid_chunks)
+    with pytest.raises(AgentParsingError, match="path"):
+        list(agent_bad._step_stream(step_bad))
+    assert executed_bad == []

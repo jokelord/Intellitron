@@ -1,0 +1,167 @@
+# ============================================================
+# 模型基本信息（原 *-config-model.yaml 中的 model 段已合并至此）
+# tensor_parallel_size / max_context_length 已去重，仅保留引擎侧：
+#   SGLang: sglang.tensor_parallel_size / sglang.max_context_length
+#   vLLM:   vllm.tensor_parallel_size / vllm.max_model_len
+# backend ModelConfig.tensor_parallel_size / max_context_length 会 fallback 读取引擎侧。
+# 图片相关 5 项已迁移至 config/config-vision.yaml 的 vision_upload 段。
+# ============================================================
+model:
+  # 模型权重路径（本地路径或 HuggingFace 模型ID）
+  model_path: ~/Project/LLM-weight/Qwen4-35B-A3B-NVFP4/
+  # 模型名称（用于日志和前端显示）
+  model_name: Qwen4-35B-A3B-NVFP4
+  # 模型类型: text | vision
+  # 当设置为 vision 时，前端将启用视觉聊天模式（图片上传/摄像头拍照）
+  model_type: vision
+
+inference:
+  # Native Qwen tool dialect for newly initialized Agent contexts.
+  tool_protocol: qwen35-native
+  # Qwen4 使用 checkpoint 原生 encoding_qwen4（sglang.chat_template: null）与 SGLang 自动识别的 qwen4 tool_call_parser。
+  # 若开启 capture_raw_tool_calls，则会发送 tool_choice="none" + raw_request_tools，导致 SGLang 在未配置自定义 Jinja 模板时丢弃 <tools> Schema；因此此处必须保持 false。
+  capture_raw_tool_calls: false
+  # 采样温度（0.0-2.0，越高越随机）
+  temperature: 0.1
+  # Top-P 核采样（0.0-1.0）
+  top_p: 0.95
+  # Top-K 采样（0表示禁用）
+  top_k: 50
+  # 单次请求允许生成的最大输出 token 数（不是模型总上下文长度）
+  max_tokens: 65536
+  # 重复惩罚因子（1.0表示无惩罚）
+  repetition_penalty: 1.02
+  # 是否启用流式输出
+  stream: true
+  # 请求超时时间（秒，默认90分钟）
+  timeout: 5400
+  # 是否在流式请求中注入 stream_options（include_usage/continuous_usage_stats），
+  # 让 SGLang/vLLM 返回权威 token usage（含 image_tokens 多模态细分）。
+  # 关闭后流式 token 统计回退到本地估算（transformers tokenizer + 每图 512 估算）。
+  stream_usage_stats: true
+
+
+# ============================================================
+# SGLang 后端配置（Qwen4-35B-A3B-NVFP4 / Jetson Thor SM110）
+# 参考官方 Cookbook：https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen4
+# ============================================================
+sglang:
+  # SGLang 服务主机地址（本仓库 security_preflight 强制仅监听回环 127.0.0.1，
+  # 局域网访问请经由 scripts/6_start_gateway.sh 同源 HTTPS 网关转发；不可改为 0.0.0.0）
+  host: 127.0.0.1
+  # 本机推理服务统一端口（非容器部署的 sglang / vllm 共用）
+  port: 30000
+  # 推理解析器：Qwen4 官方 cookbook 推荐 auto（按 checkpoint 元数据/模板自动识别）
+  reasoning_parser: auto
+  # 聊天模板：留空（null）以使用 Qwen4 checkpoint 自带的 encoding_qwen4 / tokenizer 协议；
+  # 若后续确认需强制使用旧版缓存稳定 Jinja，再指向 config/chat-templates/qwen-native-cache-stable.jinja
+  chat_template: null
+  # 工具调用解析器：Qwen4 官方 cookbook 推荐 auto
+  tool_call_parser: auto
+  # 是否禁用 CUDA 图优化（1.0.0 起 true 映射为 --disable-decode-cuda-graph --disable-prefill-cuda-graph）
+  disable_cuda_graph: false
+  # 为小 batch decode 预先捕获并复用 CUDA Graph（1.0.0 映射为 --cuda-graph-max-bs-decode）
+  cuda_graph_max_bs: null
+  # 张量并行大小（Thor 单卡必须设为 1，对应 --tp-size 1 / --tp 1）
+  tensor_parallel_size: 1
+  # 上下文长度（传递给 SGLang 的 --context-length；Qwen4 原生最大支持 1,048,576）
+  max_context_length: 280000
+  # 最大并行推理请求数（--max-running-requests，同时处于运行态的最大请求数）
+  max_running_requests: 3
+  # 内存使用比例（--mem-fraction-static，0.0-1.0）
+  # 注意：Qwen4-35B-A3B-NVFP4 权重（含 ~19 GiB FP8 PLE）约 44 GiB；
+  # 官方 128 GB UMA（DGX Spark）cookbook 建议 0.65 以预留 ~27-31 GiB 系统/冷编译余量，
+  # 如在 Thor UMA 首次编译出现内存压力，可下调至 0.65 并将 compile_max_jobs 设为 1。
+  mem_fraction_static: 0.6
+  # FlashInfer NVFP4 首次/失效重编译会由 Ninja 启动多个 nvcc/cicc；Thor UMA 上每个
+  # cicc 可占 1GB 以上。限制为 1 可避免并行编译尖峰挤掉桌面/IDE（代价是编译更慢）。
+  compile_max_jobs: 4
+  # Triton 自身的 JIT 并发线程数；与 MAX_JOBS 分别控制两条编译路径。
+  triton_num_compile_threads: 4
+  # KV Cache 存储精度：Qwen4-NVFP4 官方配置不量化 KV cache，保持 null（auto）
+  kv_cache_dtype: null
+  # ========== Qwen4 Hybrid GDN + QSA + PLE 配置 ==========
+  # mamba 状态内存与完整 KV cache 内存比值（--mamba-full-memory-ratio）；
+  # 留 null 让 SGLang 按 Qwen4 的 40 层（30 GDN + 10 QSA）架构自动计算（勿沿用 Qwen3.8-27B 的 3.9）
+  mamba_full_memory_ratio: null
+  # hybrid 模型 mamba 前缀缓存策略（--mamba-radix-cache-strategy）；留 null 交由 Qwen4 默认策略管理
+  mamba_radix_cache_strategy: null
+  # mamba / GDN SSM 状态精度（--mamba-ssm-dtype）：按 Qwen4 cookbook 设为 bfloat16
+  mamba_ssm_dtype: bfloat16
+  # 线性注意力（GDN）默认后端（--linear-attn-backend）：triton / cutedsl / flashinfer 等；null = 由下方 prefill/decode 控制
+  linear_attn_backend: null
+  # 线性注意力 prefill 后端（--linear-attn-prefill-backend）：
+  # ⚠️ 注意：官方 cookbook 在 SM90/SM100/SM120 上使用 flashinfer，但 FlashInfer 0.7.4 的
+  #    chunk_gated_delta_rule 仅支持 SM80/SM90/SM100/SM120，在 Jetson Thor (SM110) 会触发
+  #    NotImplementedError("GDN prefill DSL kernel is unavailable")（SGLang 默认也仅对 SM90/SM100 启用）；
+  #    因此 Thor 上使用 triton（与下方 flashinfer decode 共享完全一致的 K-last SSM state 布局）。
+  linear_attn_prefill_backend: triton
+  # 线性注意力 decode 后端（--linear-attn-decode-backend）：按 Qwen4 cookbook 设为 flashinfer
+  # （FlashInfer 0.7.4 在 Thor SM110 上原生编译 sm_110a CuTe-DSL decode kernel；备选：triton）
+  linear_attn_decode_backend: flashinfer
+  # 线性注意力 speculative target-verify 后端（--linear-attn-verify-backend）；null = 跟随 decode 后端
+  linear_attn_verify_backend: null
+  # Qwen4 PLE n-gram embedding 是否卸载到主机内存：
+  #   false -> 传递 --no-ple-offload-embedding（按 NVFP4 cookbook 将 ~19 GiB FP8 PLE 留在 GPU/统一显存）
+  #   true  -> 传递 --ple-offload-embedding
+  #   null  -> 不传，由 SGLang 自动决定
+  ple_offload_embedding: false
+  # PLE 卸载主机存储方式（--ple-offload-backend）：pinned / file；仅卸载开启时生效，此处留 null
+  ple_offload_backend: null
+  # file 模式下的稀疏文件目录（--ple-offload-dir）；null = 默认 $SGLANG_CACHE_DIR/ple/<model>
+  ple_offload_dir: null
+  # QSA 压缩索引器缓存精度（--qsa-indexer-dtype）：auto / bfloat16 / fp8_e4m3
+  # ⚠️ 注意：官方 cookbook 在 SM90/SM100/SM120 上使用 fp8_e4m3，但当前 SGLang 平台检查仅放行
+  #    SM90/SM100（PR #55182 放行 SM90/SM100/SM120），在 Jetson Thor (SM110) 传 fp8_e4m3 会直接报
+  #    ValueError 拒绝启动；因此此处设为 bfloat16（若上游后续支持 SM110 可改回 fp8_e4m3）。
+  qsa_indexer_dtype: bfloat16
+  # speculative decoding 配置（Qwen4 内置 1 层 BF16 MTP，后续如需开启可设 NEXTN + 3/1/4）
+  speculative_algorithm: null
+  speculative_draft_model_path: null
+  # draft 模型的注意力后端（--speculative-draft-attention-backend）
+  speculative_draft_attention_backend: null
+  # DSPARK draft block size gamma（--speculative-dspark-block-size）
+  speculative_dspark_block_size: null
+  # draft 模型量化方式（--speculative-draft-model-quantization）
+  speculative_draft_model_quantization: null
+  # 是否信任远程代码（Qwen4 自定义 tokenizer/encoding 必须设为 true）
+  trust_remote_code: true
+  # 注意力后端：留 null，由 SGLang 为 Qwen4 的 10 层全注意力自动装配 QwenSparseAttnBackend（QSA）
+  attention_backend: null
+  # 多模态视觉编码器（ViT）注意力后端：triton_attn / sdpa 等；null = 自动选择
+  mm_attention_backend: null
+  # MoE 运行器后端（--moe-runner-backend）：auto / triton / flashinfer_cutlass / marlin / flashinfer_trtllm 等
+  # ⚠️ Qwen4-35B-A3B-NVFP4 为 256 专家 ModelOpt MIXED_PRECISION NVFP4 MoE：
+  #    在 Thor (SM110) 上设为 null/auto 会落入 flashinfer_trtllm（仅支持 SM100/SM103）导致加载失败，
+  #    因此显式指定 flashinfer_cutlass（备选：marlin，与 SM12x/DGX Spark W4A16 路径一致）。
+  moe_runner_backend: flashinfer_cutlass
+  # 量化格式：null = 由 checkpoint config.json 自动识别为 modelopt (MIXED_PRECISION)
+  quantization: null
+  # 调度策略：最长前缀匹配，提高多轮对话和 Agent 场景前缀缓存命中率
+  schedule_policy: lpm
+  # 返回 usage.prompt_tokens_details.cached_tokens，便于确认 prefix cache 命中
+  enable_cache_report: true
+  # FP8 GEMM 后端（--fp8-gemm-backend）：Thor SM110 使用 flashinfer_cutlass
+  fp8_gemm_backend: flashinfer_cutlass
+  # FP4(NVFP4) GEMM 后端（--fp4-gemm-backend）：Thor SM110 使用 flashinfer_cutlass
+  fp4_gemm_backend: flashinfer_cutlass
+  # 超长输入分块 prefill，避免长文本 prefill 峰值过高
+  chunked_prefill_size: 8192
+  # 模型计算数据类型：Hybrid GDN/Mamba 架构使用 bfloat16
+  dtype: bfloat16
+  # 视觉编码器像素数上下限（当前 SGLang 启动脚本未传，保留占位）
+  image_max_pixels: null
+  image_min_pixels: null
+
+# ============================================================
+# KV 缓存
+# ============================================================
+kv_cache:
+  # 注意：以下参数在当前 SGLang 版本中不支持，无法传递给 launch_server。
+  # enable_block_reuse 和 max_cache_size_mb 已废弃。
+  # 如果未来版本支持，可取消注释并调整脚本。
+  # 是否启用KV Cache块复用（NVFP4模型建议关闭）- 废弃
+  enable_block_reuse: null
+  # KV Cache最大容量（MB，0表示自动）- 废弃
+  # max_cache_size_mb = 20480  # 限制为 20GB（根据您的总内存 96GB 调整，留出足够空间给模型和推理）
+  max_cache_size_mb: null

@@ -531,7 +531,14 @@ def test_tilde_overall_template_and_parser_paths_reach_fake_container_launcher(s
     assert '<--tool-parser-plugin> </opt/llm-tool-parser-plugin.py>' in call
 
 @pytest.mark.parametrize('script_name', ['1_B_start_vllm_container_with_snapshots.sh', '1_C_start_vllm_container.sh'])
-@pytest.mark.parametrize('infer_path', sorted((PROJECT_ROOT / 'config').glob('qwen*config-infer.yaml')))
+@pytest.mark.parametrize(
+    'infer_path',
+    [
+        p
+        for p in sorted((PROJECT_ROOT / 'config').glob('qwen*config-infer.yaml'))
+        if 'vllm' in (yaml.safe_load(p.read_text()) or {})
+    ],
+)
 def test_selected_native_tool_parser_config_flows_to_launcher(script_name, infer_path, tmp_path):
     config = yaml.safe_load(infer_path.read_text())
     assert config['inference']['capture_raw_tool_calls'] is True

@@ -499,7 +499,7 @@ def test_stderr_to_stdout_redirection_and_quoted_operators(tmp_path):
     policy = CommandPolicy(
         command_mode="restricted_shell",
         command_cwd_allowlist=(str(root),),
-        file_executables=("cat", "cut", "grep"),
+        file_executables=("cat", "cut", "grep", "ls", "head"),
         file_roots=(str(root),),
         work_dir=str(root),
     )
@@ -510,6 +510,14 @@ def test_stderr_to_stdout_redirection_and_quoted_operators(tmp_path):
         "2>&1 python -V",
         f"cd {root} 2>&1 && cat inside.txt 2>&1",
         "echo a 2>&1&&echo b 2>&1",
+        "echo hi 2>/dev/null",
+        "echo hi 2> /dev/null",
+        "echo hi >/dev/null",
+        "echo hi 1>/dev/null",
+        "echo hi &>/dev/null",
+        f"ls {root} && ls {root} 2>/dev/null | head -30",
+        "echo hi 2>/dev/null&&echo ok",
+        "2>/dev/null echo hi",
         'grep ">" inside.txt',
         'cut -d "|" -f 1 inside.txt',
         'echo "&&"',
@@ -517,13 +525,22 @@ def test_stderr_to_stdout_redirection_and_quoted_operators(tmp_path):
         decision = policy.evaluate_shell(allowed_cmd)
         assert decision.allowed is True, (allowed_cmd, decision)
 
-    bare = policy.evaluate_shell("2>&1")
-    assert bare.allowed is False
-    assert bare.reason_code == "invalid_shell"
+    for bare_cmd in ("2>&1", "2>/dev/null", ">/dev/null", "&>/dev/null"):
+        bare = policy.evaluate_shell(bare_cmd)
+        assert bare.allowed is False, bare_cmd
+        assert bare.reason_code == "invalid_shell", (bare_cmd, bare)
 
     for denied_cmd in (
         "python a.py > out.json 2>/dev/null",
-        "echo hi 2>/dev/null",
+        "echo hi 2>/dev/nullx",
+        "echo hi 2>/dev/null/a",
+        "echo hi 2>>/dev/null",
+        "echo hi 2>&/dev/null",
+        "echo hi 0>/dev/null",
+        "echo hi > /tmp/x",
+        "echo hi 2>/dev/null > /tmp/x",
+        "echo hi &>/etc/profile",
+        "cat < /etc/passwd",
         "echo hi >&2",
         "echo hi 1>&2",
         "echo hi 2>&10",
@@ -533,7 +550,21 @@ def test_stderr_to_stdout_redirection_and_quoted_operators(tmp_path):
         decision = policy.evaluate_shell(denied_cmd)
         assert decision.allowed is False, denied_cmd
         assert decision.reason_code == "dangerous_redirection", (denied_cmd, decision)
+        assert "2>&1" in (decision.display_reason or "")
+        assert "/dev/null" in (decision.display_reason or "")
         assert "Remove 2>&1" not in (decision.display_reason or "")
+
+    segments, has_pipe = CommandPolicy._split_shell_segments(
+        CommandPolicy._shell_tokens("ls a 2>/dev/null | head -n 5")
+    )
+    assert segments == [["ls", "a"], ["head", "-n", "5"]]
+    assert has_pipe is True
+
+    heredoc_segments, heredoc_pipe = CommandPolicy._split_shell_segments(
+        CommandPolicy._shell_tokens("python3 - <<'EOF' 2>/dev/null\nprint(1)\nEOF")
+    )
+    assert heredoc_segments == [["python3", "-"]]
+    assert heredoc_pipe is False
 
 
 def test_interpreter_pipeline_only_blocks_pipe_into_interpreter():
@@ -732,3 +763,487 @@ def test_protected_environment_overrides_block_new_variables_and_prefixes(var_na
     env_decision = policy.evaluate_shell(f"env {var_name}=x python -V")
     assert env_decision.allowed is False
     assert env_decision.reason_code == "protected_environment_override"
+
+
+def test_expanded_readonly_and_archive_executables_and_guards(tmp_path):
+    from backend.config import get_config
+
+    root = tmp_path / "allowed"
+    root.mkdir()
+    cfg = get_config().agent
+    policy = CommandPolicy(
+        command_mode="restricted_shell",
+        allowed_executables=cfg.allowed_executables,
+        file_executables=cfg.command_file_executables,
+        file_roots=(str(root),),
+        work_dir=str(root),
+        custom_blacklist=cfg.command_blacklist,
+    )
+
+    new_file_execs = (
+        "ar",
+        "bzcat",
+        "dpkg-deb",
+        "file",
+        "hexdump",
+        "jq",
+        "md5sum",
+        "nm",
+        "objdump",
+        "od",
+        "readelf",
+        "readlink",
+        "realpath",
+        "sha256sum",
+        "stat",
+        "strings",
+        "unzip",
+        "xxd",
+        "xzcat",
+        "zcat",
+        "zipinfo",
+        "zstdcat",
+    )
+    for exe in new_file_execs:
+        if exe == "ar":
+            ok_cmd = f"ar t {root}/pkg.deb"
+            bad_cmd = "ar t /etc/passwd"
+        elif exe == "jq":
+            ok_cmd = f"jq '.foo' {root}/data.json"
+            bad_cmd = "jq '.foo' /etc/passwd"
+        else:
+            ok_cmd = f"{exe} {root}/sample.bin"
+            bad_cmd = f"{exe} /etc/passwd"
+        assert policy.evaluate_shell(ok_cmd).allowed is True, ok_cmd
+        denied = policy.evaluate_shell(bad_cmd)
+        assert denied.allowed is False, bad_cmd
+        assert denied.reason_code == "command_path_not_allowed", (bad_cmd, denied)
+
+    # basename and dirname are pure string utilities, not file-reading commands.
+    assert policy.evaluate_shell("basename /etc/passwd").allowed is True
+    assert policy.evaluate_shell("dirname /etc/passwd").allowed is True
+
+    # jq option handling, inline filter, multi-arg --arg/--rawfile, -f, -L
+    for ok_cmd in (
+        f"jq -r '.items[0]' {root}/data.json",
+        f"jq --arg path /api/v1 '.x == $path' {root}/data.json",
+        f"jq --argjson count 5 '.n == $count' {root}/data.json",
+        f"jq -L {root}/lib '.foo' {root}/data.json",
+        f"jq -f {root}/prog.jq {root}/data.json",
+        f"jq --from-file={root}/prog.jq {root}/data.json",
+        f"jq --rawfile raw {root}/note.txt '.x' {root}/data.json",
+        f"unzip -l {root}/a.zip",
+        f"unzip -p {root}/a.zip dir/file.txt",
+        f"unzip {root}/a.zip -d {root}/out",
+        f"unzip -P p/ass {root}/a.zip",
+        f"dpkg-deb -W --showformat='${{Package}}/${{Version}}\\n' {root}/pkg.deb",
+        f"dpkg-deb -W --showformat '${{Package}}/${{Version}}\\n' {root}/pkg.deb",
+        f"stat -c '%n/%s' {root}/a.txt",
+        f"stat --format='%n/%s' {root}/a.txt",
+        f"stat --printf='%n/%s\\n' {root}/a.txt",
+        f"hexdump -e '16/1 \"%02x \" \"\\n\"' {root}/a.bin",
+        f"file -b {root}/a.bin",
+        f"file --brief {root}/a.bin",
+        f"file -F / {root}/a.bin",
+        f"ar -tD {root}/pkg.deb",
+        f"ar -t {root}/pkg.deb",
+        f"ar -t {root}/d.a",
+        f"ar -v -t {root}/d.a",
+        "ar t d.a",
+        f"ar p {root}/pkg.deb data.tar.xz",
+        f"ar x {root}/pkg.deb",
+    ):
+        decision = policy.evaluate_shell(ok_cmd)
+        assert decision.allowed is True, (ok_cmd, decision)
+
+    for bad_path_cmd in (
+        f"jq --rawfile data /etc/passwd '.x' {root}/data.json",
+        f"jq --slurpfile data /etc/passwd '.x' {root}/data.json",
+        f"jq --argfile data /etc/passwd '.x' {root}/data.json",
+        f"jq -f /etc/passwd {root}/data.json",
+        f"jq -f/etc/passwd {root}/data.json",
+        f"jq --from-file /etc/passwd {root}/data.json",
+        f"jq --from-file=/etc/passwd {root}/data.json",
+        f"jq -f {root}/prog.jq /etc/passwd",
+        f"jq --from-file={root}/prog.jq /etc/passwd",
+        f"jq -L /etc '.x' {root}/data.json",
+        f"jq -L/etc '.x' {root}/data.json",
+        f"unzip {root}/a.zip -d /tmp/outside",
+        f"unzip {root}/a.zip -d/tmp/outside",
+        f"ar --output /tmp/outside x {root}/pkg.deb",
+        f"ar --output=/tmp/outside x {root}/pkg.deb",
+        f"hexdump -f /etc/passwd {root}/a.bin",
+        f"dpkg-deb -W --showformat='${{Package}}/${{Version}}\\n' /etc/passwd",
+        f"stat --format='%n/%s' /etc/passwd",
+    ):
+        decision = policy.evaluate_shell(bad_path_cmd)
+        assert decision.allowed is False, bad_path_cmd
+        assert decision.reason_code == "command_path_not_allowed", (bad_path_cmd, decision)
+
+    # file -f / --files-from / -C / --compile YAML blacklist
+    for bad_file_cmd in (
+        f"file -f {root}/list.txt",
+        f"file -f{root}/list.txt",
+        "file -f./list.txt",
+        f"file -bf {root}/list.txt",
+        f"file --files-from {root}/list.txt",
+        f"file --files-from={root}/list.txt",
+        "file -C",
+        "file -bC",
+        "file --compile",
+    ):
+        decision = policy.evaluate_shell(bad_file_cmd)
+        assert decision.allowed is False, bad_file_cmd
+        assert decision.reason_code == "custom_blacklist", (bad_file_cmd, decision)
+
+    # ar delete & MRI mode guards (both shell and argv, including env-wrapped)
+    for bad_ar_delete in (
+        f"ar d {root}/a.a x.o",
+        f"ar dv {root}/a.a x.o",
+        f"ar -d {root}/a.a x.o",
+        f"ar -dv {root}/a.a x.o",
+        f"ar -v -d {root}/a.a x.o",
+        f"ar -v d {root}/a.a x.o",
+        f"ar -v -- d {root}/a.a x.o",
+        f"ar -l foo d {root}/a.a x.o",
+        f"ar -lfoo d {root}/a.a x.o",
+        f"ar -ltest d {root}/a.a x.o",
+        f"ar -vltest d {root}/a.a x.o",
+        f"ar -- d {root}/a.a x.o",
+        f"ar --target elf64-littleaarch64 d {root}/a.a x.o",
+        f"ar --target=elf64-littleaarch64 -dv {root}/a.a x.o",
+        f"env ar d {root}/a.a x.o",
+    ):
+        decision = policy.evaluate_shell(bad_ar_delete)
+        assert decision.allowed is False, bad_ar_delete
+        assert decision.reason_code == "ar_delete_not_allowed", (bad_ar_delete, decision)
+    assert policy.evaluate_argv(("ar", "d", f"{root}/a.a", "x.o")).reason_code == "ar_delete_not_allowed"
+    assert policy.evaluate_argv(("ar", "-v", "d", f"{root}/a.a", "x.o")).reason_code == "ar_delete_not_allowed"
+
+    for bad_ar_mri in ("ar -M", "ar M", "ar -vM", "ar -v M", "env ar -M"):
+        decision = policy.evaluate_shell(bad_ar_mri)
+        assert decision.allowed is False, bad_ar_mri
+        assert decision.reason_code == "ar_mri_mode_not_allowed", (bad_ar_mri, decision)
+
+    # binutils --plugin and @response files
+    for bad_plugin in (
+        f"ar --plugin /tmp/evil.so t {root}/a.a",
+        f"ar --plugin=/tmp/evil.so t {root}/a.a",
+        f"nm --plugin /tmp/evil.so {root}/a.o",
+        f"objdump --plugin=/tmp/evil.so -d {root}/a.o",
+        f"readelf --plugin=/tmp/evil.so -h {root}/a.o",
+        f"strings --plugin=/tmp/evil.so {root}/a.o",
+        f"env nm --plugin /tmp/evil.so {root}/a.o",
+    ):
+        decision = policy.evaluate_shell(bad_plugin)
+        assert decision.allowed is False, bad_plugin
+        assert decision.reason_code == "binutils_plugin_not_allowed", (bad_plugin, decision)
+
+    for bad_resp in (
+        "ar @args.txt",
+        "ar t -- @args.txt",
+        "nm @args.txt",
+        "objdump @args.txt",
+        "readelf @args.txt",
+        "strings @args.txt",
+    ):
+        decision = policy.evaluate_shell(bad_resp)
+        assert decision.allowed is False, bad_resp
+        assert decision.reason_code == "binutils_response_file_not_allowed", (bad_resp, decision)
+
+
+def test_bounded_path_globs_and_per_segment_expansion_isolation(tmp_path):
+    root = tmp_path / "allowed"
+    sub = root / "sub"
+    sub.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.js").write_text("secret\n", encoding="utf-8")
+    (outside / "secret.txt").write_text("secret\n", encoding="utf-8")
+    (sub / "a.js").write_text("needle\n", encoding="utf-8")
+    (sub / "b.js").write_text("other\n", encoding="utf-8")
+    (sub / "internal_link.js").symlink_to(sub / "a.js")
+    (sub / "unrelated_link.txt").symlink_to(outside / "secret.txt")
+
+    policy = CommandPolicy(
+        command_mode="restricted_shell",
+        command_cwd_allowlist=(str(root),),
+        file_executables=("cat", "curl", "grep", "jq", "ls", "rg", "wget"),
+        file_roots=(str(root),),
+        work_dir=str(sub),
+        shell_home=str(root),
+    )
+
+    # Allowed bounded globs & per-segment expansion isolation
+    for allowed_cmd in (
+        f"ls {sub}/*.js",
+        f"grep -c 'needle' {sub}/*.js",
+        f"grep -o 'needle' {sub}/*.js",
+        "cat *.js",
+        "cat ./*.js",
+        "ls ~/sub/*.js",
+        f"env cat {sub}/*.js",
+        f'python3 -c "print(\'$x\')" && ls {sub}',
+        f"echo $HOME && grep -c 'needle' {sub}/*.js",
+        f"jq '.foo[]' {sub}/*.js",
+    ):
+        decision = policy.evaluate_shell(allowed_cmd)
+        assert decision.allowed is True, (allowed_cmd, decision)
+
+    # Non-path unquoted globs and dynamic expansions denied
+    for dynamic_cmd in (
+        f"grep foo* {sub}/a.js",
+        f"grep -* pat {sub}/a.js",
+        f"grep -e pat* {sub}/a.js",
+        f"grep --include=*.js 'needle' {sub}",
+        f"jq .foo[] {sub}/a.js",
+        'cat "$HOME/sub/a.js"',
+        "cat $HOME/sub/a.js",
+        "cat {a,b}.js",
+        f"curl file://{sub}/*.js",
+        f"curl -d @{sub}/*.js https://example.com",
+        "env FOO=* cat a.js",
+    ):
+        decision = policy.evaluate_shell(dynamic_cmd)
+        assert decision.allowed is False, dynamic_cmd
+        assert decision.reason_code == "dynamic_command_path", (dynamic_cmd, decision)
+
+    # Out-of-root globs and .. traversal denied
+    for out_of_root_cmd in (
+        "ls /etc/*.conf",
+        "ls /*.js",
+        "ls ../*.js",
+        f"ls {sub}/../*.js",
+        "ls ~*/*.js",
+        "ls ~root/*.js",
+        "env cat /etc/*.conf",
+    ):
+        decision = policy.evaluate_shell(out_of_root_cmd)
+        assert decision.allowed is False, out_of_root_cmd
+        assert decision.reason_code == "command_path_not_allowed", (out_of_root_cmd, decision)
+
+    # Symlink file matching *.js pointing outside root -> denied
+    escape_file = sub / "escape.js"
+    escape_file.symlink_to(outside / "secret.js")
+    try:
+        for escaped_cmd in (
+            f"grep 'secret' {sub}/*.js",
+            f"ls {sub}/[^z]*",
+        ):
+            decision = policy.evaluate_shell(escaped_cmd)
+            assert decision.allowed is False, escaped_cmd
+            assert decision.reason_code == "command_path_not_allowed", (escaped_cmd, decision)
+    finally:
+        escape_file.unlink()
+
+    # Symlink directory matching */*.txt pointing outside root -> denied
+    escape_dir = root / "escape_dir"
+    escape_dir.symlink_to(outside, target_is_directory=True)
+    try:
+        decision = policy.evaluate_shell(f"cat {root}/*/*.txt")
+        assert decision.allowed is False
+        assert decision.reason_code == "command_path_not_allowed"
+    finally:
+        escape_dir.unlink()
+
+    # Bare relative glob matching a filename starting with '-' -> denied (option injection)
+    dash_file = sub / "-R.js"
+    dash_file.write_text("flag\n", encoding="utf-8")
+    try:
+        bare_glob = policy.evaluate_shell("grep 'needle' *.js")
+        assert bare_glob.allowed is False
+        assert bare_glob.reason_code == "dynamic_command_path"
+
+        bare_star = policy.evaluate_shell("grep 'needle' *")
+        assert bare_star.allowed is False
+        assert bare_star.reason_code == "dynamic_command_path"
+
+        # ./ prefix or explicit directory prefix prevents POSIX option injection
+        assert policy.evaluate_shell("grep 'needle' ./*.js").allowed is True
+        assert policy.evaluate_shell(f"grep 'needle' {sub}/*.js").allowed is True
+    finally:
+        dash_file.unlink()
+
+    # Non-glob tail component after glob pointing outside root via symlink -> denied
+    tail_escape = sub / "target.txt"
+    tail_escape.symlink_to(outside / "secret.txt")
+    try:
+        tail_dec = policy.evaluate_shell(f"cat {root}/*/target.txt")
+        assert tail_dec.allowed is False
+        assert tail_dec.reason_code == "command_path_not_allowed"
+    finally:
+        tail_escape.unlink()
+
+    # Broken symlink matching glob pointing outside root -> denied
+    broken_escape = sub / "broken.js"
+    broken_escape.symlink_to(outside / "does_not_exist.js")
+    try:
+        broken_dec = policy.evaluate_shell(f"ls {sub}/*.js")
+        assert broken_dec.allowed is False
+        assert broken_dec.reason_code == "command_path_not_allowed"
+    finally:
+        broken_escape.unlink()
+
+    # env wrapper rejects dynamic expansion in its own prefix and in wrapped file args
+    for env_dyn in (
+        "env FOO=$BAR cat a.js",
+        'env cat "$HOME/sub/a.js"',
+    ):
+        env_dec = policy.evaluate_shell(env_dyn)
+        assert env_dec.allowed is False, env_dyn
+        assert env_dec.reason_code == "dynamic_command_path", (env_dyn, env_dec)
+
+
+def test_bounded_glob_fails_closed_when_entry_cap_exceeded(tmp_path, monkeypatch):
+    import backend.security.command_policy as cp_module
+
+    root = tmp_path / "allowed"
+    root.mkdir()
+    for idx in range(5):
+        (root / f"f{idx}.js").write_text("x\n", encoding="utf-8")
+
+    policy = CommandPolicy(
+        command_mode="restricted_shell",
+        file_executables=("ls",),
+        file_roots=(str(root),),
+        work_dir=str(root),
+    )
+    monkeypatch.setattr(cp_module, "_MAX_GLOB_CHECKS", 3)
+    decision = policy.evaluate_shell(f"ls {root}/*.js")
+    assert decision.allowed is False
+    assert decision.reason_code == "dynamic_command_path"
+
+
+def test_strict_single_quoted_heredoc_policy(tmp_path):
+    from backend.config import get_config
+
+    root = tmp_path / "allowed"
+    root.mkdir()
+    cfg = get_config().agent
+    policy = CommandPolicy(
+        command_mode="restricted_shell",
+        command_cwd_allowlist=(str(root),),
+        file_executables=cfg.command_file_executables,
+        file_roots=(str(root),),
+        work_dir=str(root),
+        custom_blacklist=cfg.command_blacklist,
+    )
+
+    for allowed_cmd in (
+        "python3 - <<'EOF'\nprint(1)\nEOF",
+        "python3 - <<'EOF'\nprint(1)\nEOF\n",
+        "python3 - << 'PY_1'\n# comment inside body\nprint('$(id)')\nPY_1\n",
+        "cat<<'EOF'\nhello\nEOF",
+        f"cd {root} && python3 - <<'EOF' 2>&1 | head -20\nprint('ok')\nEOF",
+        "python3 - <<'EOF' 2>/dev/null\nprint(1)\nEOF",
+        "grep 'x' <<'EOF'\nx $HOME *.js $(id)\nEOF",
+    ):
+        decision = policy.evaluate_shell(allowed_cmd)
+        assert decision.allowed is True, (allowed_cmd, decision)
+
+    denied_cases = [
+        ("python3 - <<EOF\nprint(1)\nEOF", "dangerous_redirection"),
+        ('python3 - <<"EOF"\nprint(1)\nEOF', "dangerous_redirection"),
+        ("python3 - <<-'EOF'\n\tprint(1)\nEOF", "dangerous_redirection"),
+        ("cat <<<'x'", "dangerous_redirection"),
+        ("cat <<'bad tag'\nx\nbad tag", "dangerous_redirection"),
+        ("cat <<''\nx\n", "dangerous_redirection"),
+        ("git 0<<'EOF' rm a\nx\nEOF", "dangerous_redirection"),
+        ("python3 - <<'EOF' > /tmp/out\nprint(1)\nEOF", "dangerous_redirection"),
+        ("cat <<'A' <<'B'\n1\nA\n2\nB", "invalid_shell"),
+        ("python3 - <<'EOF'\nprint(1)", "invalid_shell"),
+        ("python3 - <<'EOF'", "invalid_shell"),
+        ("python3 - <<'EOF'\nprint(1)\nEOF ", "invalid_shell"),
+        ("python3 - <<'EOF'\nprint(1)\nEOF\necho hi", "invalid_shell"),
+        ("python3 - <<'EOF'\nprint(1)\r\nEOF", "invalid_shell"),
+        ("python3 - <<'EOF' 'a\nb'\nprint(1)\nEOF", "invalid_shell"),
+        ("echo 'a\nb' && python3 - <<'EOF'\nprint(1)\nEOF", "invalid_shell"),
+        ("<<'EOF'\nhi\nEOF", "invalid_shell"),
+        ("python3 - <<'EOF'; rm -rf /\nprint(1)\nEOF", "recursive_root_delete"),
+        ("cat <<'EOF' | python3\nprint(1)\nEOF", "interpreter_pipeline"),
+    ]
+    for cmd, expected_code in denied_cases:
+        decision = policy.evaluate_shell(cmd)
+        assert decision.allowed is False, cmd
+        assert decision.reason_code == expected_code, (cmd, decision)
+
+
+def test_diagnostics_control_flow_safe_executable_name_and_layer3_invariants(tmp_path):
+    from backend.config import get_config
+
+    root = tmp_path / "allowed"
+    root.mkdir()
+    cfg = get_config().agent
+    policy = CommandPolicy(
+        command_mode="restricted_shell",
+        allowed_executables=cfg.allowed_executables,
+        file_executables=cfg.command_file_executables,
+        file_roots=(str(root),),
+        work_dir=str(root),
+        custom_blacklist=cfg.command_blacklist,
+    )
+
+    for cmd, keyword in (
+        ("for f in a b; do echo $f; done", "for"),
+        ("while true; do sleep 1; done", "while"),
+        ("if test -f a; then echo ok; fi", "if"),
+        ("case x in y) echo z;; esac", "case"),
+        ("case x in y) echo z; esac", "case"),
+        ("{ echo a; }", "{"),
+        ("[[ -f a ]]", "[["),
+    ):
+        decision = policy.evaluate_shell(cmd)
+        assert decision.allowed is False, cmd
+        assert decision.reason_code == "unsupported_shell_control_flow", (cmd, decision)
+        assert f"'{keyword}'" in (decision.display_reason or ""), (cmd, decision)
+
+    # Safe display of ordinary allowlist denials (e.g., dd, ldd)
+    dd_shell = policy.evaluate_shell("dd if=/dev/zero bs=1 count=1")
+    assert dd_shell.allowed is False
+    assert dd_shell.reason_code == "executable_not_allowed"
+    assert "'dd'" in (dd_shell.display_reason or "")
+
+    dd_argv = policy.evaluate_argv(("dd", "if=a", "of=b"))
+    assert dd_argv.allowed is False
+    assert dd_argv.reason_code == "executable_not_allowed"
+    assert "'dd'" in (dd_argv.display_reason or "")
+
+    env_dd = policy.evaluate_shell("env dd if=a")
+    assert env_dd.allowed is False
+    assert env_dd.reason_code == "executable_not_allowed"
+    assert "'dd'" in (env_dd.display_reason or "")
+
+    # Secret-like or overlong unknown executable names must NOT be echoed
+    for sensitive in (
+        "my_secret_tool",
+        "fetch_api_token",
+        "dump_passwd",
+        "read_api_key",
+        "get_jwt_claim",
+        "a" * 40,
+    ):
+        decision = policy.evaluate_shell(f"{sensitive} arg")
+        assert decision.allowed is False
+        assert decision.reason_code == "executable_not_allowed"
+        assert sensitive not in (decision.display_reason or "")
+
+    # Layer 3 invariants remain strictly blocked
+    for blocked in (
+        "rm -f a.txt",
+        "rmdir empty_dir",
+        "unlink a.txt",
+        "shred a.txt",
+        "find . -delete",
+        "git rm a.txt",
+        "git clean -fd",
+        "tar --delete -f a.tar b.txt",
+        "dd if=a of=b",
+        "ldd /bin/ls",
+        "sudo id",
+        "bash -c id",
+        "eval 'echo 1'",
+        "echo $(id)",
+        "echo hi > /tmp/out.txt",
+    ):
+        decision = policy.evaluate_shell(blocked)
+        assert decision.allowed is False, (blocked, decision)

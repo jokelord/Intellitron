@@ -55,6 +55,7 @@ _SENSITIVE_ENVIRONMENT_PREFIXES = (
     "SSH_",
 )
 _ENVIRONMENT_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+_PYTHON_LAUNCHER_NAME_RE = re.compile(r"python(?:3(?:\.\d+)?)?\Z")
 
 
 class EnvironmentBuildError(ValueError):
@@ -306,12 +307,14 @@ class EnvironmentBuilder:
         if any(not isinstance(value, str) or "\x00" in value for value in normalized):
             raise EnvironmentBuildError("invalid_argv", "argv is invalid")
         environment = self.build_environment()
-        python_executable = str(self.resolve_python_executable())
-        # The configured interpreter is also advertised by its absolute path.
+        python_executables = {
+            str(path) for path in self.resolve_python_executables()
+        }
+        # Configured venv launchers are also advertised by exact absolute path.
         # Preserve that venv launcher (often a symlink), not its global target.
         executable = (
-            python_executable
-            if normalized[0] == python_executable
+            normalized[0]
+            if normalized[0] in python_executables
             else self._resolve_executable(normalized[0], environment.env["PATH"])
         )
         return ArgvExecutionPlan(
@@ -457,6 +460,33 @@ class EnvironmentBuilder:
     def resolve_python_executable(self) -> Path:
         """Validate the snapshot's interpreter and expand its trusted-home path."""
         return self._resolve_python(self.runtime.python_executable)
+
+    def resolve_python_executables(self) -> tuple[Path, ...]:
+        """Return the configured interpreter plus canonical same-target siblings in its bin dir."""
+        primary = self.resolve_python_executable()
+        target_realpath = os.path.realpath(primary)
+        siblings: list[Path] = []
+        try:
+            with os.scandir(primary.parent) as entries:
+                for entry in entries:
+                    if not _PYTHON_LAUNCHER_NAME_RE.fullmatch(entry.name):
+                        continue
+                    candidate = primary.parent / entry.name
+                    if candidate == primary:
+                        continue
+                    try:
+                        if (
+                            candidate.is_file()
+                            and os.access(candidate, os.X_OK)
+                            and os.path.realpath(candidate) == target_realpath
+                        ):
+                            siblings.append(candidate)
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+        siblings.sort(key=lambda path: path.name)
+        return (primary, *siblings)
 
     def _build_path_entries(self, agent_bin: Path, nvm_dir: Path) -> tuple[str, ...]:
         candidates: list[Path] = [agent_bin]

@@ -170,3 +170,95 @@ def test_launcher_delegates_third_party_caches_to_sglang_and_uses_v1_cuda_graph_
     assert "--disable-prefill-cuda-graph" in payload["argv"]
     assert "--cuda-graph-max-bs" not in payload["argv"]
     assert payload["argv"][payload["argv"].index("--cuda-graph-max-bs-decode") + 1] == "4"
+
+
+def test_launcher_passes_qwen4_ple_qsa_and_linear_attn_flags(tmp_path: Path):
+    payload = _launch_with_argv_recorder(
+        tmp_path,
+        {
+            "trust_remote_code": True,
+            "tensor_parallel_size": 1,
+            "ple_offload_embedding": False,
+            "qsa_indexer_dtype": "fp8_e4m3",
+            "linear_attn_prefill_backend": "flashinfer",
+            "linear_attn_decode_backend": "flashinfer",
+            "mamba_ssm_dtype": "bfloat16",
+            "reasoning_parser": "auto",
+            "tool_call_parser": "auto",
+        },
+    )
+    argv = payload["argv"]
+    assert "--no-ple-offload-embedding" in argv
+    assert "--ple-offload-embedding" not in argv
+    assert argv[argv.index("--qsa-indexer-dtype") + 1] == "fp8_e4m3"
+    assert argv[argv.index("--linear-attn-prefill-backend") + 1] == "flashinfer"
+    assert argv[argv.index("--linear-attn-decode-backend") + 1] == "flashinfer"
+    assert argv[argv.index("--mamba-ssm-dtype") + 1] == "bfloat16"
+    assert argv[argv.index("--reasoning-parser") + 1] == "auto"
+    assert argv[argv.index("--tool-call-parser") + 1] == "auto"
+
+
+def test_launcher_supports_ple_offload_true_backend_and_dir_expansion(tmp_path: Path):
+    home = tmp_path / "ple-home"
+    home.mkdir()
+    payload = _launch_with_argv_recorder(
+        tmp_path,
+        {
+            "ple_offload_embedding": True,
+            "ple_offload_backend": "file",
+            "ple_offload_dir": "~/ple-data",
+            "linear_attn_backend": "triton",
+            "linear_attn_verify_backend": "flashinfer",
+        },
+        home=home,
+    )
+    argv = payload["argv"]
+    assert "--ple-offload-embedding" in argv
+    assert "--no-ple-offload-embedding" not in argv
+    assert argv[argv.index("--ple-offload-backend") + 1] == "file"
+    assert argv[argv.index("--ple-offload-dir") + 1] == str(home / "ple-data")
+    assert argv[argv.index("--linear-attn-backend") + 1] == "triton"
+    assert argv[argv.index("--linear-attn-verify-backend") + 1] == "flashinfer"
+
+
+def test_qwen4_infer_yaml_argv_parses_cleanly_in_sglang_v1(tmp_path: Path):
+    import argparse
+    from sglang.srt.server_args import ServerArgs
+
+    qwen4_yaml = yaml.safe_load(
+        (PROJECT_ROOT / "config" / "qwen4-radixArk-NVFP4-config-infer.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+    payload = _launch_with_argv_recorder(
+        tmp_path,
+        qwen4_yaml["sglang"],
+        model_path=qwen4_yaml["model"]["model_path"],
+    )
+    argv = payload["argv"]
+    assert "--no-ple-offload-embedding" in argv
+    assert argv[argv.index("--linear-attn-prefill-backend") + 1] == "triton"
+    assert argv[argv.index("--linear-attn-decode-backend") + 1] == "flashinfer"
+    assert argv[argv.index("--mamba-ssm-dtype") + 1] == "bfloat16"
+    assert argv[argv.index("--qsa-indexer-dtype") + 1] == "bfloat16"
+    assert argv[argv.index("--reasoning-parser") + 1] == "auto"
+    assert argv[argv.index("--tool-call-parser") + 1] == "auto"
+    assert argv[argv.index("--moe-runner-backend") + 1] == "flashinfer_cutlass"
+    assert "--attention-backend" not in argv
+    assert "--chat-template" not in argv
+
+    parser = argparse.ArgumentParser()
+    ServerArgs.add_cli_args(parser)
+    ns = parser.parse_args(argv)
+    assert ns.ple_offload_embedding is False
+    assert ns.qsa_indexer_dtype == "bfloat16"
+    assert ns.linear_attn_prefill_backend == "triton"
+    assert ns.linear_attn_decode_backend == "flashinfer"
+    assert ns.mamba_ssm_dtype == "bfloat16"
+    assert ns.reasoning_parser == "auto"
+    assert ns.tool_call_parser == "auto"
+    assert ns.moe_runner_backend == "flashinfer_cutlass"
+    assert ns.trust_remote_code is True
+    assert ns.tp_size == 1
+    assert ns.host == "127.0.0.1"
+    assert ns.port == 30000

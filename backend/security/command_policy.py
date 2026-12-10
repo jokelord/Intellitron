@@ -8,6 +8,7 @@ ProcessSupervisor integration.
 
 from __future__ import annotations
 
+import fnmatch
 import math
 import os
 import posixpath
@@ -40,37 +41,55 @@ class _Rule:
 
 
 DEFAULT_ALLOWED_EXECUTABLES = (
+    "ar",
     "awk",
+    "basename",
     "bun",
+    "bzcat",
     "cat",
     "cp",
     "curl",
     "cut",
     "date",
     "diff",
+    "dirname",
+    "dpkg-deb",
     "du",
     "echo",
     "env",
+    "file",
     "find",
     "git",
     "grep",
     "head",
+    "hexdump",
+    "jq",
     "ls",
+    "md5sum",
     "mkdir",
     "mv",
+    "nm",
     "node",
     "npm",
     "npx",
+    "objdump",
+    "od",
     "pnpm",
     "printf",
     "pwd",
     "pytest",
     "python",
     "python3",
+    "readelf",
+    "readlink",
+    "realpath",
     "rg",
     "sed",
+    "sha256sum",
     "sleep",
     "sort",
+    "stat",
+    "strings",
     "tail",
     "tar",
     "test",
@@ -78,11 +97,17 @@ DEFAULT_ALLOWED_EXECUTABLES = (
     "tr",
     "true",
     "uniq",
+    "unzip",
     "uv",
     "wc",
     "wget",
     "which",
+    "xxd",
+    "xzcat",
     "yarn",
+    "zcat",
+    "zipinfo",
+    "zstdcat",
 )
 
 
@@ -108,18 +133,59 @@ _PIPE_INTERPRETERS = _SHELL_INTERPRETERS | frozenset(
 )
 _SHELL_OPERATORS = frozenset({"|", "||", "&&", ";"})
 _SHELL_PUNCTUATION = "|&;<>"
+_SHELL_CONTROL_FLOW_KEYWORDS = frozenset(
+    {
+        "for",
+        "while",
+        "until",
+        "if",
+        "then",
+        "elif",
+        "else",
+        "fi",
+        "do",
+        "done",
+        "case",
+        "esac",
+        "select",
+        "function",
+        "{",
+        "}",
+        "[[",
+        "]]",
+        "((",
+        "))",
+    }
+)
+_DEV_NULL_REDIRECTION_RE = re.compile(r"(?:2|1|&)?>[ \t]*/dev/null(?=$|[ \t\n|&;<>])")
+_DEV_NULL_REDIRECTION_FULL_RE = re.compile(r"^(?:2|1|&)?>[ \t]*/dev/null$")
+_STRICT_HEREDOC_RE = re.compile(r"<<[ \t]*'([A-Za-z_][A-Za-z0-9_]*)'(?=$|[ \t\n|&;])")
+_STRICT_HEREDOC_FULL_RE = re.compile(r"^<<[ \t]*'[A-Za-z_][A-Za-z0-9_]*'$")
+_BINUTILS_EXECUTABLES = frozenset({"ar", "nm", "objdump", "readelf", "strings"})
+_AR_VALUE_LONG_OPTIONS = frozenset({"--target", "--output", "--record-libdeps", "--plugin"})
+_AR_OPERATION_CHARS = frozenset("dmpqrstxM")
+_SAFE_DISPLAY_EXEC_RE = re.compile(r"[A-Za-z0-9._+-]+")
+_SECRET_LIKE_EXEC_RE = re.compile(
+    r"(?:secret|token|pass(?:wd|word)?|key|cred|auth|cookie|jwt)", re.IGNORECASE
+)
+_GLOB_CHARS = "*?[]"
+_MAX_GLOB_CHECKS = 10_000
 _SHORT_PATH_OPTIONS = {
     "awk": "fiE",
     "cp": "t",
     "mv": "t",
     "curl": "boTDcKEz",
     "diff": "X",
+    "file": "fm",
     "git": "C",
     "grep": "f",
+    "hexdump": "f",
+    "jq": "fL",
     "rg": "f",
     "sed": "f",
     "sort": "oT",
     "tar": "CfTX",
+    "unzip": "d",
     "wget": "OaioP",
 }
 _SHORT_NON_PATH_VALUE_OPTIONS = {
@@ -129,13 +195,24 @@ _SHORT_NON_PATH_VALUE_OPTIONS = {
     "curl": "ACdFHemQrtuUwxXYy",
     "cut": "bcdf",
     "diff": "CDFGIUW",
+    "dpkg-deb": "zZS",
+    "file": "FeP",
     "git": "c",
     "grep": "ABCem",
+    "hexdump": "nse",
+    "nm": "tf",
+    "objdump": "jmMb",
+    "od": "AjNStw",
+    "readelf": "xpRj",
     "rg": "ABCdegjmMrtT",
     "sed": "e",
     "sort": "ktS",
+    "stat": "c",
+    "strings": "ntesT",
     "tar": "b",
+    "unzip": "P",
     "wget": "tTQUeB",
+    "xxd": "slcgno",
 }
 _PROTECTED_ENVIRONMENT_OVERRIDES = frozenset(
     {
@@ -225,6 +302,21 @@ class _ShellSyntaxError(ValueError):
 class _ShellToken:
     text: str
     kind: str  # "word", "operator", or "redirection"
+    has_unquoted_glob: bool = False
+    has_dynamic_expansion: bool = False
+    has_unquoted_tilde_prefix: bool = False
+
+
+def _safe_display_executable(executable: str) -> str | None:
+    if (
+        not executable
+        or "/" in executable
+        or len(executable) > 32
+        or _SAFE_DISPLAY_EXEC_RE.fullmatch(executable) is None
+        or _SECRET_LIKE_EXEC_RE.search(executable) is not None
+    ):
+        return None
+    return executable
 
 
 class CommandPolicy:
@@ -508,8 +600,13 @@ class CommandPolicy:
         return normalized in {"/", "/*"} or normalized.startswith("/{")
 
     def _semantic_argv_check(
-        self, argv: tuple[str, ...], mode: str, *,
-        work_dirs: tuple[Path, ...] = (), dynamic_shell: bool = False,
+        self,
+        argv: tuple[str, ...],
+        mode: str,
+        *,
+        work_dirs: tuple[Path, ...] = (),
+        dynamic_shell: bool = False,
+        arg_tokens: tuple[_ShellToken, ...] | None = None,
     ) -> CommandDecision | None:
         executable = os.path.basename(argv[0]).lower()
         args = argv[1:]
@@ -571,24 +668,52 @@ class CommandPolicy:
                 if command_index is not None:
                     break
 
+            if arg_tokens is not None:
+                prefix_tokens = (
+                    arg_tokens[:command_index]
+                    if command_index is not None
+                    else arg_tokens
+                )
+                if any(
+                    tok.has_unquoted_glob or tok.has_dynamic_expansion
+                    for tok in prefix_tokens
+                ):
+                    return self._deny(
+                        mode,
+                        "dynamic_command_path",
+                        "shell expansion is not supported in env options",
+                    )
+
             if command_index is not None and command_index < len(args):
                 nested = tuple(args[command_index:])
+                nested_exec_token = (
+                    arg_tokens[command_index] if arg_tokens is not None else None
+                )
+                nested_arg_tokens = (
+                    arg_tokens[command_index + 1 :] if arg_tokens is not None else None
+                )
                 nested_executable = nested[0]
-                nested_name = os.path.basename(nested_executable).lower()
+                resolved_nested_executable = (
+                    self.expand_shell_tilde_path(nested_exec_token, self.shell_home)
+                    if mode == "restricted_shell" and nested_exec_token is not None
+                    else nested_executable
+                )
+                nested_name = os.path.basename(resolved_nested_executable).lower()
                 nested_builtin_exec = self._match_builtin_executable_rules(
                     nested_name, mode
                 )
                 if nested_builtin_exec is not None:
                     return nested_builtin_exec
-                nested_rendered = shlex.join(nested)
+                resolved_nested = (resolved_nested_executable, *nested[1:])
+                nested_rendered = shlex.join(resolved_nested)
                 nested_builtin_text = self._match_builtin_text_rules(
                     nested_rendered, mode
                 )
                 if nested_builtin_text is not None:
                     return nested_builtin_text
                 if (
-                    "/" in nested_executable
-                    and nested_executable not in self.allowed_executables
+                    "/" in resolved_nested_executable
+                    and resolved_nested_executable not in self.allowed_executables
                 ):
                     return self._deny(
                         mode,
@@ -601,20 +726,35 @@ class CommandPolicy:
                         "unsupported_shell_nesting",
                         "nested shell execution is not supported",
                     )
+                if nested_exec_token is not None and (
+                    nested_exec_token.has_unquoted_glob
+                    or nested_exec_token.has_dynamic_expansion
+                ):
+                    return self._deny(
+                        mode,
+                        "executable_not_allowed",
+                        "the env-wrapped executable is not in the configured allowlist",
+                    )
                 nested_semantic = self._semantic_argv_check(
-                    nested, mode, work_dirs=work_dirs, dynamic_shell=dynamic_shell,
+                    resolved_nested,
+                    mode,
+                    work_dirs=work_dirs,
+                    dynamic_shell=dynamic_shell,
+                    arg_tokens=nested_arg_tokens,
                 )
                 if nested_semantic is not None:
                     return nested_semantic
                 nested_custom = self._match_custom_rules(nested_rendered, mode)
                 if nested_custom is not None:
                     return nested_custom
-                if not self._executable_allowed(nested_executable):
-                    return self._deny(
-                        mode,
-                        "executable_not_allowed",
-                        "the env-wrapped executable is not in the configured allowlist",
+                if not self._executable_allowed(resolved_nested_executable):
+                    safe_name = _safe_display_executable(resolved_nested_executable)
+                    reason = (
+                        f"env-wrapped executable '{safe_name}' is not in the configured allowlist"
+                        if safe_name is not None
+                        else "the env-wrapped executable is not in the configured allowlist"
                     )
+                    return self._deny(mode, "executable_not_allowed", reason)
 
         if executable == "rm":
             recursive = any(
@@ -694,8 +834,101 @@ class CommandPolicy:
                             expect_value = True
                         break
 
+        if executable in _BINUTILS_EXECUTABLES and args:
+            for arg in args:
+                if arg == "--plugin" or arg.startswith("--plugin="):
+                    return self._deny(
+                        mode,
+                        "binutils_plugin_not_allowed",
+                        "binutils plugin loading is not allowed",
+                    )
+                if arg.startswith("@"):
+                    return self._deny(
+                        mode,
+                        "binutils_response_file_not_allowed",
+                        "binutils response files are not allowed",
+                    )
+
+        if executable == "ar" and args:
+            idx = 0
+            saw_operation = False
+            checked_positional_key = False
+            while idx < len(args):
+                arg = args[idx]
+                if arg == "--":
+                    idx += 1
+                    if not saw_operation and not checked_positional_key and idx < len(args):
+                        op_key = args[idx]
+                        stripped_key = op_key[1:] if op_key.startswith("-") else op_key
+                        if "M" in stripped_key:
+                            return self._deny(
+                                mode,
+                                "ar_mri_mode_not_allowed",
+                                "ar MRI script mode is not allowed",
+                            )
+                        if "d" in stripped_key:
+                            return self._deny(
+                                mode,
+                                "ar_delete_not_allowed",
+                                "ar archive member deletion is not allowed",
+                            )
+                    break
+                if arg.startswith("--"):
+                    opt_name, sep, _ = arg.partition("=")
+                    if not sep and opt_name in _AR_VALUE_LONG_OPTIONS:
+                        idx += 2
+                    else:
+                        idx += 1
+                    continue
+                if arg.startswith("-") and len(arg) > 1:
+                    stripped_key = arg[1:]
+                    consumes_next = False
+                    for pos, ch in enumerate(stripped_key):
+                        if ch == "M":
+                            return self._deny(
+                                mode,
+                                "ar_mri_mode_not_allowed",
+                                "ar MRI script mode is not allowed",
+                            )
+                        if ch == "d":
+                            return self._deny(
+                                mode,
+                                "ar_delete_not_allowed",
+                                "ar archive member deletion is not allowed",
+                            )
+                        if ch == "l":
+                            if pos + 1 >= len(stripped_key):
+                                consumes_next = True
+                            break
+                        if ch in _AR_OPERATION_CHARS:
+                            saw_operation = True
+                    idx += 2 if consumes_next else 1
+                    continue
+                if not saw_operation and not checked_positional_key:
+                    checked_positional_key = True
+                    if "M" in arg:
+                        return self._deny(
+                            mode,
+                            "ar_mri_mode_not_allowed",
+                            "ar MRI script mode is not allowed",
+                        )
+                    if "d" in arg:
+                        return self._deny(
+                            mode,
+                            "ar_delete_not_allowed",
+                            "ar archive member deletion is not allowed",
+                        )
+                idx += 1
+
         if executable in self.file_executables:
-            return self._check_file_arguments(executable, args, mode, work_dirs, dynamic_shell)
+            return self._check_file_arguments(
+                executable,
+                args,
+                mode,
+                work_dirs,
+                dynamic_shell,
+                arg_tokens=arg_tokens,
+            )
         return None
 
     @staticmethod
@@ -712,25 +945,29 @@ class CommandPolicy:
         return False
 
     @classmethod
-    def _file_argument_candidates(cls, executable: str, args: tuple[str, ...]):
-        """Find literal operands and attached/separate short and long option file values."""
+    def _indexed_file_argument_candidates(cls, executable: str, args: tuple[str, ...]):
+        """Find (arg_index, value) pairs for literal operands and option file values."""
         short_path_options = _SHORT_PATH_OPTIONS.get(executable, "")
         short_non_path_value_options = _SHORT_NON_PATH_VALUE_OPTIONS.get(executable, "")
         parse_options = True
         expect_path_value = False
-        expect_non_path_value = False
+        skip_non_path_values = 0
+        expect_path_after_skip = False
         has_inline_program = False
         skipped_positional_program = False
-        for argument in args:
+        for arg_index, argument in enumerate(args):
+            if skip_non_path_values > 0:
+                skip_non_path_values -= 1
+                if executable == "curl" and cls._has_curl_file_operand(argument):
+                    yield arg_index, argument
+                if skip_non_path_values == 0 and expect_path_after_skip:
+                    expect_path_after_skip = False
+                    expect_path_value = True
+                continue
             if expect_path_value:
                 expect_path_value = False
                 if argument:
-                    yield argument
-                continue
-            if expect_non_path_value:
-                expect_non_path_value = False
-                if executable == "curl" and cls._has_curl_file_operand(argument):
-                    yield argument
+                    yield arg_index, argument
                 continue
             if parse_options and argument == "--":
                 parse_options = False
@@ -740,30 +977,46 @@ class CommandPolicy:
                     (executable in {"grep", "rg"} and opt_name in {"--regexp", "--file"})
                     or (executable == "sed" and opt_name in {"--expression", "--file"})
                     or (executable == "awk" and opt_name in {"--source", "--file"})
+                    or (executable == "jq" and opt_name == "--from-file")
                 ):
                     has_inline_program = True
                 if (
                     (executable in {"grep", "rg"} and opt_name == "--regexp")
                     or (executable == "sed" and opt_name == "--expression")
                     or (executable == "awk" and opt_name == "--source")
+                    or (executable == "dpkg-deb" and opt_name == "--showformat")
+                    or (executable == "stat" and opt_name in {"--format", "--printf"})
                 ):
                     if not separator:
-                        expect_non_path_value = True
+                        skip_non_path_values = 1
+                elif executable == "jq" and opt_name in {"--arg", "--argjson"}:
+                    skip_non_path_values = 1 if separator else 2
+                elif executable == "jq" and opt_name in {
+                    "--rawfile",
+                    "--slurpfile",
+                    "--argfile",
+                }:
+                    if separator:
+                        expect_path_value = True
+                    else:
+                        skip_non_path_values = 1
+                        expect_path_after_skip = True
                 elif (
-                    executable in {"grep", "rg", "sed", "awk"} and opt_name == "--file"
+                    (executable in {"grep", "rg", "sed", "awk"} and opt_name == "--file")
+                    or (executable == "jq" and opt_name == "--from-file")
                 ):
                     if separator:
                         if value:
-                            yield value
+                            yield arg_index, value
                     else:
                         expect_path_value = True
                 elif separator and value:
-                    yield value
+                    yield arg_index, value
             elif parse_options and argument.startswith("-") and len(argument) > 1:
                 if executable == "find" and "=" in argument:
                     _opt_name, _, val = argument.partition("=")
                     if val:
-                        yield val
+                        yield arg_index, val
                     continue
                 for index, option in enumerate(argument[1:], start=1):
                     remainder = argument[index + 1 :]
@@ -771,49 +1024,290 @@ class CommandPolicy:
                         (executable in {"grep", "rg"} and option in {"e", "f"})
                         or (executable == "sed" and option in {"e", "f"})
                         or (executable == "awk" and option in {"e", "f", "E"})
+                        or (executable == "jq" and option == "f")
                     ):
                         has_inline_program = True
                     if option in short_path_options:
                         if remainder:
-                            yield remainder
+                            yield arg_index, remainder
                         else:
                             expect_path_value = True
                         break
                     if option in short_non_path_value_options:
                         if remainder:
                             if executable == "curl" and cls._has_curl_file_operand(remainder):
-                                yield remainder
+                                yield arg_index, remainder
                         else:
-                            expect_non_path_value = True
+                            skip_non_path_values = 1
                         break
                     if executable == "sed" and option == "i" and remainder:
                         break
                     if executable == "curl" and remainder and cls._has_curl_file_operand(remainder):
-                        yield remainder
+                        yield arg_index, remainder
                         break
             elif argument:
                 if (
-                    executable in {"grep", "rg", "sed", "awk"}
+                    executable in {"grep", "rg", "sed", "awk", "jq"}
                     and not has_inline_program
                     and not skipped_positional_program
                 ):
                     skipped_positional_program = True
                     continue
-                yield argument
+                yield arg_index, argument
+
+    @classmethod
+    def _file_argument_candidates(cls, executable: str, args: tuple[str, ...]):
+        """Find literal operands and attached/separate short and long option file values."""
+        for _arg_index, value in cls._indexed_file_argument_candidates(executable, args):
+            yield value
+
+    def _is_within_file_roots(self, resolved: Path) -> bool:
+        return any(resolved.is_relative_to(root) for root in self.file_roots)
+
+    @staticmethod
+    def _has_glob_chars(value: str) -> bool:
+        return any(ch in _GLOB_CHARS for ch in value)
+
+    def _validate_bounded_glob(
+        self, argument: str, work_dirs: tuple[Path, ...], mode: str
+    ) -> CommandDecision | None:
+        def deny_dynamic() -> CommandDecision:
+            return self._deny(
+                mode,
+                "dynamic_command_path",
+                "use literal paths or bounded globs inside allowed roots; quote search patterns and avoid shell variable or brace expansions",
+            )
+
+        def deny_path() -> CommandDecision:
+            return self._deny(
+                mode,
+                "command_path_not_allowed",
+                "file commands require literal paths or bounded globs inside the configured file operation roots",
+            )
+
+        if not work_dirs or not self.file_roots or not argument:
+            return deny_path()
+        if argument.startswith("-"):
+            return deny_dynamic()
+        if ".." in argument.split("/"):
+            return deny_path()
+
+        bare_relative_glob = False
+        if argument.startswith("~"):
+            if (
+                mode != "restricted_shell"
+                or self.shell_home is None
+                or not argument.startswith("~/")
+            ):
+                return deny_path()
+            rest_parts = argument[2:].split("/")
+            first_glob_idx = next(
+                (idx for idx, part in enumerate(rest_parts) if self._has_glob_chars(part)),
+                None,
+            )
+            if first_glob_idx is None:
+                return deny_dynamic()
+            static_parts = [part for part in rest_parts[:first_glob_idx] if part]
+            glob_parts = [part for part in rest_parts[first_glob_idx:] if part]
+            base_dirs = [
+                self.shell_home.joinpath(*static_parts) if static_parts else self.shell_home
+            ]
+        elif argument.startswith("/"):
+            rest_parts = argument.lstrip("/").split("/")
+            first_glob_idx = next(
+                (idx for idx, part in enumerate(rest_parts) if self._has_glob_chars(part)),
+                None,
+            )
+            if first_glob_idx is None:
+                return deny_dynamic()
+            static_parts = [part for part in rest_parts[:first_glob_idx] if part]
+            glob_parts = [part for part in rest_parts[first_glob_idx:] if part]
+            static_prefix = "/" + "/".join(static_parts) if static_parts else "/"
+            base_dirs = [Path(static_prefix)]
+        else:
+            raw_parts = argument.split("/")
+            first_glob_idx = next(
+                (idx for idx, part in enumerate(raw_parts) if self._has_glob_chars(part)),
+                None,
+            )
+            if first_glob_idx is None:
+                return deny_dynamic()
+            static_parts = [part for part in raw_parts[:first_glob_idx] if part]
+            glob_parts = [part for part in raw_parts[first_glob_idx:] if part]
+            static_prefix = "/".join(static_parts)
+            bare_relative_glob = (
+                not argument.startswith(("/", "./", "~/")) and not static_prefix
+            )
+            base_dirs = [
+                cwd / static_prefix if static_prefix else cwd for cwd in work_dirs
+            ]
+
+        if not glob_parts:
+            return deny_dynamic()
+
+        visited = 0
+        for base_dir in base_dirs:
+            try:
+                resolved_base = base_dir.resolve(strict=False)
+            except (OSError, RuntimeError, ValueError):
+                return deny_path()
+            if not self._is_within_file_roots(resolved_base):
+                return deny_path()
+            try:
+                if not (resolved_base.exists() and resolved_base.is_dir()):
+                    continue
+            except OSError:
+                return deny_path()
+
+            current_dirs: list[Path] = [resolved_base]
+            for part_index, pat in enumerate(glob_parts):
+                more_parts = part_index + 1 < len(glob_parts)
+                next_dirs: list[Path] = []
+                seen_next: set[Path] = set()
+                has_glob = self._has_glob_chars(pat)
+
+                for current_dir in current_dirs:
+                    if not has_glob:
+                        child = current_dir / pat
+                        try:
+                            if not os.path.lexists(child):
+                                continue
+                            visited += 1
+                            if visited > _MAX_GLOB_CHECKS:
+                                return deny_dynamic()
+                            if child.is_symlink():
+                                target = child.resolve(strict=False)
+                                if not self._is_within_file_roots(target):
+                                    return deny_path()
+                                if (
+                                    more_parts
+                                    and target.is_dir()
+                                    and target not in seen_next
+                                ):
+                                    seen_next.add(target)
+                                    next_dirs.append(target)
+                            elif more_parts and child.is_dir():
+                                resolved_child = child.resolve(strict=False)
+                                if not self._is_within_file_roots(resolved_child):
+                                    return deny_path()
+                                if resolved_child not in seen_next:
+                                    seen_next.add(resolved_child)
+                                    next_dirs.append(resolved_child)
+                        except (OSError, RuntimeError, ValueError):
+                            return deny_path()
+                        continue
+
+                    use_all_entries = "[^" in pat
+                    allow_dotfiles = pat.startswith(".") or (
+                        use_all_entries and pat.startswith((".", "["))
+                    )
+                    try:
+                        with os.scandir(current_dir) as entries:
+                            for entry in entries:
+                                name = entry.name
+                                if name.startswith(".") and not allow_dotfiles:
+                                    continue
+                                if not (
+                                    use_all_entries
+                                    or fnmatch.fnmatchcase(name, pat)
+                                ):
+                                    continue
+                                visited += 1
+                                if visited > _MAX_GLOB_CHECKS:
+                                    return deny_dynamic()
+                                if (
+                                    part_index == 0
+                                    and bare_relative_glob
+                                    and name.startswith("-")
+                                ):
+                                    return deny_dynamic()
+                                if entry.is_symlink():
+                                    target = Path(entry.path).resolve(strict=False)
+                                    if not self._is_within_file_roots(target):
+                                        return deny_path()
+                                    if (
+                                        more_parts
+                                        and target.is_dir()
+                                        and target not in seen_next
+                                    ):
+                                        seen_next.add(target)
+                                        next_dirs.append(target)
+                                else:
+                                    if more_parts and entry.is_dir(
+                                        follow_symlinks=False
+                                    ):
+                                        entry_path = Path(entry.path)
+                                        if entry_path not in seen_next:
+                                            seen_next.add(entry_path)
+                                            next_dirs.append(entry_path)
+                    except (OSError, RuntimeError, ValueError):
+                        return deny_path()
+
+                current_dirs = next_dirs
+                if not current_dirs:
+                    break
+        return None
 
     def _check_file_arguments(
-        self, executable: str, args: tuple[str, ...], mode: str,
-        work_dirs: tuple[Path, ...], dynamic_shell: bool,
+        self,
+        executable: str,
+        args: tuple[str, ...],
+        mode: str,
+        work_dirs: tuple[Path, ...],
+        dynamic_shell: bool,
+        arg_tokens: tuple[_ShellToken, ...] | None = None,
     ) -> CommandDecision | None:
-        if dynamic_shell:
-            return self._deny(
-                mode, "dynamic_command_path",
-                "use literal paths for file commands and quote search patterns instead of shell expansions",
-            )
+        dynamic_reason = (
+            "use literal paths or bounded globs inside allowed roots; "
+            "quote search patterns and avoid shell variable or brace expansions"
+        )
+        if dynamic_shell or (
+            arg_tokens is not None
+            and any(token.has_dynamic_expansion for token in arg_tokens)
+        ):
+            return self._deny(mode, "dynamic_command_path", dynamic_reason)
+
+        indexed_candidates = list(self._indexed_file_argument_candidates(executable, args))
+        candidate_indices = {arg_index for arg_index, _ in indexed_candidates}
+
+        if arg_tokens is not None:
+            for idx, token in enumerate(arg_tokens):
+                if token.has_unquoted_glob and idx not in candidate_indices:
+                    return self._deny(mode, "dynamic_command_path", dynamic_reason)
+
         work_dirs = work_dirs or ((self.work_dir,) if self.work_dir is not None else ())
+        if not work_dirs or not self.file_roots:
+            return self._deny(
+                mode,
+                "command_path_not_allowed",
+                "file commands require literal paths inside the configured file operation roots",
+            )
         try:
             paths = list(work_dirs)
-            for raw_argument in self._file_argument_candidates(executable, args):
+            for arg_index, raw_argument in indexed_candidates:
+                is_unquoted_glob = (
+                    mode == "restricted_shell"
+                    and arg_tokens is not None
+                    and arg_tokens[arg_index].has_unquoted_glob
+                )
+                if is_unquoted_glob:
+                    if raw_argument != arg_tokens[arg_index].text:
+                        return self._deny(mode, "dynamic_command_path", dynamic_reason)
+                    if (
+                        executable in {"curl", "wget"}
+                        and raw_argument.lower().startswith("file:")
+                    ) or (
+                        executable == "curl"
+                        and self._has_curl_file_operand(raw_argument)
+                    ):
+                        return self._deny(mode, "dynamic_command_path", dynamic_reason)
+                    glob_decision = self._validate_bounded_glob(
+                        raw_argument, work_dirs, mode
+                    )
+                    if glob_decision is not None:
+                        return glob_decision
+                    continue
+
                 candidates = [raw_argument]
                 if executable in {"curl", "wget"} and raw_argument.lower().startswith("file:"):
                     url = urlsplit(raw_argument)
@@ -837,9 +1331,9 @@ class CommandPolicy:
                         paths.append(self.shell_home / argument[2:])
                     else:
                         paths.extend(cwd / argument for cwd in work_dirs)
-            if work_dirs and all(
-                any(resolved.is_relative_to(root) for root in self.file_roots)
-                for resolved in (path.resolve(strict=False) for path in paths)
+            if all(
+                self._is_within_file_roots(path.resolve(strict=False))
+                for path in paths
             ):
                 return None
         except (OSError, RuntimeError, ValueError):
@@ -931,27 +1425,60 @@ class CommandPolicy:
         if matched is not None:
             return matched
         if not self._executable_allowed(normalized[0]):
-            return self._deny(
-                mode,
-                "executable_not_allowed",
-                "the requested executable is not in the configured allowlist",
+            safe_name = _safe_display_executable(normalized[0])
+            reason = (
+                f"executable '{safe_name}' is not in the configured allowlist"
+                if safe_name is not None
+                else "the requested executable is not in the configured allowlist"
             )
+            return self._deny(mode, "executable_not_allowed", reason)
         return self._allow(mode)
+
+    @staticmethod
+    def expand_shell_tilde_path(
+        token: _ShellToken, shell_home: Path | None
+    ) -> str:
+        """Expand an unquoted leading ``~/`` using the trusted shell home."""
+        if (
+            shell_home is not None
+            and token.has_unquoted_tilde_prefix
+            and token.text.startswith("~/")
+        ):
+            home = str(shell_home).rstrip("/") or "/"
+            return f"{home}{token.text[1:]}" if home != "/" else token.text[1:]
+        return token.text
 
     @staticmethod
     def _tokenize_shell(command: str) -> list[_ShellToken]:
         tokens: list[_ShellToken] = []
         buf: list[str] = []
         in_word = False
+        word_has_unquoted_glob = False
+        word_has_dynamic_expansion = False
+        word_has_unquoted_tilde_prefix = False
+        heredoc_delim: str | None = None
+        heredoc_closed = False
+        saw_quoted_newline = False
         i = 0
         n = len(command)
 
         def flush_word() -> None:
-            nonlocal in_word
+            nonlocal in_word, word_has_unquoted_glob, word_has_dynamic_expansion, word_has_unquoted_tilde_prefix
             if in_word:
-                tokens.append(_ShellToken("".join(buf), "word"))
+                tokens.append(
+                    _ShellToken(
+                        "".join(buf),
+                        "word",
+                        has_unquoted_glob=word_has_unquoted_glob,
+                        has_dynamic_expansion=word_has_dynamic_expansion,
+                        has_unquoted_tilde_prefix=word_has_unquoted_tilde_prefix,
+                    )
+                )
                 buf.clear()
                 in_word = False
+                word_has_unquoted_glob = False
+                word_has_dynamic_expansion = False
+                word_has_unquoted_tilde_prefix = False
 
         while i < n:
             ch = command[i]
@@ -963,7 +1490,35 @@ class CommandPolicy:
                 raise _ShellSyntaxError("invalid_shell", "carriage returns are not supported")
             if ch == "\n":
                 flush_word()
+                if heredoc_delim is not None:
+                    rest = command[i + 1 :]
+                    if "\r" in rest:
+                        raise _ShellSyntaxError(
+                            "invalid_shell", "carriage returns are not supported"
+                        )
+                    lines = rest.split("\n")
+                    close_idx = next(
+                        (idx for idx, line in enumerate(lines) if line == heredoc_delim),
+                        None,
+                    )
+                    if close_idx is None:
+                        raise _ShellSyntaxError(
+                            "invalid_shell",
+                            "heredoc is missing its closing delimiter line",
+                        )
+                    if any(line.strip(" \t") for line in lines[close_idx + 1 :]):
+                        raise _ShellSyntaxError(
+                            "invalid_shell",
+                            "commands after a heredoc closing delimiter are not supported",
+                        )
+                    heredoc_closed = True
+                    break
                 if tokens and any(c not in " \t\n" for c in command[i + 1 :]):
+                    if any(
+                        tok.kind == "operator" and ("<" in tok.text or ">" in tok.text)
+                        for tok in tokens
+                    ):
+                        break
                     if all(c in " \t\n\r" for c in command[i + 1 :]):
                         raise _ShellSyntaxError(
                             "invalid_shell", "carriage returns are not supported"
@@ -985,6 +1540,31 @@ class CommandPolicy:
                 tokens.append(_ShellToken("2>&1", "redirection"))
                 i += 4
                 continue
+            if not in_word:
+                dev_null_match = _DEV_NULL_REDIRECTION_RE.match(command, i)
+                if dev_null_match is not None:
+                    tokens.append(_ShellToken(dev_null_match.group(0), "redirection"))
+                    i += len(dev_null_match.group(0))
+                    continue
+            if command.startswith("<<", i) and not (
+                in_word and "".join(buf).isascii() and "".join(buf).isdigit()
+            ):
+                heredoc_match = _STRICT_HEREDOC_RE.match(command, i)
+                if heredoc_match is not None:
+                    flush_word()
+                    if saw_quoted_newline:
+                        raise _ShellSyntaxError(
+                            "invalid_shell",
+                            "quoted newlines cannot be combined with a heredoc",
+                        )
+                    if heredoc_delim is not None:
+                        raise _ShellSyntaxError(
+                            "invalid_shell", "only a single quoted heredoc is supported"
+                        )
+                    heredoc_delim = heredoc_match.group(1)
+                    tokens.append(_ShellToken(heredoc_match.group(0), "redirection"))
+                    i += len(heredoc_match.group(0))
+                    continue
             if command.startswith(("$(", "<(", ">("), i) or ch == "`":
                 raise _ShellSyntaxError(
                     "unsupported_command_substitution",
@@ -1028,7 +1608,15 @@ class CommandPolicy:
                     raise _ShellSyntaxError(
                         "invalid_shell", "shell quoting is malformed"
                     )
-                buf.append(command[i:end])
+                quoted_slice = command[i:end]
+                if "\n" in quoted_slice:
+                    saw_quoted_newline = True
+                    if heredoc_delim is not None:
+                        raise _ShellSyntaxError(
+                            "invalid_shell",
+                            "quoted newlines cannot be combined with a heredoc",
+                        )
+                buf.append(quoted_slice)
                 i = end + 1
                 continue
             if ch == '"':
@@ -1048,6 +1636,12 @@ class CommandPolicy:
                             )
                         nxt = command[i + 1]
                         if nxt == "\n":
+                            saw_quoted_newline = True
+                            if heredoc_delim is not None:
+                                raise _ShellSyntaxError(
+                                    "invalid_shell",
+                                    "quoted newlines cannot be combined with a heredoc",
+                                )
                             i += 2
                             continue
                         if nxt in ('"', "\\", "$", "`"):
@@ -1062,6 +1656,15 @@ class CommandPolicy:
                             "unsupported_command_substitution",
                             "command and process substitution are not supported",
                         )
+                    if dch == "$":
+                        word_has_dynamic_expansion = True
+                    elif dch == "\n":
+                        saw_quoted_newline = True
+                        if heredoc_delim is not None:
+                            raise _ShellSyntaxError(
+                                "invalid_shell",
+                                "quoted newlines cannot be combined with a heredoc",
+                            )
                     buf.append(dch)
                     i += 1
                 if not closed:
@@ -1069,20 +1672,30 @@ class CommandPolicy:
                         "invalid_shell", "shell quoting is malformed"
                     )
                 continue
+            if not in_word and ch == "~" and i + 1 < n and command[i + 1] == "/":
+                word_has_unquoted_tilde_prefix = True
             in_word = True
+            if ch in "${}":
+                word_has_dynamic_expansion = True
+            elif ch in _GLOB_CHARS:
+                word_has_unquoted_glob = True
             buf.append(ch)
             i += 1
 
         flush_word()
+        if heredoc_delim is not None and not heredoc_closed:
+            raise _ShellSyntaxError(
+                "invalid_shell", "heredoc is missing its closing delimiter line"
+            )
         return tokens
 
     @staticmethod
-    def _split_shell_token_segments(
+    def _split_shell_token_objects(
         tokens: Sequence[_ShellToken],
-    ) -> list[tuple[str | None, list[str]]]:
-        segments: list[tuple[str | None, list[str]]] = []
+    ) -> list[tuple[str | None, list[_ShellToken]]]:
+        segments: list[tuple[str | None, list[_ShellToken]]] = []
         preceding_operator: str | None = None
-        words: list[str] = []
+        words: list[_ShellToken] = []
         has_any_token = False
         for token in tokens:
             if token.kind == "operator" and token.text in _SHELL_OPERATORS:
@@ -1095,11 +1708,21 @@ class CommandPolicy:
             else:
                 has_any_token = True
                 if token.kind != "redirection":
-                    words.append(token.text)
+                    words.append(token)
         if not has_any_token:
             return []
         segments.append((preceding_operator, words))
         return segments
+
+    @classmethod
+    def _split_shell_token_segments(
+        cls,
+        tokens: Sequence[_ShellToken],
+    ) -> list[tuple[str | None, list[str]]]:
+        return [
+            (op, [token.text for token in words])
+            for op, words in cls._split_shell_token_objects(tokens)
+        ]
 
     @classmethod
     def _shell_tokens(cls, command: str) -> list[str]:
@@ -1111,7 +1734,11 @@ class CommandPolicy:
             _ShellToken(
                 token,
                 "redirection"
-                if token == "2>&1"
+                if (
+                    token == "2>&1"
+                    or _DEV_NULL_REDIRECTION_FULL_RE.fullmatch(token) is not None
+                    or _STRICT_HEREDOC_FULL_RE.fullmatch(token) is not None
+                )
                 else ("operator" if token in _SHELL_OPERATORS else "word"),
             )
             for token in tokens
@@ -1160,6 +1787,19 @@ class CommandPolicy:
         return os.path.basename(current[0]).lower() if current else ""
 
     @staticmethod
+    def _segment_command_tokens(
+        segment: Sequence[_ShellToken],
+    ) -> tuple[_ShellToken, tuple[_ShellToken, ...]] | None:
+        offset = 0
+        while offset < len(segment) and re.fullmatch(
+            r"[A-Za-z_][A-Za-z0-9_]*=.*", segment[offset].text, re.DOTALL
+        ):
+            offset += 1
+        if offset >= len(segment):
+            return None
+        return segment[offset], tuple(segment[offset:])
+
+    @staticmethod
     def _segment_command(segment: Sequence[str]) -> tuple[str, tuple[str, ...]] | None:
         offset = 0
         while offset < len(segment) and re.fullmatch(
@@ -1169,6 +1809,23 @@ class CommandPolicy:
         if offset >= len(segment):
             return None
         return segment[offset], tuple(segment[offset:])
+
+    @staticmethod
+    def _has_leading_case_keyword(tokens: Sequence[_ShellToken]) -> bool:
+        at_segment_start = True
+        for tok in tokens:
+            if tok.kind == "operator":
+                at_segment_start = tok.text in _SHELL_OPERATORS
+                continue
+            if tok.kind == "redirection":
+                continue
+            if at_segment_start:
+                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tok.text, re.DOTALL):
+                    continue
+                if tok.text == "case":
+                    return True
+                at_segment_start = False
+        return False
 
     def evaluate_shell(self, command: str) -> CommandDecision:
         mode = "restricted_shell"
@@ -1194,14 +1851,14 @@ class CommandPolicy:
         if not tokens:
             return self._deny(mode, "invalid_shell", "shell command must be non-empty text")
 
-        for token in tokens:
+        for token_idx, token in enumerate(tokens):
             if token.kind != "operator":
                 continue
             if "<" in token.text or ">" in token.text:
                 return self._deny(
                     mode,
                     "dangerous_redirection",
-                    "redirection is not supported except 2>&1; remove file redirections or 2>/dev/null (exec_command already captures stderr)",
+                    "redirection is not supported except 2>&1 and /dev/null sinks (e.g. 2>/dev/null); file redirections are not allowed",
                 )
             if token.text == "&":
                 return self._deny(
@@ -1210,18 +1867,25 @@ class CommandPolicy:
                     "background execution is not supported",
                 )
             if token.text not in _SHELL_OPERATORS:
+                if token.text == ";;" and self._has_leading_case_keyword(
+                    tokens[:token_idx]
+                ):
+                    return self._deny(
+                        mode,
+                        "unsupported_shell_control_flow",
+                        "shell control-flow keyword 'case' is not supported; pass paths directly to the command or use python3",
+                    )
                 return self._deny(mode, "invalid_shell", "unsupported shell operator")
 
-        segments = self._split_shell_token_segments(tokens)
+        segments = self._split_shell_token_objects(tokens)
         if not segments:
             return self._deny(mode, "invalid_shell", "shell operator placement is invalid")
 
         work_dirs = (self.work_dir,) if self.work_dir is not None else ()
-        dynamic_shell = bool(self.file_executables) and self._has_shell_expansion(command)
-        for preceding_operator, segment in segments:
-            for token in segment:
+        for preceding_operator, segment_tokens in segments:
+            for token in segment_tokens:
                 assignment = re.fullmatch(
-                    r"([A-Za-z_][A-Za-z0-9_]*)=.*", token, re.DOTALL
+                    r"([A-Za-z_][A-Za-z0-9_]*)=.*", token.text, re.DOTALL
                 )
                 if assignment is None:
                     break
@@ -1231,11 +1895,17 @@ class CommandPolicy:
                         "protected_environment_override",
                         "runtime environment authority cannot be overridden",
                     )
-            parsed = self._segment_command(segment)
+            parsed = self._segment_command_tokens(segment_tokens)
             if parsed is None:
                 return self._deny(mode, "invalid_shell", "shell command is missing an executable")
-            executable, normalized = parsed
-            executable_name = os.path.basename(executable).lower()
+            exec_token, normalized_tokens = parsed
+            executable = exec_token.text
+            resolved_executable = self.expand_shell_tilde_path(
+                exec_token, self.shell_home
+            )
+            normalized = (resolved_executable, *(tok.text for tok in normalized_tokens[1:]))
+            arg_tokens = normalized_tokens[1:]
+            executable_name = os.path.basename(resolved_executable).lower()
             if executable_name == "eval":
                 return self._deny(mode, "unsupported_eval", "eval is not supported")
             if executable_name in {"source", "."}:
@@ -1247,13 +1917,19 @@ class CommandPolicy:
             matched = self._match_builtin_text_rules(rendered, mode)
             if matched is not None:
                 return matched
+            if executable in _SHELL_CONTROL_FLOW_KEYWORDS:
+                return self._deny(
+                    mode,
+                    "unsupported_shell_control_flow",
+                    f"shell control-flow keyword '{executable}' is not supported; pass paths directly to the command or use python3",
+                )
             if executable == "cd":
                 decision = self._evaluate_cd(normalized)
                 if not decision.allowed:
                     return decision
                 work_dirs += (Path(normalized[-1]),)
                 continue
-            if "/" in executable and executable not in self.allowed_executables:
+            if "/" in resolved_executable and resolved_executable not in self.allowed_executables:
                 return self._deny(
                     mode,
                     "executable_path_not_allowed",
@@ -1265,20 +1941,31 @@ class CommandPolicy:
                     "unsupported_shell_nesting",
                     "nested shell execution is not supported",
                 )
+            if exec_token.has_unquoted_glob or exec_token.has_dynamic_expansion:
+                return self._deny(
+                    mode,
+                    "executable_not_allowed",
+                    "the requested executable is not in the configured allowlist",
+                )
             semantic = self._semantic_argv_check(
-                normalized, mode, work_dirs=work_dirs, dynamic_shell=dynamic_shell,
+                normalized,
+                mode,
+                work_dirs=work_dirs,
+                arg_tokens=arg_tokens,
             )
             if semantic is not None:
                 return semantic
             matched = self._match_custom_rules(rendered, mode)
             if matched is not None:
                 return matched
-            if not self._executable_allowed(executable):
-                return self._deny(
-                    mode,
-                    "executable_not_allowed",
-                    "the requested executable is not in the configured allowlist",
+            if not self._executable_allowed(resolved_executable):
+                safe_name = _safe_display_executable(resolved_executable)
+                reason = (
+                    f"executable '{safe_name}' is not in the configured allowlist"
+                    if safe_name is not None
+                    else "the requested executable is not in the configured allowlist"
                 )
+                return self._deny(mode, "executable_not_allowed", reason)
             if preceding_operator == "|" and self._is_pipe_interpreter(
                 self._unwrap_env_executable(normalized)
             ):

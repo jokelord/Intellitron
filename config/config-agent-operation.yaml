@@ -25,7 +25,7 @@ agent:
   enabled_agent_profiles: [coordinator_1, coordinator_2, manager_agent, basic_agent]
   # manager_agent 并发子 agent 配置
   # 同一 dispatch/shared blackboard 最多保留并同时运行的子 agent 数量；超出时从末尾截断
-  manager_agent_max_parallel_children: 4
+  manager_agent_max_parallel_children: 3
   manager_agent_child_event_buffer_limit: 5000
   manager_agent_child_timeout_seconds: 72000
   session_disposal_timeout_seconds: 30.0
@@ -58,11 +58,13 @@ agent:
   # 独立于文件工具 roots；这是命令准入规则，不提供 OS 文件系统隔离。
   command_cwd_allowlist:
     - ~/
-  # Direct file commands validate literal operands against file_operation_roots.
+  # Direct file commands validate literal operands and bounded globs against file_operation_roots.
   # Runtime/package commands and trusted Skill launchers manage their own files.
   command_file_executables:
-    [awk, cat, cp, curl, cut, diff, du, find, git, grep, head, ls, mkdir, mv,
-     rg, sed, sort, tail, tar, test, touch, uniq, wc, wget]
+    [ar, awk, bzcat, cat, cp, curl, cut, diff, dpkg-deb, du, file, find, git,
+     grep, head, hexdump, jq, ls, md5sum, mkdir, mv, nm, objdump, od, readelf,
+     readlink, realpath, rg, sed, sha256sum, sort, stat, strings, tail, tar,
+     test, touch, uniq, unzip, wc, wget, xxd, xzcat, zcat, zipinfo, zstdcat]
   max_exec_timeout_seconds: 3600
   max_output_bytes: 4194304
   termination_grace_seconds: 2.0
@@ -82,10 +84,12 @@ agent:
     [{skill: playwright-browser-skill, path: scripts/playwright-browser},
      {skill: running-linux-gui-commands, path: scripts/agent-gui-run},
      {skill: running-linux-gui-commands, path: scripts/agent-gui-diagnose},
-     awk, bun, cat, cp, curl, cut, date, diff, du, echo, env, find, git, grep,
-     head, ls, mkdir, mv, node, npm, npx, pnpm, printf, pwd,
-     pytest, python, python3, rg, sed, sleep, sort, tail, tar, test, touch, tr,
-     "true", uniq, uv, wc, wget, which, yarn]
+     ar, awk, basename, bun, bzcat, cat, cp, curl, cut, date, diff, dirname,
+     dpkg-deb, du, echo, env, file, find, git, grep, head, hexdump, jq, ls,
+     md5sum, mkdir, mv, nm, node, npm, npx, objdump, od, pnpm, printf, pwd,
+     pytest, python, python3, readelf, readlink, realpath, rg, sed, sha256sum,
+     sleep, sort, stat, strings, tail, tar, test, touch, tr, "true", uniq,
+     unzip, uv, wc, wget, which, xxd, xzcat, yarn, zcat, zipinfo, zstdcat]
   # EnvironmentBuilder 不继承父进程 PATH；从 agent bin、NVM 和这些受信目录构造。
   nvm_dir: ~/.nvm
   command_path_entries: []
@@ -156,6 +160,8 @@ agent:
       reason: "rg 禁止跟随符号链接或调用其他程序"
     - pattern: '^(?:\S+/)?grep\b.*\s(?:-[a-zA-Z]*(?-i:R)[a-zA-Z]*|--dereference-recursive)(?:\s|$)'
       reason: "grep 禁止递归跟随符号链接"
+    - pattern: '^(?:\S+/)?file\b.*\s(?:-[a-zA-Z]*(?-i:f)\S*|-[a-zA-Z]*(?-i:C)[a-zA-Z]*(?:=|\s|$)|(?:--files-from|--compile)(?:=|\s|$))'
+      reason: "file 禁止从文件列表载入路径或编译 magic 文件"
     - pattern: "^(?:\\S+/)?rm\\s+.*-[a-z]*r[a-z]*f[a-z]*\\s+/(?:\\s|$)"
       reason: "递归删除根目录"
     - pattern: "^(?:\\S+/)?rm\\s+.*-[a-z]*f[a-z]*r[a-z]*\\s+/(?:\\s|$)"

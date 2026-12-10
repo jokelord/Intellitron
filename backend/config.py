@@ -1022,6 +1022,14 @@ class SGLangConfig:
     mamba_full_memory_ratio: Optional[float] = None
     mamba_ssm_dtype: Optional[str] = None
     max_mamba_cache_size: Optional[int] = None
+    linear_attn_backend: Optional[str] = None
+    linear_attn_prefill_backend: Optional[str] = None
+    linear_attn_decode_backend: Optional[str] = None
+    linear_attn_verify_backend: Optional[str] = None
+    ple_offload_embedding: Optional[bool] = None
+    ple_offload_backend: Optional[str] = None
+    ple_offload_dir: Optional[str] = None
+    qsa_indexer_dtype: Optional[str] = None
     skip_server_warmup: Optional[bool] = None
     quantization: Optional[str] = None
     moe_runner_backend: Optional[str] = None
@@ -2700,6 +2708,20 @@ class ConfigLoader:
             ),
             mamba_ssm_dtype=self._get("sglang", "mamba_ssm_dtype"),
             max_mamba_cache_size=self._get_int("sglang", "max_mamba_cache_size"),
+            linear_attn_backend=self._get("sglang", "linear_attn_backend"),
+            linear_attn_prefill_backend=self._get(
+                "sglang", "linear_attn_prefill_backend"
+            ),
+            linear_attn_decode_backend=self._get(
+                "sglang", "linear_attn_decode_backend"
+            ),
+            linear_attn_verify_backend=self._get(
+                "sglang", "linear_attn_verify_backend"
+            ),
+            ple_offload_embedding=self._get_bool("sglang", "ple_offload_embedding"),
+            ple_offload_backend=self._get("sglang", "ple_offload_backend"),
+            ple_offload_dir=self._get("sglang", "ple_offload_dir"),
+            qsa_indexer_dtype=self._get("sglang", "qsa_indexer_dtype"),
             skip_server_warmup=self._get_bool("sglang", "skip_server_warmup"),
             quantization=self._get("sglang", "quantization"),
             moe_runner_backend=self._get("sglang", "moe_runner_backend"),

@@ -134,3 +134,52 @@ def test_default_prompt_guides_exact_calculation_to_simple_exec_command():
     assert "exec_command" in prompt
     assert "受限 shell" in prompt
     assert "命令必须是必要且可审计的" in prompt
+
+
+def test_default_prompts_surface_dedicated_agent_python_env_and_forbid_uv_venv(
+    tmp_path, monkeypatch
+):
+    from backend.security.environment_builder import EnvironmentBuilder
+
+    config = deepcopy(get_config())
+    trusted_home = tmp_path / "trusted-account"
+    trusted_home.mkdir()
+    monkeypatch.setattr(
+        EnvironmentBuilder, "_trusted_home", staticmethod(lambda: trusted_home)
+    )
+    monkeypatch.setenv("HOME", str(tmp_path / "untrusted-home"))
+
+    config.agent.python_executable = "~/.agent/bin/python"
+    runner = AgentRunner(MagicMock(), config)
+
+    expected_venv = str(trusted_home / ".agent")
+    expected_bin = str(trusted_home / ".agent" / "bin")
+    expected_exec = str(trusted_home / ".agent" / "bin" / "python")
+
+    for profile in ("manager_agent", "basic_agent"):
+        agent = runner._build_profile_agent(profile)
+        prompt = agent.initialize_system_prompt()
+        assert expected_venv in prompt
+        assert expected_bin in prompt
+        assert expected_exec in prompt
+        assert "VIRTUAL_ENV" in prompt
+        assert "uv venv" in prompt
+        assert "uv run" in prompt
+        assert "uv pip install" in prompt
+        assert str(tmp_path / "untrusted-home") not in prompt
+        if profile == "manager_agent":
+            assert "When briefing child" not in prompt
+
+    # When exec_command is deselected, the Python execution env block must not leak.
+    candidate = AgentToolConfigurationRequest(
+        schema_version=1,
+        catalog_revision=runner.tool_catalog.catalog_revision,
+        manager_agent_tools=["read_file"],
+        basic_agent_tools=["read_file"],
+    )
+    snapshot = runner.tool_catalog.resolve_candidate(candidate)
+    for profile in ("manager_agent", "basic_agent"):
+        agent = runner._build_profile_agent(profile, tool_snapshot=snapshot)
+        prompt = agent.initialize_system_prompt()
+        assert expected_venv not in prompt
+        assert "exec_command" not in prompt

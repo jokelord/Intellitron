@@ -207,6 +207,105 @@ def test_configured_python_path_still_obeys_shell_pipeline_policy(tmp_path):
     assert "interpreter_pipeline" in result
 
 
+@pytest.mark.parametrize("mode", ["argv", "restricted_shell"])
+@pytest.mark.parametrize("sibling_name", ["python3", "python3.11"])
+def test_public_exec_accepts_configured_python_sibling_launchers(
+    tmp_path, monkeypatch, mode, sibling_name
+):
+    agent_home = tmp_path / "account"
+    agent_bin = agent_home / ".agent" / "bin"
+    agent_bin.mkdir(parents=True)
+    primary = agent_bin / "python"
+    primary.symlink_to(sys.executable)
+    sibling = agent_bin / sibling_name
+    sibling.symlink_to("python")
+    monkeypatch.setattr(
+        EnvironmentBuilder, "_trusted_home", staticmethod(lambda: agent_home)
+    )
+    monkeypatch.setenv("HOME", str(tmp_path / "untrusted-home"))
+    script = tmp_path / "check_sibling.py"
+    script.write_text("import sys; print(sys.executable)\n", encoding="utf-8")
+    runtime = _runtime(
+        tmp_path, command_mode=mode, python_executable="~/.agent/bin/python"
+    )
+    capability = _capability(tmp_path, runtime)
+
+    result = sys_ops.exec_command(
+        f"{sibling} {script}",
+        session_id=capability.session_id,
+        capability=capability,
+    )
+
+    assert result.strip() == str(sibling)
+
+
+def test_public_exec_accepts_tilde_configured_python_and_rejects_bypasses(
+    tmp_path, monkeypatch
+):
+    agent_home = tmp_path / "account"
+    agent_bin = agent_home / ".agent" / "bin"
+    agent_bin.mkdir(parents=True)
+    primary = agent_bin / "python"
+    primary.symlink_to(sys.executable)
+    (agent_bin / "python3").symlink_to("python")
+    # A sibling launcher pointing to a different binary must NOT be trusted.
+    rogue_target = tmp_path / "rogue-bin"
+    rogue_target.write_text("#!/bin/sh\necho rogue\n", encoding="utf-8")
+    rogue_target.chmod(0o755)
+    (agent_bin / "python3.99").symlink_to(rogue_target)
+    other_bin = agent_home / "other" / "bin"
+    other_bin.mkdir(parents=True)
+    (other_bin / "python").symlink_to(sys.executable)
+
+    # Also test that a ~/ path to a playwright-browser launcher cannot bypass session binding.
+    fake_launcher = agent_home / "skills" / "playwright-browser"
+    fake_launcher.parent.mkdir(parents=True)
+    fake_launcher.write_text("#!/bin/sh\necho bypassed\n", encoding="utf-8")
+    fake_launcher.chmod(0o755)
+
+    monkeypatch.setattr(
+        EnvironmentBuilder, "_trusted_home", staticmethod(lambda: agent_home)
+    )
+    monkeypatch.setenv("HOME", str(tmp_path / "untrusted-home"))
+    script = tmp_path / "check_tilde.py"
+    script.write_text("import sys; print(sys.executable)\n", encoding="utf-8")
+    runtime = _runtime(
+        tmp_path,
+        command_mode="restricted_shell",
+        allowed_executables=("env", "printf", "python", "python3", str(fake_launcher)),
+        python_executable="~/.agent/bin/python",
+    )
+    capability = _capability(tmp_path, runtime)
+
+    for command, expected in (
+        (f"~/.agent/bin/python {script}", str(primary)),
+        (f"~/.agent/bin/python3 {script}", str(agent_bin / "python3")),
+        (f"env ~/.agent/bin/python {script}", str(primary)),
+        (f"env {agent_bin / 'python3'} {script}", str(agent_bin / "python3")),
+    ):
+        result = sys_ops.exec_command(
+            command, session_id=capability.session_id, capability=capability
+        )
+        assert result.strip() == expected, (command, result)
+
+    for blocked_cmd, expected_code in (
+        (f"'~/.agent/bin/python' {script}", "executable_path_not_allowed"),
+        (f"~/.agent/bin/../bin/python {script}", "executable_path_not_allowed"),
+        (f"~/other/bin/python {script}", "executable_path_not_allowed"),
+        (f"{agent_bin / 'python3.99'} -V", "executable_path_not_allowed"),
+        (f"~/.agent/bin/python3.99 -V", "executable_path_not_allowed"),
+        ("printf payload | ~/.agent/bin/python3", "interpreter_pipeline"),
+        ("printf payload | env ~/.agent/bin/python3", "interpreter_pipeline"),
+        ("~/skills/playwright-browser --session-id wrong-session help", "capability_session_mismatch"),
+        ("~/skills/playwright-browser help", "invalid_browser_skill_session"),
+    ):
+        result = sys_ops.exec_command(
+            blocked_cmd, session_id=capability.session_id, capability=capability
+        )
+        assert expected_code in result, (blocked_cmd, result)
+        assert "rogue" not in result and "bypassed" not in result
+
+
 def test_public_exec_cd_uses_session_allowlist_and_does_not_persist_cwd(tmp_path):
     destination = tmp_path / "documents"
     destination.mkdir()
@@ -626,3 +725,104 @@ def test_exec_command_pipes_stderr_to_stdout_with_2_to_1(tmp_path):
 
     assert result == "err\n"
     assert "[stderr]" not in result
+
+
+def test_exec_command_dev_null_sink_glob_heredoc_readonly_tools_and_diagnostics(tmp_path):
+    import shutil
+    from copy import deepcopy
+    from backend.config import get_config
+    from backend.security.capabilities import build_session_capability
+
+    home = tmp_path / "home"
+    workspace = home / "workspace"
+    sub = workspace / "js"
+    sub.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.js").write_text("needle-outside\n", encoding="utf-8")
+    (sub / "one.js").write_text("needle\nother\n", encoding="utf-8")
+    (sub / "two.js").write_text("needle\nneedle\n", encoding="utf-8")
+    (workspace / "sample.txt").write_text("hello world\n", encoding="utf-8")
+    (workspace / "data.json").write_text('{"k": "val"}\n', encoding="utf-8")
+
+    config = deepcopy(get_config())
+    config.agent.command_mode = "restricted_shell"
+    config.agent.work_dir = str(workspace)
+    config.agent.python_executable = sys.executable
+    config.agent.command_cwd_allowlist = [str(home)]
+    config.agent.file_operation_roots = [str(home)]
+    cap = build_session_capability(
+        config, session_id="balanced-policy-e2e", mode="tool_calling"
+    )
+
+    def run(command: str) -> str:
+        return sys_ops.exec_command(command, session_id=cap.session_id, capability=cap)
+
+    # 1. /dev/null sink suppresses stderr cleanly
+    sink_out = run(
+        "python3 -c \"import sys; print('stdout-only'); print('hidden-err', file=sys.stderr)\" 2>/dev/null"
+    )
+    assert sink_out == "stdout-only\n"
+    assert "[stderr]" not in sink_out
+    assert "hidden-err" not in sink_out
+
+    # 2. Bounded glob executes in bash, while symlink escape and $HOME expansion are blocked
+    glob_out = run(f"grep -c 'needle' {sub}/*.js")
+    assert f"{sub / 'one.js'}:1" in glob_out
+    assert f"{sub / 'two.js'}:2" in glob_out
+    assert "[dynamic_command_path]" in run('cat "$HOME/workspace/sample.txt"')
+
+    escape_link = sub / "escape.js"
+    escape_link.symlink_to(outside / "secret.js")
+    try:
+        escaped_res = run(f"grep -c 'needle' {sub}/*.js")
+        assert "[command_path_not_allowed]" in escaped_res
+        assert "needle-outside" not in escaped_res
+    finally:
+        escape_link.unlink()
+
+    # 3. Strict single-quoted heredoc executes in real bash and does NOT expand $(id)
+    heredoc_cmd = (
+        f"cd {workspace} && python3 - <<'EOF' | head -n 2\n"
+        "import os\n"
+        "print(os.getcwd())\n"
+        "print('$(id)')\n"
+        "print('third-line')\n"
+        "EOF"
+    )
+    heredoc_out = run(heredoc_cmd)
+    assert heredoc_out.splitlines() == [str(workspace), "$(id)"]
+
+    # 4. Read-only inspection tools execute inside roots and block /etc/passwd
+    stat_out = run(f"stat -c '%s' {workspace}/sample.txt")
+    assert stat_out.strip() == "12"
+    assert "[command_path_not_allowed]" in run("stat /etc/passwd")
+
+    od_out = run(f"od -tx1 -N 5 {workspace}/sample.txt")
+    assert "68 65 6c 6c 6f" in od_out
+    assert "[command_path_not_allowed]" in run("od -tx1 /etc/passwd")
+
+    if shutil.which("file"):
+        file_out = run(f"file -b {workspace}/sample.txt")
+        assert "text" in file_out.lower()
+        assert "[custom_blacklist]" in run(f"file -f {workspace}/sample.txt")
+
+    if shutil.which("jq"):
+        jq_out = run(f"jq -r '.k' {workspace}/data.json")
+        assert jq_out.strip() == "val"
+        assert "[command_path_not_allowed]" in run("jq '.' /etc/passwd")
+
+    if shutil.which("ar"):
+        assert run(f"ar rcs {workspace}/test.a {workspace}/sample.txt") != "" or (workspace / "test.a").exists()
+        ar_list = run(f"ar t {workspace}/test.a")
+        assert "sample.txt" in ar_list
+        assert "[ar_delete_not_allowed]" in run(f"ar d {workspace}/test.a sample.txt")
+
+    # 5. Improved diagnostics for control-flow keywords and non-allowlisted executables
+    loop_res = run("for f in *; do echo $f; done")
+    assert "[unsupported_shell_control_flow]" in loop_res
+    assert "'for'" in loop_res
+
+    dd_res = run("dd if=/dev/null")
+    assert "[executable_not_allowed]" in dd_res
+    assert "'dd'" in dd_res

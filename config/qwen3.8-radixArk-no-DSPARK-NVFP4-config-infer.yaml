@@ -8,7 +8,7 @@
 # ============================================================
 model:
   # 模型权重路径（本地路径或 HuggingFace 模型ID）
-  model_path: ~/Project/LLM-weight/Qwen3.8-27B-NVFP4/
+  model_path: ~/Project/LLM-weight/Qwen3.8-RadixArk-27B-NVFP4/
   # 模型名称（用于日志和前端显示）
   model_name: Qwen3.8-27B-NVFP4
   # 模型类型: text | vision

@@ -49,17 +49,20 @@ def _build_command_policy(
     runtime: CommandRuntimeConfig, capability: OperationCapability | None = None
 ) -> CommandPolicy:
     """Build policy from the same immutable snapshot used by the executor."""
-    python_executable = str(EnvironmentBuilder(runtime).resolve_python_executable())
+    python_executables = tuple(
+        str(path) for path in EnvironmentBuilder(runtime).resolve_python_executables()
+    )
     return CommandPolicy(
         command_mode=runtime.command_mode,
-        # Trust only the configured venv launcher, not arbitrary Python paths
+        # Trust only the configured venv launcher (and canonical same-target
+        # Python sibling launchers in its bin dir), not arbitrary Python paths
         # or the global interpreter behind a virtual-environment symlink.
-        allowed_executables=(*runtime.allowed_executables, python_executable),
+        allowed_executables=(*runtime.allowed_executables, *python_executables),
         command_cwd_allowlist=runtime.command_cwd_allowlist,
         file_executables=capability.command_file_executables if capability else (),
         file_roots=capability.file_operation_roots if capability else (),
         work_dir=runtime.work_dir,
-        shell_home=str(EnvironmentBuilder._trusted_home()) if capability and capability.command_file_executables else None,
+        shell_home=str(EnvironmentBuilder._trusted_home()),
         custom_blacklist=runtime.command_blacklist,
         max_exec_timeout_seconds=runtime.max_exec_timeout_seconds,
         max_output_bytes=runtime.max_output_bytes,
@@ -169,14 +172,23 @@ def _validate_playwright_skill_session(
     if not tokens:
         return None
 
-    segments = CommandPolicy._split_shell_token_segments(tokens)
+    try:
+        trusted_home = EnvironmentBuilder._trusted_home()
+    except EnvironmentBuildError:
+        trusted_home = None
+
+    def _resolved_text(tok) -> str:
+        return CommandPolicy.expand_shell_tilde_path(tok, trusted_home)
+
+    segments = CommandPolicy._split_shell_token_objects(tokens)
     if not segments:
-        if any(token.kind == "word" and token.text in launchers for token in tokens):
+        if any(token.kind == "word" and _resolved_text(token) in launchers for token in tokens):
             return "命令被安全策略阻断 [invalid_browser_skill_invocation]: malformed shell command containing browser skill launcher"
         return None
 
     invocations: list[tuple[str, list[str]]] = []
-    for _preceding_op, segment in segments:
+    for _preceding_op, segment_tokens in segments:
+        segment = [_resolved_text(tok) for tok in segment_tokens]
         parsed = CommandPolicy._segment_command(segment)
         unwrapped = _unwrap_env_segment_argv(parsed[1]) if parsed is not None else ()
         matched_in_segment = False

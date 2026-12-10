@@ -683,7 +683,7 @@ def stalled_openai_server():
             thread.join()
 
 
-@pytest.mark.parametrize("provider_class", [VLLMProvider, OpenAICompatibleProxyProvider])
+@pytest.mark.parametrize("provider_class", [SGLangProvider, VLLMProvider, OpenAICompatibleProxyProvider])
 @pytest.mark.parametrize("phase", ["before-headers", "with-headers"])
 def test_openai_provider_stop_interrupts_stalled_http_and_emits_abort(
     provider_class, phase, stalled_openai_server,
@@ -704,6 +704,119 @@ def test_openai_provider_stop_interrupts_stalled_http_and_emits_abort(
     assert len(bodies) == 1
     assert request_id not in active_upstream_request_ids()
     assert not is_request_aborted(request_id)
+
+
+def test_sglang_stop_interrupts_hung_scheduler_when_abort_endpoint_returns_200():
+    """When SGLang's HTTP server accepts /abort_request (200) while its scheduler is
+    hung and never closes /v1/chat/completions, Stop must still wake the blocked
+    reader via socket shutdown instead of relying on cross-thread response.close()."""
+    first_chunk_sent = threading.Event()
+    disconnected = threading.Event()
+    abort_rids = []
+
+    class HungSGLangHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path == "/abort_request":
+                abort_rids.append(body.get("rid"))
+                payload = b'{"status":"ok"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                self.wfile.flush()
+                return
+
+            if self.path == "/v1/chat/completions":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                chunk = b'data: {"choices":[{"delta":{"content":"Let me run the search."}}]}\n\n'
+                self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                self.wfile.flush()
+                first_chunk_sent.set()
+                # Simulate hung SGLang scheduler: keep TCP open without sending more bytes
+                # even after /abort_request returns 200 OK.
+                self.connection.settimeout(4)
+                try:
+                    if self.connection.recv(1) == b"":
+                        disconnected.set()
+                except OSError:
+                    disconnected.set()
+                self.close_connection = True
+                return
+
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, *_args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), HungSGLangHandler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            base_url = f"http://127.0.0.1:{server.server_port}"
+            provider = SGLangProvider(get_config())
+            provider._api_url = f"{base_url}/v1"
+            provider._timeout = 4
+            request_id = "test-sglang-hung-scheduler-stop"
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(lambda: list(provider.generate(
+                    messages=[Message(role="user", content="hi")],
+                    request_id=request_id,
+                    stream=True,
+                )))
+                assert first_chunk_sent.wait(2)
+                assert abort_request_by_id(
+                    request_id,
+                    sglang_url=base_url,
+                    fallback_to_abort_all=False,
+                    require_provider_abort=True,
+                ) is True
+                assert disconnected.wait(1.5), "Stop did not interrupt hung SGLang stream"
+                chunks = future.result(timeout=1.5)
+        finally:
+            server.shutdown()
+            thread.join()
+
+    assert abort_rids == [request_id]
+    assert chunks == [
+        {"content": "Let me run the search.", "reasoning": None, "tool_calls": None},
+        {"content": None, "reasoning": None, "aborted": True},
+    ]
+    assert request_id not in active_upstream_request_ids()
+    assert not is_request_aborted(request_id)
+
+
+@pytest.mark.parametrize("provider_class", [SGLangProvider, VLLMProvider, OpenAICompatibleProxyProvider])
+def test_provider_emits_single_aborted_chunk_when_finish_reason_and_local_abort_both_fire(provider_class):
+    provider = provider_class(get_config())
+    request_id = f"test-single-abort-{provider_class.__name__}"
+    response = MagicMock(status_code=200)
+    response.iter_text.return_value = iter([
+        'data: {"choices":[{"delta":{},"finish_reason":"abort"}]}\n\n',
+    ])
+    client = MagicMock()
+    client.__enter__.return_value = client
+    client.stream.return_value.__enter__.return_value = response
+
+    chunks = []
+    with patch("httpx.Client", return_value=client):
+        for chunk in provider.generate(
+            messages=[Message(role="user", content="hi")],
+            request_id=request_id,
+            stream=True,
+        ):
+            chunks.append(chunk)
+            # Simulate local Stop landing right as the provider emits finish_reason="abort".
+            abort_request(request_id)
+
+    assert chunks == [{"content": None, "reasoning": None, "aborted": True}]
 
 
 def test_agent_stop_does_not_retry_an_empty_cancelled_vllm_stream(stalled_openai_server):

@@ -66,6 +66,12 @@ def test_native_custom_profile_without_system_template_fails_closed():
 def test_live_qwen_configs_enable_native_template(path):
     config = yaml.safe_load(path.read_text())
     assert config['inference']['tool_protocol'] == 'qwen35-native'
+    if config['sglang'].get('chat_template') is None:
+        # Checkpoint-native encoder (e.g., Qwen4 encoding_qwen4) relies on
+        # SGLang native tool injection and parser; raw capture must stay off.
+        assert config['inference']['capture_raw_tool_calls'] is False
+        assert config['sglang']['tool_call_parser'] in ('auto', 'qwen4')
+        return
     for provider in ['sglang', 'vllm']:
         assert config[provider]['chat_template'] == 'config/chat-templates/qwen-native-cache-stable.jinja'
     assert config['inference']['capture_raw_tool_calls'] is True

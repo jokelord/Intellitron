@@ -21,6 +21,13 @@
 #      --extra-index-url https://download.pytorch.org/whl/cu130 \
 #      --index-strategy unsafe-best-match
 #
+#    [Qwen4 Day-0 支持] 若需运行 Qwen4-35B-A3B（model_type: qwen4_moe），当前需在步骤 2 后
+#    覆盖安装 SGLang PR #55182（commit 1aa4540dc6805eb907f904d16592c15707f98b76）及其增量依赖：
+#    uv pip install sgl-deep-ep==0.1.3 tml-renderers==0.4.2 setuptools-scm>=8.0
+#    # 下载并安装 PR #55182 python/ 目录（无需编译可选 Rust 扩展时加 SGLANG_BUILD_RUST_EXTS=none）：
+#    SGLANG_BUILD_RUST_EXTS=none SETUPTOOLS_SCM_PRETEND_VERSION="1.0.0+pr55182.1aa4540d" \
+#      uv pip install --no-build-isolation --no-deps --reinstall <sglang-pr55182>/python
+#
 # 3. 安装与 flashinfer-python==0.7.4 精确匹配的 FlashInfer 预编译内核与 cubin：
 #    uv pip install flashinfer-cubin==0.7.4 --index-url https://flashinfer.ai/whl
 #    # Jetson Thor (SM110a) 仅拉取 shim + sm110a provider（~208 MB，避免下载其余架构的 ~1.7 GB）：

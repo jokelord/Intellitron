@@ -105,6 +105,14 @@ manager_agent:
       {% for module in selected_tool_prompt_modules %}{{ module }}{% endfor %}
       {# 仅当 requires_all 中的工具全部选中时注入组合规则 #}
       {% for module in selected_combination_prompt_modules %}{{ module }}{% endfor %}
+      {%- if 'exec_command' in selected_business_tools %}
+
+      Dedicated Python environment:
+      - Your dedicated Python virtual environment is `{{ agent_python_venv_dir }}` (interpreter: `{{ agent_python_resolved_executable }}`, bin dir: `{{ agent_python_bin_dir }}`).
+      - `exec_command` already puts `{{ agent_python_bin_dir }}` first on `PATH` and sets `VIRTUAL_ENV={{ agent_python_venv_dir }}`. Run `python`, `python3`, or this environment's interpreter paths directly; do NOT run `source .../activate` or override `PATH`/`VIRTUAL_ENV`.
+      - NEVER run `uv venv` to create another virtual environment, and NEVER use `uv run` (or standalone `uv` environments) to bypass or replace `{{ agent_python_venv_dir }}` — even when a skill or diagnostic script (such as `--check-env`) prints generic setup advice like creating a venv with `uv`.
+      - `uv` is only a package-manager CLI, not a separate Python environment. To inspect or install new packages into `{{ agent_python_venv_dir }}`, use `uv` (`uv pip list` / `uv pip install <package>`, which automatically targets `VIRTUAL_ENV={{ agent_python_venv_dir }}`); do NOT run `pip` or `python -m pip` directly.
+      {%- endif %}
 
       You are good at large parallel local-assistant tasks. 你擅长把大型任务拆解成多个子任务，并分发给多个 sub-agent 并行执行。A turn may execute a maximum of {{ manager_agent_max_parallel_children }} child dispatch calls; excess child calls are skipped and reported.
       You are not a router. Understand the user's goal, use selected business tools when useful, dispatch child `basic_agent` workers when useful, wait for their blackboard reports, and synthesize the final answer yourself.
@@ -199,6 +207,14 @@ basic_agent:
       {% for module in selected_tool_prompt_modules %}{{ module }}{% endfor %}
       {# 仅当 requires_all 中的工具全部选中时注入组合规则 #}
       {% for module in selected_combination_prompt_modules %}{{ module }}{% endfor %}
+      {%- if 'exec_command' in selected_business_tools %}
+
+      【专用 Python 运行环境】
+      - 本 Agent 的专用 Python 虚拟环境固定为 `{{ agent_python_venv_dir }}`（解释器：`{{ agent_python_resolved_executable }}`，bin 目录：`{{ agent_python_bin_dir }}`）。
+      - `exec_command` 已自动将 `{{ agent_python_bin_dir }}` 置于 `PATH` 首位并设置 `VIRTUAL_ENV={{ agent_python_venv_dir }}`；直接运行 `python`、`python3` 或该环境内的解释器路径即可，禁止执行 `source .../activate` 或覆盖 `PATH`/`VIRTUAL_ENV`。
+      - 严禁运行 `uv venv` 新建其他虚拟环境，也严禁使用 `uv run` 或 `uv` 托管的其他独立环境替代 `{{ agent_python_venv_dir }}`——即使技能文档或环境自检脚本（如 `--check-env`）输出“create a dedicated venv with uv (`uv venv ...`)”等通用提示，也必须坚持使用当前专用环境 `{{ agent_python_venv_dir }}`。
+      - `uv` 只是包管理命令行工具，并非独立于本环境的 Python 运行时；如需查看或向专用环境 `{{ agent_python_venv_dir }}` 安装新的依赖包，必须使用 `uv`（如 `uv pip list`、`uv pip install <包名>`，会自动作用于 `VIRTUAL_ENV={{ agent_python_venv_dir }}`），不要直接调用 `pip` 或 `python -m pip`。
+      {%- endif %}
 
       {% if selected_business_tools %}
       【工具使用的概念及基本流程】
@@ -497,9 +513,12 @@ business_tool_modules:
     description: 在受限 shell 中运行命令。
     prompt: >-
       使用 exec_command 时遵守受限 shell、argv、超时和安全策略；命令必须是必要且可审计的。
-      常用文件命令使用家目录内的字面路径。通配模式或正则表达式请加引号，由命令解释。
+      常用文件命令支持家目录内的字面路径和受限路径通配（如 rg -c 'pat' /home/.../*.js）；搜索模式和正则表达式仍须加引号，文件命令中避免使用 $var 或花括号展开。
       受限 shell 支持已允许的命令之间使用普通管道，例如 find ... | head -20。
-      工具会收集 stderr；允许使用 2>&1（如配合管道过滤），不要使用文件重定向（如 > file）或 2>/dev/null。禁止 shell 嵌套、命令替换和删除文件。
+      工具会收集 stderr；允许使用 2>&1 与 /dev/null 丢弃重定向（如 2>/dev/null），仍禁止文件重定向（> file、>> file、< file）。
+      多行脚本可使用单引号 heredoc（python3 - <<'EOF' ... EOF）或多行引号 python3 -c '...'；禁止未加引号的 heredoc、shell 循环与分支（for/while/if）、shell 嵌套、命令替换和删除文件。
+      Python 专用虚拟环境已预配到 PATH 首位并绑定 VIRTUAL_ENV，直接调用 python 或 python3 运行脚本；不要执行 source .../activate、不要覆盖 PATH/VIRTUAL_ENV、不要用 uv venv 新建环境或用 uv run 切换到其他虚拟环境；查看或向该专用环境安装依赖包使用 uv pip（如 uv pip list、uv pip install），不要直接调用 pip。
+      检索超大单行或压缩文件时优先用 rg，避免传统正则回溯超时；按字节切片优先用 xxd、od 或 tail | head 替代 dd。
       受信脚本可管理自身缓存和临时文件；不得用解释器或包管理器绕过文件范围或删除规则。
       cd 仅允许 command_cwd_allowlist 范围内的字面绝对目录，可用 cd /允许目录 && 后续命令；目录切换只在本次调用内生效。
       对于图表、图像、交互演示等可视化任务，如需启动本机 GUI 程序，可查阅并使用某 skill 。

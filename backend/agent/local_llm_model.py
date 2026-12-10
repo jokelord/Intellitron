@@ -17,6 +17,7 @@ import math
 import threading
 from dataclasses import dataclass
 from copy import copy, deepcopy
+from pathlib import Path
 from typing import AbstractSet, Any, Generator, Literal, Sequence
 from uuid import uuid4
 
@@ -164,6 +165,7 @@ class LocalLLMModel(Model):
         self._stream_diagnostics: dict[str, dict[str, Any]] = {}
         self._unscoped_stream_diagnostics: dict[str, Any] = {}
         self._aborted_stream_ids: set[str | None] = set()
+        self._warned_raw_capture_unsupported = False
 
     @property
     def native_tool_protocol(self) -> bool:
@@ -197,11 +199,49 @@ class LocalLLMModel(Model):
             m.content = self._convert_content(m.content)
         return canonical, protected
 
+    @staticmethod
+    def _template_supports_raw_request_tools(chat_template: Any) -> bool:
+        if not isinstance(chat_template, str) or not chat_template.strip():
+            return False
+        candidate = Path(chat_template.strip()).expanduser()
+        if not candidate.is_absolute():
+            candidate = Path(__file__).resolve().parents[2] / candidate
+        if candidate.is_file():
+            try:
+                return "raw_request_tools" in candidate.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                return False
+        # Non-existent local paths (synthetic fixtures or container-only paths)
+        # cannot be inspected locally; trust the explicit template setting.
+        return True
+
+    def _raw_tool_capture_supported(self) -> bool:
+        config = getattr(self.llm_service, "config", None)
+        active_backend = getattr(self.llm_service, "active_backend", None)
+        if not isinstance(active_backend, str) or active_backend not in ("sglang", "vllm"):
+            active_backend = getattr(self.llm_service, "_active_backend", None)
+        if active_backend == "sglang":
+            template = getattr(getattr(config, "sglang", None), "chat_template", None)
+            return self._template_supports_raw_request_tools(template)
+        if active_backend == "vllm":
+            template = getattr(getattr(config, "vllm", None), "chat_template", None)
+            return self._template_supports_raw_request_tools(template)
+        return True
+
     def _raw_tool_capture_extra_body(self, tools, extra_body=None):
         """Opt in native Agent calls to raw transport without changing the prompt."""
         inference = getattr(getattr(self.llm_service, "config", None), "inference", None)
         if not (self.native_tool_protocol and tools
                 and getattr(inference, "capture_raw_tool_calls", False)):
+            return extra_body
+        if not self._raw_tool_capture_supported():
+            if not getattr(self, "_warned_raw_capture_unsupported", False):
+                self._warned_raw_capture_unsupported = True
+                logger.warning(
+                    "Skipping capture_raw_tool_calls (tool_choice='none') because the active "
+                    "backend has no chat_template supporting raw_request_tools; keeping normal "
+                    "tools transport so <tools> schemas are not dropped."
+                )
             return extra_body
         body = deepcopy(extra_body or {})
         template = dict(body.get("chat_template_kwargs") or {})

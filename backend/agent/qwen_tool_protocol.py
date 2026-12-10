@@ -1,11 +1,12 @@
-"""Strict, side-effect-free Qwen3.5 function/parameter control codec.
+"""Strict, side-effect-free Qwen3.5/Qwen4 function/parameter control codec.
 
 Parameter strings are raw text, not XML entity-decoded or whitespace-trimmed.
 A paired multiline envelope removes exactly one matching LF/CRLF at each end;
 additional value whitespace remains unchanged. The codec always emits this
 explicit multiline envelope, including for empty strings.
-Control blocks are executable only at an unfenced physical-line start; the
-entire remaining batch must validate before any calls are returned.
+Control blocks are executable outside Markdown code/quote constructs either at
+a physical-line start or inline when <tool_call> is immediately followed by
+<function=; the entire remaining batch must validate before any calls are returned.
 """
 from __future__ import annotations
 
@@ -23,6 +24,7 @@ from .text_tool_protocol import (
 )
 
 _OPENER = '<tool_call>'
+_FUNCTION_PREFIX = '<function='
 _RESERVED = ('<tool_call>', '</tool_call>', '<function=', '</function>', '<parameter=', '</parameter>', '<tool_response>', '</tool_response>')
 _NAME = r'[A-Za-z_][A-Za-z0-9_]*'
 _FUNCTION = re.compile(r'<function=(' + _NAME + r')>')
@@ -250,22 +252,123 @@ def _inline_code_ranges(text: str) -> list[tuple[int, int]]:
     return _code_scan(text)[0]
 
 
-def _find_start(text: str) -> int | None:
-    literal_ranges = _inline_code_ranges(text)
+def _is_in_ranges(position: int, ranges: Sequence[tuple[int, int]]) -> bool:
+    return any(left <= position < right for left, right in ranges)
+
+
+def _masked_lines(
+    text: str, literal_ranges: Sequence[tuple[int, int]]
+) -> list[tuple[str, int, int, bool]]:
+    if not literal_ranges:
+        return _markdown_scanned_lines(text)
     masked = list(text)
     for left, right in literal_ranges:
         for position in range(left, right):
             if masked[position] not in '\r\n':
                 masked[position] = ' '
     scanned = _markdown_scanned_lines(''.join(masked))
-    for (line, start, _end, _), (_, _, _, fenced) in zip(_markdown_scanned_lines(text), scanned):
-        if not fenced and not _indented_code(line):
-            stripped = line.lstrip(' \t')
-            if stripped.startswith('<tool_call') or (stripped and '<tool_call>'.startswith(stripped) and stripped.startswith('<tool_')):
-                position = start + len(line) - len(stripped)
-                if not any(left <= position < right for left, right in literal_ranges):
+    return [
+        (line, start, end, fenced)
+        for (line, start, end, _), (_, _, _, fenced) in zip(_markdown_scanned_lines(text), scanned)
+    ]
+
+
+def _find_start(
+    text: str,
+    *,
+    literal_ranges: Sequence[tuple[int, int]] | None = None,
+    scanned: list[tuple[str, int, int, bool]] | None = None,
+) -> int | None:
+    if literal_ranges is None:
+        literal_ranges = _inline_code_ranges(text) if '`' in text else []
+    if scanned is None:
+        scanned = _masked_lines(text, literal_ranges)
+    for line, start, _end, fenced in scanned:
+        if fenced or _indented_code(line):
+            continue
+        stripped = line.lstrip(' \t')
+        if stripped.startswith('<tool_call') or (
+            stripped and _OPENER.startswith(stripped) and stripped.startswith('<tool_')
+        ):
+            position = start + len(line) - len(stripped)
+            if not _is_in_ranges(position, literal_ranges):
+                return position
+        if stripped.startswith('>'):
+            continue
+        # Qwen4 native encoding appends <tool_call>\n<function=...> directly
+        # after prose without inserting a leading newline.
+        search_from = 0
+        while True:
+            rel = line.find(_OPENER, search_from)
+            if rel < 0:
+                break
+            position = start + rel
+            if not _is_in_ranges(position, literal_ranges):
+                after_space = _SPACE.match(text, position + len(_OPENER)).end()
+                if text.startswith(_FUNCTION_PREFIX, after_space):
                     return position
+            search_from = rel + len(_OPENER)
     return None
+
+
+def _line_index_for_offset(
+    scanned: list[tuple[str, int, int, bool]], offset: int
+) -> int | None:
+    for index in range(len(scanned) - 1, -1, -1):
+        _line, start, end, _fenced = scanned[index]
+        if start <= offset < end or (offset == end and index == len(scanned) - 1):
+            return index
+    return None
+
+
+def _pending_control_start(
+    text: str,
+    literal_ranges: Sequence[tuple[int, int]],
+    scanned: list[tuple[str, int, int, bool]],
+) -> int | None:
+    """Earliest offset in text that may still complete a control opener."""
+    if not scanned:
+        return None
+    candidates: list[int] = []
+
+    last_line, last_start, _last_end, last_fenced = scanned[-1]
+    if not last_fenced and not _indented_code(last_line):
+        stripped = last_line.lstrip(' \t')
+        if stripped.startswith('<') and _OPENER.startswith(stripped):
+            pos = last_start + len(last_line) - len(stripped)
+            if not _is_in_ranges(pos, literal_ranges):
+                candidates.append(pos)
+
+        if not stripped.startswith('>'):
+            max_prefix = min(len(last_line), len(_OPENER) - 1)
+            for size in range(max_prefix, 0, -1):
+                if _OPENER.startswith(last_line[-size:]):
+                    pos = last_start + len(last_line) - size
+                    if not _is_in_ranges(pos, literal_ranges):
+                        candidates.append(pos)
+                    break
+
+    text_len = len(text)
+    max_fn = min(text_len, len(_FUNCTION_PREFIX) - 1)
+    for fn_len in range(max_fn, -1, -1):
+        if fn_len and not _FUNCTION_PREFIX.startswith(text[text_len - fn_len:]):
+            continue
+        q = text_len - fn_len
+        ws = q
+        while ws > 0 and text[ws - 1] in ' \t\n\r':
+            ws -= 1
+        if ws >= len(_OPENER) and text.startswith(_OPENER, ws - len(_OPENER)):
+            pos = ws - len(_OPENER)
+            if not _is_in_ranges(pos, literal_ranges):
+                line_idx = _line_index_for_offset(scanned, pos)
+                if line_idx is not None:
+                    line, _s, _e, fenced = scanned[line_idx]
+                    if (not fenced and not _indented_code(line)
+                            and not line.lstrip(' \t').startswith('>')):
+                        candidates.append(pos)
+            break
+
+    return min(candidates) if candidates else None
 
 
 def _parse(text: str, *, tool_schemas: Mapping[str, dict] | None) -> NaturalText | ToolCallSequence:
@@ -439,6 +542,10 @@ class QwenStreamControlGate:
                     visible.append(self._pending)
                     self._line += self._pending
                     self._pending = ''
+            if (char == '<' and self._fence is None and not _indented_code(self._line)
+                    and not self._line.lstrip(' \t').startswith('>')):
+                self._markdown_buffer = True
+                break
             visible.append(char)
             if char == '\n':
                 line = self._line.removesuffix('\r')
@@ -456,15 +563,17 @@ class QwenStreamControlGate:
         return result
 
     def _flush_markdown(self) -> str:
-        _, pending = _code_scan(self._raw)
+        if '`' in self._raw:
+            literal_ranges, pending = _code_scan(self._raw)
+        else:
+            literal_ranges, pending = [], []
         safe_end = min(pending) if pending else len(self._raw)
-        start = _find_start(self._raw)
-        last_line = self._raw.rsplit('\n', 1)[-1]
-        stripped = last_line.lstrip(' \t')
-        if (start is None and stripped.startswith('<') and _OPENER.startswith(stripped)
-                and not _indented_code(last_line)
-                and not _markdown_scanned_lines(self._raw)[-1][3]):
-            safe_end = min(safe_end, len(self._raw) - len(stripped))
+        scanned = _masked_lines(self._raw, literal_ranges)
+        start = _find_start(self._raw, literal_ranges=literal_ranges, scanned=scanned)
+        if start is None:
+            pending_start = _pending_control_start(self._raw, literal_ranges, scanned)
+            if pending_start is not None:
+                safe_end = min(safe_end, pending_start)
         if start is not None and start <= safe_end:
             self._suppressed = True
             safe_end = start
@@ -476,12 +585,16 @@ class QwenStreamControlGate:
             self._line = self._raw.rsplit('\n', 1)[-1]
             self._fence = None
             # Restore real fence state; completed inline spans cannot open one.
-            masked = list(self._raw)
-            for left, right in _inline_code_ranges(self._raw):
-                for position in range(left, right):
-                    if masked[position] not in '\r\n':
-                        masked[position] = ' '
-            for line in ''.join(masked).split('\n')[:-1]:
+            if literal_ranges:
+                masked = list(self._raw)
+                for left, right in literal_ranges:
+                    for position in range(left, right):
+                        if masked[position] not in '\r\n':
+                            masked[position] = ' '
+                fence_source = ''.join(masked)
+            else:
+                fence_source = self._raw
+            for line in fence_source.split('\n')[:-1]:
                 line = line.removesuffix('\r')
                 if self._fence is None:
                     self._fence = _markdown_fence_opener(line)

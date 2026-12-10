@@ -305,3 +305,140 @@ def test_native_openapi_nullable_parameters_accept_explicit_null_and_reject_inva
             [TextToolCall('read_file', {'file_path': '/tmp/a.py', 'start_line': True})],
             tool_schemas=schemas,
         )
+
+
+def test_native_inline_qwen4_prose_and_adjacent_calls():
+    p = protocol()
+    read_schemas = {
+        'read_file': {
+            'type': 'function',
+            'function': {
+                'name': 'read_file',
+                'parameters': {
+                    'type': 'object',
+                    'properties': {'file_path': {'type': 'string'}},
+                    'required': ['file_path'],
+                    'additionalProperties': False,
+                },
+            },
+        }
+    }
+    cases = [
+        (
+            'Now let me read the core logic files.',
+            '<tool_call>\n<function=read_file>\n<parameter=file_path>\n/tmp/a.swift\n</parameter>\n</function>\n</tool_call>'
+            '<tool_call>\n<function=read_file>\n<parameter=file_path>\n/tmp/b.swift\n</parameter>\n</function>\n</tool_call>',
+            [
+                TextToolCall('read_file', {'file_path': '/tmp/a.swift'}),
+                TextToolCall('read_file', {'file_path': '/tmp/b.swift'}),
+            ],
+        ),
+        (
+            '...现在让我批量读取剩余的测试文件。',
+            '<tool_call>\n<function=read_file>\n<parameter=file_path>\n/tmp/t1.swift\n</parameter>\n</function>\n</tool_call>'
+            '<tool_call>\n<function=read_file>\n<parameter=file_path>\n/tmp/t2.swift\n</parameter>\n</function>\n</tool_call>'
+            '<tool_call>\n<function=read_file>\n<parameter=file_path>\n/tmp/t3.swift\n</parameter>\n</function>\n</tool_call>',
+            [
+                TextToolCall('read_file', {'file_path': '/tmp/t1.swift'}),
+                TextToolCall('read_file', {'file_path': '/tmp/t2.swift'}),
+                TextToolCall('read_file', {'file_path': '/tmp/t3.swift'}),
+            ],
+        ),
+    ]
+    for prefix, calls_xml, expected in cases:
+        raw = prefix + calls_xml
+        parsed = p.parse_qwen_protocol(raw, tool_schemas=read_schemas)
+        assert parsed == ToolCallSequence(tuple(expected))
+        assert p.native_control_prose(raw) == prefix
+        gate = p.QwenStreamControlGate(tool_schemas=read_schemas)
+        emitted = ''.join(gate.push(ch) for ch in raw) + gate.finish()
+        assert emitted == prefix
+        assert gate.suppresses_visible_content
+        # Single-chunk streaming must produce identical prose without leaking XML.
+        gate_bulk = p.QwenStreamControlGate(tool_schemas=read_schemas)
+        assert gate_bulk.push(raw) + gate_bulk.finish() == prefix
+        assert gate_bulk.suppresses_visible_content
+
+
+def test_native_inline_qwen4_invalid_parameter_raises_protocol_error():
+    p = protocol()
+    read_schemas = {
+        'read_file': {
+            'type': 'function',
+            'function': {
+                'name': 'read_file',
+                'parameters': {
+                    'type': 'object',
+                    'properties': {'file_path': {'type': 'string'}},
+                    'required': ['file_path'],
+                    'additionalProperties': False,
+                },
+            },
+        }
+    }
+    prefix = 'Let me start by reading all the specified files.'
+    raw = (
+        prefix
+        + '<tool_call>\n<function=read_file>\n<parameter=path>\n/tmp/AppDelegate.swift\n</parameter>\n</function>\n</tool_call>'
+    )
+    with pytest.raises(TextToolProtocolError) as caught:
+        p.parse_qwen_protocol(raw, tool_schemas=read_schemas)
+    assert 'path' in str(caught.value)
+    assert p.native_control_prose(raw) == prefix
+    gate = p.QwenStreamControlGate(tool_schemas=read_schemas)
+    emitted = ''.join(gate.push(ch) for ch in raw)
+    assert emitted == prefix
+    assert gate.suppresses_visible_content
+    with pytest.raises(TextToolProtocolError):
+        gate.finish()
+
+
+def test_native_inline_qwen4_incomplete_call_raises_without_leak():
+    p = protocol()
+    prefix = 'Let me read it.'
+    raw = prefix + '<tool_call>\n<function=run>\n<parameter=code>\nabc'
+    with pytest.raises(TextToolProtocolError):
+        p.parse_qwen_protocol(raw, tool_schemas=SCHEMAS)
+    gate = p.QwenStreamControlGate(tool_schemas=SCHEMAS)
+    emitted = ''.join(gate.push(ch) for ch in raw)
+    assert emitted == prefix
+    assert gate.suppresses_visible_content
+    with pytest.raises(TextToolProtocolError):
+        gate.finish()
+
+
+@pytest.mark.parametrize('prefix', [
+    'Mention <tool_call> ',
+    'Mention <tool_call>\n',
+    'Use <t',
+    'Use `read_file` now.',
+    'Example `<tool_call>` then run.',
+    '```xml\nprose.<tool_call>\n<function=run>\n<parameter=code>\ninert\n</parameter>\n</function>\n</tool_call>\n```\nNow.',
+])
+def test_native_inline_literal_mention_before_real_inline_call(prefix):
+    p = protocol()
+    call_xml = '<tool_call>\n<function=run>\n<parameter=code>\nx\n</parameter>\n</function>\n</tool_call>'
+    raw = prefix + call_xml
+    assert p.parse_qwen_protocol(raw, tool_schemas=SCHEMAS) == ToolCallSequence((TextToolCall('run', {'code': 'x'}),))
+    assert p.native_control_prose(raw) == prefix
+    gate = p.QwenStreamControlGate(tool_schemas=SCHEMAS)
+    emitted = ''.join(gate.push(ch) for ch in raw) + gate.finish()
+    assert emitted == prefix
+    assert gate.suppresses_visible_content
+
+
+@pytest.mark.parametrize('text', [
+    'Use <b>bold</b> and a < b.',
+    'Mention <tool_call> as a token.',
+    'Explain <tool_call>\n  ',
+    'Mention <tool_call>`foo`<function=run><parameter=code>x</parameter></function></tool_call>',
+    '> quoted prose.<tool_call>\n<function=run>\n<parameter=code>\nx\n</parameter>\n</function>\n</tool_call>',
+    '```\nprose.<tool_call>\n<function=run>\n<parameter=code>\nx\n</parameter>\n</function>\n</tool_call>\n```',
+])
+def test_native_inline_prose_html_and_literal_mentions_stay_inert(text):
+    p = protocol()
+    assert p.parse_qwen_protocol(text, tool_schemas=SCHEMAS) == NaturalText(text)
+    assert p.native_control_prose(text) == text
+    gate = p.QwenStreamControlGate(tool_schemas=SCHEMAS)
+    assert ''.join(gate.push(ch) for ch in text) + gate.finish() == text
+    assert not gate.suppresses_visible_content

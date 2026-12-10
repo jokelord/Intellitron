@@ -17,7 +17,9 @@ from test_native_compact_committed_tail import CALL, LiteralRead
 def test_actual_native_http_requests_keep_raw_transport_on_retry_and_fallback(monkeypatch, provider_type, mode):
     config = deepcopy(get_config())
     assert config.inference.tool_protocol == 'qwen35-native'
-    assert config.inference.capture_raw_tool_calls is True
+    config.inference.capture_raw_tool_calls = True
+    config.sglang.chat_template = 'config/chat-templates/qwen-native-cache-stable.jinja'
+    config.vllm.chat_template = 'config/chat-templates/qwen-native-cache-stable.jinja'
     provider = provider_type(config)
     monkeypatch.setattr(provider, 'is_loaded', lambda: True)
     captures = []
@@ -113,7 +115,9 @@ async def test_answer_now_and_compact_keep_capture_transport_scoped_to_native_mo
     from test_native_compact_committed_tail import context, ordinary_step
     runner, session, agent, service = context(tmp_path)
     config = deepcopy(runner.config)
-    assert config.inference.capture_raw_tool_calls is True
+    config.inference.capture_raw_tool_calls = True
+    config.sglang.chat_template = 'config/chat-templates/qwen-native-cache-stable.jinja'
+    config.vllm.chat_template = 'config/chat-templates/qwen-native-cache-stable.jinja'
     service.config = config
     provider = provider_type(config)
     monkeypatch.setattr(provider, 'is_loaded', lambda: True)
@@ -162,6 +166,7 @@ async def test_answer_now_and_compact_keep_capture_transport_scoped_to_native_mo
 def test_unsupported_essential_raw_template_flag_fails_without_prefix_downgrade(monkeypatch, streaming):
     config = deepcopy(get_config())
     config.inference.capture_raw_tool_calls = True
+    config.vllm.chat_template = 'config/chat-templates/qwen-native-cache-stable.jinja'
     provider = VLLMProvider(config)
     seen = []
     error = '400 chat_template_kwargs raw_tool_call_passthrough not supported'
@@ -188,3 +193,74 @@ def test_unsupported_essential_raw_template_flag_fails_without_prefix_downgrade(
     assert len(seen) == 2
     assert all(request['chat_template_kwargs']['raw_tool_call_passthrough'] is True for request in seen)
     assert all(request['chat_template_kwargs']['enable_thinking'] is False for request in seen)
+
+
+def test_qwen4_infer_config_disables_raw_capture_for_native_encoder():
+    import yaml
+
+    cfg = yaml.safe_load(Path('config/qwen4-radixArk-NVFP4-config-infer.yaml').read_text())
+    assert cfg['inference']['tool_protocol'] == 'qwen35-native'
+    assert cfg['inference']['capture_raw_tool_calls'] is False
+    assert cfg['sglang']['chat_template'] is None
+    assert cfg['sglang']['tool_call_parser'] in ('auto', 'qwen4')
+
+
+@pytest.mark.parametrize('provider_type', [SGLangProvider, VLLMProvider])
+@pytest.mark.parametrize('streaming', [False, True])
+def test_raw_capture_guard_skips_tool_choice_none_when_chat_template_is_unset(monkeypatch, provider_type, streaming):
+    config = deepcopy(get_config())
+    config.inference.tool_protocol = 'qwen35-native'
+    config.inference.capture_raw_tool_calls = True
+    config.sglang.chat_template = None
+    config.vllm.chat_template = None
+    provider = provider_type(config)
+    monkeypatch.setattr(provider, 'is_loaded', lambda: True)
+    captures = []
+
+    def sync(request):
+        captures.append(deepcopy(request))
+        return GenerationResult(text='ok')
+
+    def stream(request, *_):
+        captures.append(deepcopy(request))
+        return iter([{'content': 'ok'}])
+
+    monkeypatch.setattr(provider, '_sync_generate', sync)
+    monkeypatch.setattr(provider, '_stream_generate', stream)
+    service = LLMService.__new__(LLMService)
+    service.config, service.debug, service._provider = config, provider.debug, provider
+    service._active_backend = 'sglang' if provider_type is SGLangProvider else 'vllm'
+    model = LocalLLMModel(service, session=SimpleNamespace(tool_protocol='qwen35-native', session_id='guard'))
+    messages = [Message('system', 'stable'), Message('user', 'read')]
+    if streaming:
+        list(model.generate_stream(messages, tools_to_call_from=[LiteralRead()]))
+    else:
+        model.generate(messages, tools_to_call_from=[LiteralRead()])
+    assert len(captures) == 1
+    request = captures[0]
+    assert request['tools']
+    assert 'tool_choice' not in request
+    assert 'raw_tool_call_passthrough' not in repr(request)
+    assert 'raw_request_tools' not in repr(request)
+
+
+def test_raw_capture_guard_skips_when_custom_template_lacks_raw_request_tools(monkeypatch, tmp_path):
+    custom_template = tmp_path / 'plain.jinja'
+    custom_template.write_text('{% for m in messages %}{{ m.content }}{% endfor %}')
+    config = deepcopy(get_config())
+    config.inference.tool_protocol = 'qwen35-native'
+    config.inference.capture_raw_tool_calls = True
+    config.sglang.chat_template = str(custom_template)
+    provider = SGLangProvider(config)
+    monkeypatch.setattr(provider, 'is_loaded', lambda: True)
+    captures = []
+    monkeypatch.setattr(provider, '_sync_generate', lambda request: captures.append(deepcopy(request)) or GenerationResult(text='ok'))
+    service = LLMService.__new__(LLMService)
+    service.config, service.debug, service._provider = config, provider.debug, provider
+    service._active_backend = 'sglang'
+    model = LocalLLMModel(service, session=SimpleNamespace(tool_protocol='qwen35-native', session_id='guard-tpl'))
+    model.generate([Message('user', 'read')], tools_to_call_from=[LiteralRead()])
+    assert len(captures) == 1
+    assert captures[0]['tools']
+    assert 'tool_choice' not in captures[0]
+    assert 'raw_request_tools' not in repr(captures[0])

@@ -79,6 +79,7 @@ from ..security.capabilities import (
     require_capability,
     validate_child_id,
 )
+from ..security.environment_builder import EnvironmentBuilder
 from ..security.path_policy import PathPolicy, PathPolicyError
 from .tool_configuration import (
     AgentToolConfigurationError,
@@ -1225,6 +1226,19 @@ class SmartToolCallingAgent(ToolCallingAgent):
         finally:
             self._wrap_handoff_as_final_answer = previous
 
+    def _handle_max_steps_reached(self, task: str):
+        session = getattr(self, "_agent_session", None)
+        session_id = getattr(session, "session_id", None) if session is not None else None
+        if (
+            self.interrupt_switch
+            or (session is not None and session.check_aborted())
+            or (session_id is not None and abort_manager.is_aborted(session_id))
+        ):
+            from smolagents.utils import AgentError
+
+            raise AgentError("Agent interrupted.", self.logger)
+        return super()._handle_max_steps_reached(task)
+
     @property
     def native_tool_protocol(self) -> bool:
         return getattr(getattr(self, "_agent_session", None), "tool_protocol",
@@ -1253,7 +1267,15 @@ class SmartToolCallingAgent(ToolCallingAgent):
         agent_python_executable = (
             getattr(self, "_agent_python_executable", None) or "~/.agent/bin/python"
         )
-        agent_python_bin_dir = str(Path(agent_python_executable).expanduser().parent)
+        try:
+            resolved_python_path = EnvironmentBuilder._expand_absolute(
+                agent_python_executable, "python_executable"
+            )
+        except Exception:
+            resolved_python_path = Path(agent_python_executable).expanduser()
+        agent_python_resolved_executable = str(resolved_python_path)
+        agent_python_bin_dir = str(resolved_python_path.parent)
+        agent_python_venv_dir = str(resolved_python_path.parent.parent)
         plan = getattr(self, "_tool_prompt_plan", None)
         selected_names = set(getattr(plan, "tool_names", ()))
         selected_tools = (
@@ -1274,7 +1296,9 @@ class SmartToolCallingAgent(ToolCallingAgent):
                     "managed_agents": self.managed_agents,
                     "custom_instructions": self.instructions,
                     "agent_python_executable": agent_python_executable,
+                    "agent_python_resolved_executable": agent_python_resolved_executable,
                     "agent_python_bin_dir": agent_python_bin_dir,
+                    "agent_python_venv_dir": agent_python_venv_dir,
                     "manager_agent_max_parallel_children": getattr(
                         self, "_manager_agent_max_parallel_children", 4
                     ),
@@ -2264,6 +2288,7 @@ class SmartToolCallingAgent(ToolCallingAgent):
         _stream_delta_count = 0
         stream_content_from_deltas = ""
         stream_diagnostics = {}
+        stream_aborted = False
         session_id = current_session_context.get()
         request_id = None
         try:
@@ -2399,6 +2424,8 @@ class SmartToolCallingAgent(ToolCallingAgent):
                 stream_state = self.model.get_stream_state(request_id)
             if _used_streaming and hasattr(self.model, "get_stream_diagnostics"):
                 stream_diagnostics = self.model.get_stream_diagnostics(request_id)
+            if _used_streaming and hasattr(self.model, "was_stream_aborted"):
+                stream_aborted = self.model.was_stream_aborted(request_id) is True
             memory_step.model_output_message = chat_message
             memory_step.model_output = chat_message.content
             # 流式模式下 chat_message.token_usage 为 None，需要从 model 获取
@@ -2501,6 +2528,18 @@ class SmartToolCallingAgent(ToolCallingAgent):
             memory_step.canonical_reasoning_content = (
                 stream_state.get("reasoning") or None if _used_streaming and stream_state is not None
                 else getattr(chat_message, "reasoning_content", None))
+
+        if (
+            stream_aborted
+            or (session is not None and session.check_aborted())
+            or (session_id is not None and abort_manager.is_aborted(session_id))
+        ):
+            # Preserve any partial model text captured above, but never parse
+            # truncated control syntax, launch tool calls, or promote partial
+            # output into a completed final answer after an abort.
+            setattr(memory_step, "_interrupted_by_stop", True)
+            self.interrupt_switch = True
+            return
 
         # Parse exactly one complete assistant control source. Streaming gates may
         # suppress every visible control delta, so execution must use the raw,
@@ -6059,6 +6098,7 @@ class AgentRunner:
             active_chat_message_id: str | None = None
             streamed_chat_content_parts: list[str] = []
             pending_secondary_handoff: SecondaryHandoffRequest | None = None
+            stream_aborted = False
 
             def _chat_bubble_already_ends_with(text: str | None) -> bool:
                 if not text:
@@ -6250,7 +6290,11 @@ class AgentRunner:
                 )
                 aborting = False
                 for step_output in agent_stream:
-                        if session.check_aborted():
+                        if isinstance(step_output, MemoryActionStep) and getattr(
+                            step_output, "_interrupted_by_stop", False
+                        ):
+                            stream_aborted = True
+                        if session.check_aborted() or stream_aborted:
                             if not aborting:
                                 aborting = True
                                 logger.info(
@@ -6409,7 +6453,7 @@ class AgentRunner:
                             )
                             _append_pending_final_content(output_str)
             except Exception as e:
-                if session.check_aborted():
+                if session.check_aborted() or stream_aborted:
                     logger.info(
                         f"Session {session_id} 中止后清理退出: {redact_data_urls(e)}"
                     )
@@ -6420,64 +6464,77 @@ class AgentRunner:
                         queue.put_nowait, {"type": "error", "error": safe_error}
                     )
             finally:
+                is_aborted = bool(session.check_aborted() or stream_aborted)
                 try:
-                    _flush_pending_streamed_thought()
-                    if _buf_tool_calls:
-                        for tc_event in _buf_tool_calls:
-                            loop.call_soon_threadsafe(queue.put_nowait, tc_event)
-                        _buf_tool_calls.clear()
-                    if _buf_observations:
-                        for obs_event in _buf_observations:
-                            loop.call_soon_threadsafe(queue.put_nowait, obs_event)
-                        _buf_observations.clear()
-                    if use_chat_bubble_timeline and _pending_final_content:
-                        final_text = _pending_final_content[0]
-                        if not _chat_bubble_already_ends_with(final_text):
-                            _emit_chat_bubble_delta_raw(final_text, partial=False)
-                        _pending_final_content.clear()
-                    if _pending_final_content and not use_chat_bubble_timeline:
-                        _emit_pending_final_content_if_needed()
-                    if use_chat_bubble_timeline and pending_secondary_handoff is not None:
-                        loop.call_soon_threadsafe(
-                            queue.put_nowait,
-                            {
-                                "type": "secondary_handoff",
-                                "target_agent": pending_secondary_handoff.target_agent,
-                                "task": pending_secondary_handoff.task,
-                                "additional_args": self._safe_serialize(
-                                    pending_secondary_handoff.additional_args
+                    try:
+                        _flush_pending_streamed_thought()
+                        if _buf_tool_calls:
+                            for tc_event in _buf_tool_calls:
+                                loop.call_soon_threadsafe(queue.put_nowait, tc_event)
+                            _buf_tool_calls.clear()
+                        if _buf_observations:
+                            for obs_event in _buf_observations:
+                                loop.call_soon_threadsafe(queue.put_nowait, obs_event)
+                            _buf_observations.clear()
+                        if not is_aborted:
+                            if use_chat_bubble_timeline and _pending_final_content:
+                                final_text = _pending_final_content[0]
+                                if not _chat_bubble_already_ends_with(final_text):
+                                    _emit_chat_bubble_delta_raw(final_text, partial=False)
+                                _pending_final_content.clear()
+                            if _pending_final_content and not use_chat_bubble_timeline:
+                                _emit_pending_final_content_if_needed()
+                            if use_chat_bubble_timeline and pending_secondary_handoff is not None:
+                                loop.call_soon_threadsafe(
+                                    queue.put_nowait,
+                                    {
+                                        "type": "secondary_handoff",
+                                        "target_agent": pending_secondary_handoff.target_agent,
+                                        "task": pending_secondary_handoff.task,
+                                        "additional_args": self._safe_serialize(
+                                            pending_secondary_handoff.additional_args
+                                        )
+                                        if pending_secondary_handoff.additional_args
+                                        else None,
+                                    },
                                 )
-                                if pending_secondary_handoff.additional_args
-                                else None,
-                            },
+                                pending_secondary_handoff = None
+                        if use_chat_bubble_timeline and active_chat_message_id is not None:
+                            self._queue_timeline_message_event(
+                                loop,
+                                queue,
+                                session,
+                                kind="message_completed",
+                                source="coordinator_2",
+                                message_id=active_chat_message_id,
+                                display="chat_bubble",
+                            )
+                    except Exception as flush_exc:
+                        logger.warning(
+                            "Session %s 结束阶段 flush 事件失败: %s",
+                            session_id,
+                            redact_data_urls(flush_exc),
                         )
-                        pending_secondary_handoff = None
-                    if use_chat_bubble_timeline and active_chat_message_id is not None:
-                        self._queue_timeline_message_event(
-                            loop,
-                            queue,
-                            session,
-                            kind="message_completed",
-                            source="coordinator_2",
-                            message_id=active_chat_message_id,
-                            display="chat_bubble",
-                        )
+                    finally:
+                        if is_aborted:
+                            session.rollback_run_state(
+                                baseline_step_count=baseline_step_count,
+                                baseline_has_run=baseline_has_run,
+                                baseline_state=baseline_state,
+                            )
+                            try:
+                                loop.call_soon_threadsafe(
+                                    queue.put_nowait,
+                                    {"type": "aborted", "session_id": session.session_id},
+                                )
+                            except RuntimeError:
+                                pass
+                finally:
                     current_session_context.clear()
-                    if session.check_aborted():
-                        session.rollback_run_state(
-                            baseline_step_count=baseline_step_count,
-                            baseline_has_run=baseline_has_run,
-                            baseline_state=baseline_state,
-                        )
-                        loop.call_soon_threadsafe(
-                            queue.put_nowait,
-                            {"type": "aborted", "session_id": session.session_id},
-                        )
                     abort_manager.cleanup(session_id)
                     session.finish_run(run_scope_id)
                     _local_memory_turn.reset(memory_token)
                     _normal_turn_enable_thinking.reset(reasoning_token)
-                finally:
                     try:
                         loop.call_soon_threadsafe(queue.put_nowait, None)
                     except RuntimeError:

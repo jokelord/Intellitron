@@ -353,6 +353,7 @@ class _OpenAIStreamCancellation:
         self.aborted = threading.Event()
         self._lock = threading.Lock()
         self._socket: socket.socket | None = None
+        self._socket_interrupted = False
         self._close_response: Callable[[], None] | None = None
 
     def trace(self, event: str, info: dict) -> None:
@@ -363,6 +364,7 @@ class _OpenAIStreamCancellation:
         connection = info["return_value"].get_extra_info("socket")
         with self._lock:
             self._socket = connection
+            self._socket_interrupted = False
             if self.aborted.is_set():
                 self._interrupt()
 
@@ -373,8 +375,9 @@ class _OpenAIStreamCancellation:
         with self._lock:
             if network_stream is not None:
                 connection = network_stream.get_extra_info("socket")
-                if connection is not None:
+                if connection is not None and connection is not self._socket:
                     self._socket = connection
+                    self._socket_interrupted = False
             self._close_response = getattr(response, "close", None)
             if self.aborted.is_set():
                 self._interrupt()
@@ -382,6 +385,7 @@ class _OpenAIStreamCancellation:
     def release_response(self) -> None:
         with self._lock:
             self._socket = None
+            self._socket_interrupted = False
             self._close_response = None
 
     def cancel(self) -> None:
@@ -392,12 +396,15 @@ class _OpenAIStreamCancellation:
     def _interrupt(self) -> None:
         # shutdown wakes a blocked reader. The HTTPX thread owns closing the
         # response and socket when it unwinds its context managers.
+        if self._socket_interrupted:
+            return
         if self._socket is not None:
             try:
                 self._socket.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
             else:
+                self._socket_interrupted = True
                 return
         if self._close_response is not None:
             self._close_response()
@@ -406,6 +413,8 @@ class _OpenAIStreamCancellation:
 def _iter_openai_compatible_chunks(response, *, backend, request_id, debug, is_aborted):
     buffer = ""
     for chunk in response.iter_text():
+        if is_aborted():
+            return
         buffer += chunk
         while "\n" in buffer:
             if is_aborted():
@@ -444,6 +453,7 @@ def _stream_openai_compatible(
     cancellation = _OpenAIStreamCancellation()
     is_aborted = cancellation.aborted.is_set
     upstream_registration = None
+    emitted_abort = False
     extensions = {}
     if request_id:
         upstream_registration = register_upstream_stream(
@@ -461,10 +471,13 @@ def _stream_openai_compatible(
                         if request_id:
                             cancellation.bind_response(response)
                         if response.status_code == 200:
-                            yield from _iter_openai_compatible_chunks(
+                            for payload in _iter_openai_compatible_chunks(
                                 response, backend=backend, request_id=request_id,
                                 debug=debug, is_aborted=is_aborted,
-                            )
+                            ):
+                                if payload.get("aborted"):
+                                    emitted_abort = True
+                                yield payload
                             break
 
                         error_text = _extract_error_text_from_response(response)
@@ -494,7 +507,7 @@ def _stream_openai_compatible(
         if request_registration is not None:
             unregister_request(request_id, request_registration)
 
-    if is_aborted():
+    if is_aborted() and not emitted_abort:
         yield {"content": None, "reasoning": None, "aborted": True}
 
 
@@ -944,146 +957,13 @@ class SGLangProvider(LLMProviderInterface):
         request_id: Optional[str] = None,
         request_registration: object | None = None,
     ) -> Generator[dict, None, None]:
-        """流式生成
-
-        Args:
-            request_data: The request payload to send to SGLang
-            request_id: Optional request ID for abort tracking
-        """
-        import httpx
-        import json
-        import time
-
-        first_chunk_time = None
-        upstream_registration = None
-
-        def is_aborted() -> bool:
-            return bool(request_id and is_request_aborted(request_id, registration=request_registration))
-
-        try:
-            if is_aborted():
-                yield {"content": None, "reasoning": None, "aborted": True}
-                return
-            with httpx.Client(timeout=self._timeout, trust_env=False) as client:
-                request_start = time.perf_counter()
-                with client.stream(
-                    "POST",
-                    f"{self._api_url}/chat/completions",
-                    json=request_data,
-                ) as response:
-                    if request_id:
-                        upstream_registration = register_upstream_stream(
-                            request_id,
-                            "sglang",
-                            response.close,
-                            request_registration=request_registration,
-                        )
-                        if upstream_registration is None or is_aborted():
-                            yield {"content": None, "reasoning": None, "aborted": True}
-                            return
-                    request_time = time.perf_counter() - request_start
-                    self.debug.inference(
-                        f"SGLang 请求耗时: {request_time:.2f}s (建立连接)"
-                    )
-
-                    if response.status_code != 200:
-                        error_text = _extract_error_text_from_response(response)
-                        self.debug.inference(
-                            f"SGLang 流式请求失败: {response.status_code} - {error_text}"
-                        )
-                        raise RuntimeError(
-                            f"SGLang 服务响应错误: {response.status_code} - {error_text}"
-                        )
-
-                    buffer = ""
-                    for chunk in response.iter_text():
-                        # Check abort flag before processing each chunk
-                        if is_aborted():
-                            self.debug.inference(f"请求 {request_id} 已中止")
-                            # Yield abort signal before returning
-                            yield {
-                                "content": None,
-                                "reasoning": None,
-                                "aborted": True,
-                            }
-                            return
-
-                        buffer += chunk
-
-                        # 解析 SSE 数据
-                        while "\n" in buffer:
-                            line, buffer = buffer.split("\n", 1)
-                            line = line.strip()
-
-                            if line.startswith("data:"):
-                                data = line[5:].lstrip()
-
-                                if data == "[DONE]":
-                                    # Check abort before returning
-                                    if is_aborted():
-                                        self.debug.inference(
-                                            f"请求 {request_id} 在 [DONE] 处中止"
-                                        )
-                                        yield {
-                                            "content": None,
-                                            "reasoning": None,
-                                            "aborted": True,
-                                        }
-                                        return
-                                    yield _stream_termination_chunk(
-                                        backend="sglang",
-                                        request_id=request_id,
-                                        done=True,
-                                        residual=buffer,
-                                    )
-                                    return
-
-                                # 记录首次收到数据的时间
-                                if first_chunk_time is None:
-                                    first_chunk_time = time.perf_counter()
-                                    total_time = first_chunk_time - request_start
-                                    self.debug.inference(
-                                        f"SGLang 首帧耗时: {total_time:.2f}s"
-                                    )
-
-                                try:
-                                    parsed = json.loads(data)
-                                    chunk_payload = _openai_stream_payload_to_chunk(parsed)
-                                    if chunk_payload is not None:
-                                        yield chunk_payload
-                                        if chunk_payload.get("aborted"):
-                                            return
-                                except json.JSONDecodeError as e:
-                                    self.debug.inference(
-                                        f"JSON 解析错误: {e}, "
-                                        f"数据: {redact_data_urls(data)}"
-                                    )
-                                    pass
-                    if is_aborted():
-                        yield {"content": None, "reasoning": None, "aborted": True}
-                        return
-                    yield _stream_termination_chunk(
-                        backend="sglang",
-                        request_id=request_id,
-                        done=False,
-                        residual=buffer,
-                    )
-        except Exception as e:
-            safe_error = redact_data_urls(e)
-            self.debug.inference(f"流式生成异常: {safe_error}")
-            if is_aborted():
-                yield {"content": None, "reasoning": None, "aborted": True}
-            else:
-                yield {
-                    "content": f"\n[流式生成错误] {type(e).__name__}: {safe_error}\n",
-                    "transport_error": f"{type(e).__name__}: {safe_error}",
-                    "reasoning": None,
-                }
-        finally:
-            if upstream_registration is not None:
-                unregister_upstream_stream(request_id, upstream_registration)
-            if request_registration is not None:
-                unregister_request(request_id, request_registration)
+        """Stream SGLang output with socket-level targeted cancellation."""
+        return _stream_openai_compatible(
+            request_data, request_id, request_registration,
+            backend="sglang", url=f"{self._api_url}/chat/completions",
+            timeout=self._timeout, debug=self.debug, error_prefix="SGLang 服务响应错误",
+            retry_builders=(),
+        )
 
     def is_loaded(self) -> bool:
         """检查是否已连接"""

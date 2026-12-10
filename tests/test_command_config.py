@@ -427,8 +427,48 @@ def test_environment_allowlist_rejects_protected_and_secret_names(tmp_path, unsa
 
 def test_default_environment_allowlist_and_command_file_executables():
     from backend.config import get_config
+    from backend.security.command_policy import DEFAULT_ALLOWED_EXECUTABLES
     from backend.security.environment_builder import DEFAULT_ENVIRONMENT_ALLOWLIST
 
+    cfg = get_config().agent
     assert "XDG_CURRENT_DESKTOP" in DEFAULT_ENVIRONMENT_ALLOWLIST
     assert "DESKTOP_SESSION" in DEFAULT_ENVIRONMENT_ALLOWLIST
-    assert "tr" not in get_config().agent.command_file_executables
+    assert "tr" not in cfg.command_file_executables
+    assert "basename" not in cfg.command_file_executables
+    assert "dirname" not in cfg.command_file_executables
+
+    new_executables = {
+        "ar",
+        "basename",
+        "bzcat",
+        "dirname",
+        "dpkg-deb",
+        "file",
+        "hexdump",
+        "jq",
+        "md5sum",
+        "nm",
+        "objdump",
+        "od",
+        "readelf",
+        "readlink",
+        "realpath",
+        "sha256sum",
+        "stat",
+        "strings",
+        "unzip",
+        "xxd",
+        "xzcat",
+        "zcat",
+        "zipinfo",
+        "zstdcat",
+    }
+    assert new_executables.issubset(set(DEFAULT_ALLOWED_EXECUTABLES))
+    assert new_executables.issubset(set(cfg.allowed_executables))
+    assert (new_executables - {"basename", "dirname"}).issubset(
+        set(cfg.command_file_executables)
+    )
+    assert "dd" not in DEFAULT_ALLOWED_EXECUTABLES
+    assert "ldd" not in DEFAULT_ALLOWED_EXECUTABLES
+    assert "dd" not in cfg.allowed_executables
+    assert "ldd" not in cfg.allowed_executables

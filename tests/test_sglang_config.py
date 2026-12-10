@@ -93,6 +93,39 @@ class TestParseSGLangConfig:
         assert disabled.flashinfer_prefill_uniform_q_len_compat is False
         assert default.flashinfer_prefill_uniform_q_len_compat is None
 
+    def test_parse_qwen4_ple_qsa_linear_attn_fields(self):
+        cfg = self._make_loader_with_data(
+            {
+                "linear_attn_backend": "triton",
+                "linear_attn_prefill_backend": "flashinfer",
+                "linear_attn_decode_backend": "flashinfer",
+                "linear_attn_verify_backend": "triton",
+                "ple_offload_embedding": False,
+                "ple_offload_backend": "file",
+                "ple_offload_dir": "~/ple-cache",
+                "qsa_indexer_dtype": "fp8_e4m3",
+            }
+        )._parse_sglang_config()
+        assert cfg.linear_attn_backend == "triton"
+        assert cfg.linear_attn_prefill_backend == "flashinfer"
+        assert cfg.linear_attn_decode_backend == "flashinfer"
+        assert cfg.linear_attn_verify_backend == "triton"
+        assert cfg.ple_offload_embedding is False
+        assert cfg.ple_offload_backend == "file"
+        assert cfg.ple_offload_dir == "~/ple-cache"
+        assert cfg.qsa_indexer_dtype == "fp8_e4m3"
+
+    def test_parse_qwen4_fields_default_to_none(self):
+        cfg = self._make_loader_with_data({})._parse_sglang_config()
+        assert cfg.linear_attn_backend is None
+        assert cfg.linear_attn_prefill_backend is None
+        assert cfg.linear_attn_decode_backend is None
+        assert cfg.linear_attn_verify_backend is None
+        assert cfg.ple_offload_embedding is None
+        assert cfg.ple_offload_backend is None
+        assert cfg.ple_offload_dir is None
+        assert cfg.qsa_indexer_dtype is None
+
 
 def test_qwen3_5_thor_config_uses_flashinfer_attention_backend():
     """FlashInfer starts on SGLang 0.5.14 and avoids slow Triton attention."""

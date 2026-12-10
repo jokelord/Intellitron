@@ -7,7 +7,8 @@ security:
   # 网络边界：局域网用户经单一 HTTPS 网关访问；本机前端和 backend 继续仅监听回环地址。
   network:
     # 网关监听的服务器 IPv4，须为允许网段内的私有地址；这里不是客户端登录 ID。
-    # ingress_ipv4: 192.168.1.88
+    # ingress_ipv4: 192.168.1.88 (Old)
+    # ingress_ipv4: 192.168.1.3
     ingress_ipv4: 192.168.2.54
     # HTTPS 入口端口，范围 1～65535；浏览器访问地址须与此一致。
     ingress_port: 8443

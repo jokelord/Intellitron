@@ -85,9 +85,14 @@ def test_launcher_mounts_configured_parser_plugin_read_only(script, tmp_path):
     assert '<--tool-call-parser> <qwen3_coder_raw_passthrough>' in log
 
 
-def test_selected_plugin_configuration_reaches_backend_model():
+def test_selected_plugin_configuration_reaches_backend_model(tmp_path):
+    import yaml
     from backend.config import ConfigLoader
-    config = ConfigLoader().load()
+    overall = yaml.safe_load((ROOT / 'config/config-overall.yaml').read_text())
+    overall['infer'] = 'config/qwen3.8-radixArk-no-DSPARK-NVFP4-config-infer.yaml'
+    overall_path = tmp_path / 'config-overall.yaml'
+    overall_path.write_text(yaml.safe_dump(overall, allow_unicode=True))
+    config = ConfigLoader(config_path=overall_path).load()
     assert config.inference.tool_protocol == 'qwen35-native'
     assert config.inference.capture_raw_tool_calls is True
     assert config.vllm.tool_parser_plugin == 'config/vllm-plugins/qwen_raw_passthrough.py'
