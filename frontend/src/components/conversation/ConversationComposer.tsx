@@ -87,7 +87,15 @@ export function ConversationComposer({
             </div>
           ) : (
             <div className="min-w-0 flex-1 space-y-2">
-              {inputMode === 'dictation' && voiceController.isVoiceMode ? (
+              {inputMode === 'dictation' && voiceController.state.error ? (
+                <VoiceInputPanel
+                  state={voiceController.state}
+                  inputGain={voiceController.inputGain}
+                  disabled={busy || cycleRunning}
+                  onRetry={() => void voiceController.activateVoice()}
+                  onSwitchToKeyboard={onSwitchToKeyboard}
+                />
+              ) : inputMode === 'dictation' && voiceController.isVoiceMode ? (
                 <VoiceListeningIndicator
                   state={voiceController.state}
                   inputGain={voiceController.inputGain}

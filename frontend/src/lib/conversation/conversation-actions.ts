@@ -126,9 +126,10 @@ export function clearConversation(options: {
       registry.detach(token, () => undefined);
   }
   state.abortControllerRef.current?.abort();
+  state.voiceModeGenerationRef.current++;
+  state.voiceModeTransitionRef.current = false;
   void options.voice.abortVoice();
-  if (state.inputModeRef.current === 'voice')
-    state.setInputMode('keyboard');
+  state.setInputMode('keyboard');
   state.messagesRef.current.forEach(message => {
     if (message.voiceReplay)
       state.releaseVoiceReplayRef.current(message.voiceReplay);
@@ -145,7 +146,6 @@ export function clearConversation(options: {
   state.setChatSessionId(undefined);
   state.currentRequestIdRef.current = undefined;
   state.setCurrentRequestId(undefined);
-  state.setRuntimeTimeContext(null);
   state.setStoppedTrackedMessageIds([]);
   state.activeAgentRunRef.current = null;
   state.abortControllerRef.current = null;

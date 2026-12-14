@@ -6,17 +6,17 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
-from typing import Optional
+from contextvars import copy_context
+from functools import partial
+from typing import Callable, Optional
 
 from backend.config import get_config
 from backend.tools.web_tools import (
     AbortError,
-    _build_searxng_opener,
-    _fetch_searxng_page,
+    _clamp_tool_timeout,
     _fetch_webpage_content,
     _get_config,
-    _normalize_searxng_result_url,
-    web_search,
+    _search_with_searxng,
 )
 
 # Maximum characters to keep per fetched page
@@ -173,72 +173,24 @@ def _parse_search_results(raw_text: str) -> list[dict]:
 def _do_search_internal(
     query: str,
     max_results: int = 80,
-    timeout: int = 15,
-    check_abort: Optional[callable] = None,
-    on_result: Optional[callable] = None,
+    timeout: float = 15,
+    check_abort: Optional[Callable] = None,
+    on_result: Optional[Callable] = None,
 ) -> list[dict]:
-    """Call web_search and parse the markdown output into structured results.
-
-    Returns:
-        List of {"title": str, "url": str, "description": str}
-    """
-    if on_result is not None:
-        search_deadline = time.monotonic() + float(timeout)
-        cfg = _get_config()
-        max_pages = max(1, int(cfg.get("searxng_max_pages") or 1))
-        opener = _build_searxng_opener(
-            verify_tls=bool(cfg.get("searxng_verify_tls", True)),
-        )
-        results: list[dict] = []
-        seen_urls: set[str] = set()
-
-        for pageno in range(1, max_pages + 1):
-            if check_abort and check_abort():
-                break
-
-            try:
-                page_timeout = search_deadline - time.monotonic()
-                if page_timeout <= 0: break
-                page_results = _fetch_searxng_page(query, page_timeout, cfg, opener, pageno)
-            except Exception:
-                if not results:
-                    raise
-                break
-
-            if not page_results:
-                break
-
-            new_results_count = 0
-            for item in page_results:
-                normalized_url = _normalize_searxng_result_url(item.get("url", ""))
-                if not normalized_url or normalized_url in seen_urls:
-                    continue
-
-                seen_urls.add(normalized_url)
-                results.append(item)
-                new_results_count += 1
-                on_result(item)
-
-                if len(results) >= max_results:
-                    return results[:max_results]
-
-            if new_results_count == 0:
-                break
-
-        return results[:max_results]
-
-    raw = web_search(
-        query, max_results=max_results, timeout=timeout, check_abort=check_abort
+    """Use the same structured search and deduplication as web_search."""
+    deadline = time.monotonic() + timeout
+    cfg = _get_config()
+    return _search_with_searxng(
+        query, _clamp_tool_timeout(cfg.get("searxng_timeout"), 10),
+        cfg, max_results, check_abort=check_abort, on_result=on_result,
+        deadline=deadline,
     )
-    if isinstance(raw, str) and raw.startswith("Search failed:"):
-        raise RuntimeError(raw)
-    return _parse_search_results(raw)
 
 
 def _fetch_single(
     url: str,
-    timeout: int = 15,
-    check_abort: Optional[callable] = None,
+    timeout: float = 15,
+    check_abort: Optional[Callable] = None,
 ) -> str:
     """Fetch a single URL using web_fetch.
 
@@ -251,16 +203,14 @@ def _fetch_single(
     """
     try:
         return _fetch_webpage_content(url, timeout=timeout, check_abort=check_abort)
-    except AbortError as exc:
-        raise TimeoutError(f"Request timed out for {url}") from exc
-    except TimeoutError as exc:
+    except (AbortError, TimeoutError) as exc:
         raise TimeoutError(f"Request timed out for {url}") from exc
 
 
 def _make_deadline_abort(
-    base_check_abort: Optional[callable],
+    base_check_abort: Optional[Callable],
     deadline: float,
-) -> callable:
+) -> Callable:
     """Return an abort checker that also stops once the composite deadline expires."""
 
     def _deadline_abort() -> bool:
@@ -274,7 +224,7 @@ def _make_deadline_abort(
 def search_and_fetch_impl(
     query: str,
     max_results: int = 25,
-    check_abort: Optional[callable] = None,
+    check_abort: Optional[Callable] = None,
 ) -> str:
     """Search the web and concurrently fetch all result pages.
 
@@ -314,13 +264,16 @@ def search_and_fetch_impl(
         executor = ThreadPoolExecutor(
             max_workers=min(max_results, _get_fetch_max_workers())
         )
+        # Capture the bound context before the search loop. ThreadPoolExecutor
+        # doesn't propagate ContextVars, and each concurrent call needs a copy.
+        context = copy_context()
         try:
             def _submit_result(item: dict) -> None:
                 fetch_timeout = max(0.0, deadline - time.monotonic())
                 idx = len(search_results)
                 search_results.append(item)
                 future = executor.submit(
-                    _fetch_single_with_global_budget,
+                    partial(context.copy().run, _fetch_single_with_global_budget),
                     item["url"],
                     fetch_timeout,
                     deadline_abort,
@@ -331,27 +284,20 @@ def search_and_fetch_impl(
                 returned_results = _do_search_internal(
                     query,
                     max_results=max_results,
-                    timeout=timeout,
-                    check_abort=deadline_abort,
+                    timeout=max(0.0, deadline - time.monotonic()),
+                    check_abort=check_abort,
                     on_result=_submit_result,
                 )
+            except AbortError:
+                return "搜索已被用户中止"
             except Exception as exc:
                 return f'=== 搜索结果: "{query}" ===\n搜索失败: {exc}\n=== 搜索结束 ==='
 
+            if check_abort and check_abort():
+                return "搜索已被用户中止"
             if not future_to_idx:
-                # Legacy/mock path: submit the returned batch together with one shared
-                # timeout budget so all fetches can start immediately.
-                submit_timeout = max(0.0, deadline - time.monotonic())
                 for item in returned_results[:max_results]:
-                    idx = len(search_results)
-                    search_results.append(item)
-                    future = executor.submit(
-                        _fetch_single_with_global_budget,
-                        item["url"],
-                        submit_timeout,
-                        deadline_abort,
-                    )
-                    future_to_idx[future] = idx
+                    _submit_result(item)
 
             if future_to_idx:
                 done, not_done = wait(
@@ -393,19 +339,17 @@ def search_and_fetch_impl(
                 idx = future_to_idx[future]
                 item = search_results[idx]
                 future.cancel()
-                indexed_results[idx] = {
-                    "title": item["title"],
-                    "url": item["url"],
-                    "content": None,
-                    "status": "超时",
-                    "error": f"Request timed out for {item['url']}",
-                }
+                indexed_results[idx] = _build_fetch_error_outcome(
+                    item, f"Request timed out for {item['url']}", content_fallback, "超时"
+                )
         finally:
             fetch_stop.set()
             # Requests observe deadline/Stop even while queued. Native requests
             # return after worker cleanup ACK or bounded process-group recovery.
             executor.shutdown(wait=True, cancel_futures=True)
 
+        if check_abort and check_abort():
+            return "搜索已被用户中止"
         total = len(search_results)
 
         for idx in range(total):

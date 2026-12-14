@@ -15,6 +15,30 @@ test('common turn creation retains routing placeholder and structured Agent run 
   assert.equal(turn.agentRun.assistantMessageId,turn.assistantMessage.id);assert.equal(turn.agentRun.projectedAssistantMessageIds.size,0);
 });
 
+test('Clear drops queued voice messages and revokes their unconsumed replay exactly once', t => {
+  const {createRenderer} = createRequire(import.meta.url)('../vision-automation/react-component-renderer.cjs');
+  const released: string[] = [];
+  const state = {
+    setInput() {},
+    releaseVoiceReplayRef: {current: (replay: {url: string}) => released.push(replay.url)},
+  } as unknown as ConversationState;
+  let send!: ReturnType<typeof useConversationSend>;
+  function Harness() {
+    send = useConversationSend({state, busy: true, isBusyNow: () => true,
+      sendQueued() {assert.fail('cleared draft must never be sent');}});
+    return null;
+  }
+  const renderer = createRenderer(React.createElement(Harness));
+  t.after(() => renderer.unmount());
+  renderer.act(() => send.enqueueIfBusy('spoken', [], draft => {
+    draft.replay = {utteranceId: 'voice', mimeType: 'audio/wav', url: 'blob:queued'};
+  }));
+  assert.equal(send.messageQueue.length, 1);
+  renderer.act(() => {send.clearMessageQueue(); send.clearMessageQueue();});
+  assert.deepEqual(send.messageQueue, []);
+  assert.deepEqual(released, ['blob:queued']);
+});
+
 test('the queue lets Vision restore metadata for the exact draft even when image bytes match', async (t) => {
   const { createRenderer } = createRequire(import.meta.url)('../vision-automation/react-component-renderer.cjs');
   const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');

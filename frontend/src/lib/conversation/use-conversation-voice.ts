@@ -17,17 +17,19 @@ export type ConversationSend = (
 export interface ConversationVoiceOptions {
   state: ConversationState;
   send: ConversationSend;
+  sendVoice?: (text: string, replay: Message['voiceReplay'], onAccepted: () => void) => Promise<boolean>;
   busy: boolean;
   pendingAcceptance?: boolean;
   cycleRunning: boolean;
 }
 
 /** Owns ordinary voice glue; native audio ownership remains in useVoiceInput. */
-export function useConversationVoice({state, send, busy, pendingAcceptance = false, cycleRunning}: ConversationVoiceOptions) {
+export function useConversationVoice({state, send, sendVoice, busy, pendingAcceptance = false, cycleRunning}: ConversationVoiceOptions) {
   const {
     input, inputRef, setInput, inputMode, setInputMode, inputModeRef,
     voiceConfig, dictationMagicSendSettings, showDictationMagicSendSettings,
-    releaseVoiceReplayRef, pendingKeyboardVoiceReplayRef, voiceModeTransitionRef, setSlashMenu,
+    releaseVoiceReplayRef, pendingKeyboardVoiceReplayRef, voiceModeTransitionRef,
+    voiceModeGenerationRef, setSlashMenu,
   } = state;
   const pageVisible = usePageVisibility();
   const sendRef = useRef(send);
@@ -58,12 +60,13 @@ export function useConversationVoice({state, send, busy, pendingAcceptance = fal
     config: voiceConfig,
     isLoading: busy,
     resumeBlocked: dictationMagicSendPending || pendingAcceptance || cycleRunning,
-    onFinalTranscript: (transcript, replay) => {
+    onFinalTranscript: (transcript, replay, onAccepted) => {
       if (inputModeRef.current === 'dictation') {
         insertDictationTextAtCursor(transcript);
         if (replay) releaseVoiceReplayRef.current(replay);
         return;
       }
+      if (sendVoice) return sendVoice(transcript, replay, onAccepted);
       void sendRef.current(transcript, replay);
     },
     onError: (error) => console.warn('[ASR]', error.message),
@@ -71,7 +74,7 @@ export function useConversationVoice({state, send, busy, pendingAcceptance = fal
   releaseVoiceReplayRef.current = voiceController.releaseReplay;
 
   useDictationMagicSend({
-    mode: inputMode,
+    mode: voiceController.isVoiceMode ? inputMode : 'keyboard',
     input,
     rules: dictationMagicSendSettings?.rules ?? [],
     pollIntervalMs: dictationMagicSendSettings?.pollIntervalMs ?? 100,
@@ -102,8 +105,19 @@ export function useConversationVoice({state, send, busy, pendingAcceptance = fal
     releaseVoiceReplayRef, pageVisible, busy, pendingAcceptance, cycleRunning, dictationMagicSendPending]);
 
   const handleVoiceModeChange = useCallback(async (mode: VoiceInputMode) => {
+    // Permission and native setup may remain pending indefinitely. Keyboard
+    // cancels their ownership immediately, including any deferred mode update.
+    if (mode === 'keyboard' && voiceModeTransitionRef.current) {
+      voiceModeGenerationRef.current++;
+      voiceModeTransitionRef.current = false;
+      setInputMode('keyboard');
+      void voiceController.abortVoice();
+      return;
+    }
     if (voiceModeTransitionRef.current || (mode === inputMode && mode === 'keyboard')) return;
     if (mode !== 'keyboard' && (!voiceController.canActivate || pendingAcceptance || cycleRunning)) return;
+    const generation = ++voiceModeGenerationRef.current;
+    const current = () => mountedRef.current && generation === voiceModeGenerationRef.current;
     voiceModeTransitionRef.current = true;
     try {
       setSlashMenu({visible: false, query: '', selectedIndex: 0});
@@ -112,32 +126,39 @@ export function useConversationVoice({state, send, busy, pendingAcceptance = fal
         if (pending) releaseVoiceReplayRef.current(pending.replay);
         pendingKeyboardVoiceReplayRef.current = null;
         await voiceController.activateVoice();
-        if (mountedRef.current) setInputMode('voice');
+        if (current()) setInputMode('voice');
         return;
       }
       const preservePendingTranscript = async () => {
-        const replay = voiceController.state.pendingReplay;
-        const pendingTranscript = await voiceController.deactivateVoice();
-        if (!mountedRef.current || !pendingTranscript) return;
-        const previous = pendingKeyboardVoiceReplayRef.current;
-        if (previous) releaseVoiceReplayRef.current(previous.replay);
-        setInput(pendingTranscript);
-        pendingKeyboardVoiceReplayRef.current = replay
-          ? {transcript: pendingTranscript.trim(), replay} : null;
+        if (inputMode === 'dictation') {
+          // Dictation has already inserted text and released its replay.
+          // Keep the editor's current value, including subsequent edits.
+          await voiceController.abortVoice();
+          return;
+        }
+        const {pendingReplay: replay, pendingTranscript} = voiceController.state;
+        if (pendingTranscript && current()) {
+          const previous = pendingKeyboardVoiceReplayRef.current;
+          if (previous) releaseVoiceReplayRef.current(previous.replay);
+          setInput(pendingTranscript);
+          pendingKeyboardVoiceReplayRef.current = replay
+            ? {transcript: pendingTranscript.trim(), replay} : null;
+        }
+        await voiceController.deactivateVoice();
       };
       if (mode === 'dictation') {
         if (voiceController.isVoiceMode) await preservePendingTranscript();
-        if (!mountedRef.current) return;
+        if (!current()) return;
         await voiceController.activateVoice();
-        if (mountedRef.current) setInputMode('dictation');
+        if (current()) setInputMode('dictation');
         return;
       }
+      setInputMode('keyboard');
       await preservePendingTranscript();
-      if (mountedRef.current) setInputMode('keyboard');
     } finally {
-      voiceModeTransitionRef.current = false;
+      if (current()) voiceModeTransitionRef.current = false;
     }
-  }, [inputMode, voiceController, pendingAcceptance, cycleRunning, voiceModeTransitionRef,
+  }, [inputMode, voiceController, pendingAcceptance, cycleRunning, voiceModeTransitionRef, voiceModeGenerationRef,
     setSlashMenu, pendingKeyboardVoiceReplayRef, releaseVoiceReplayRef, setInput, setInputMode]);
   return {voiceController, dictationMagicSendPending, handleVoiceModeChange, insertDictationTextAtCursor};
 }

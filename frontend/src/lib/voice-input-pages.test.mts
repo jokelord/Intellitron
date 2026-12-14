@@ -55,7 +55,11 @@ test("both pages update the final-transcript send ref in a layout effect", async
 test("both voice send buttons require a final pending transcript", async () => {
   const source = await page("src/lib/conversation/use-conversation-commands.ts");
   const branch = source.match(/if \(voiceController\.isVoiceMode && inputMode === 'voice'\) \{([\s\S]*?)\n\s*\}/)?.[1] ?? '';
-  assert.match(branch, /pendingTranscript\.trim\(\)/); assert.match(branch, /if \(!transcript\) return/);
+  assert.match(branch, /voiceController\.submitPendingTranscript\(\)/);
+  const controller = await page("src/lib/voice-input.ts");
+  assert.match(controller, /current\.phase === "transcript_ready" && current\.generation === resources\.generation/);
+  assert.match(controller, /submitTranscript\(resources, current\.pendingTranscript\.trim\(\)/);
+  assert.match(controller, /if \(!transcript\.trim\(\) \|\| !pending \|\| pending\.submitting/);
   assert.doesNotMatch(branch, /partialTranscript/);
   for (const relative of ["src/app/page.tsx", "src/app/vision/page.tsx"]) {
     const route = await page(relative);
@@ -165,7 +169,7 @@ test("both pages share dictation magic-send polling and settings wiring", async 
   }
   const shared = await page("src/lib/conversation/use-conversation-voice.ts");
   assert.match(shared, /useDictationMagicSend\(\{/);
-  assert.match(shared, /mode: inputMode/);
+  assert.match(shared, /mode: voiceController\.isVoiceMode \? inputMode : 'keyboard'/);
   assert.match(shared, /send: async \(text, sourceInput\)/);
   assert.match(shared, /busy: [^\n]*showDictationMagicSendSettings/);
   const modal = await page("src/components/DictationMagicSendModal.tsx");
@@ -208,7 +212,7 @@ test("both pages attach page-local voice replay only to user bubble rendering", 
 
 test("both pages preserve replay when a final transcript switches to keyboard", async () => {
   const shared = await page("src/lib/conversation/use-conversation-voice.ts");
-  assert.match(shared, /const replay = voiceController\.state\.pendingReplay/);
+  assert.match(shared, /const \{pendingReplay: replay, pendingTranscript\} = voiceController\.state/);
   assert.match(shared, /await voiceController\.deactivateVoice\(\)/);
   assert.match(shared, /pendingKeyboardVoiceReplayRef\.current = replay\s*\? \{transcript: pendingTranscript\.trim\(\), replay\}/);
   for (const relative of ["src/app/page.tsx", "src/app/vision/page.tsx"]) {
@@ -396,7 +400,8 @@ test("both pages serialize asynchronous input-mode transitions", async () => {
   assert.match(shared, /voiceModeTransitionRef\.current \|\|/);
   assert.match(shared, /voiceModeTransitionRef\.current = true/);
   assert.match(shared, /finally[\s\S]*?voiceModeTransitionRef\.current = false/);
-  assert.match(shared, /if \(mountedRef\.current\) setInputMode/);
+  assert.match(shared, /mountedRef\.current && generation === voiceModeGenerationRef\.current/);
+  assert.match(shared, /if \(current\(\)\) setInputMode/);
 });
 
 test("configured transport bound produces a recoverable classified overflow", async () => {

@@ -42,7 +42,7 @@ from backend.llm_service import (
     Message,
     prepare_multimodal_messages,
 )
-from backend.agent.canonical_messages import (canonicalize_model_messages, clone_message, message_to_template, build_switch_agent_schema, call_to_dict)
+from backend.agent.canonical_messages import (canonicalize_model_messages, message_to_template, build_switch_agent_schema, call_to_dict)
 from backend.agent.qwen_tool_protocol import (native_control_prose, parse_qwen_protocol, validate_qwen_tool_calls, QwenStreamControlGate, QwenToolProtocolError)
 from backend.agent.text_tool_protocol import (
     NaturalText,
@@ -71,8 +71,21 @@ _normal_turn_enable_thinking: contextvars.ContextVar = contextvars.ContextVar(
 def _tool_json_schema(tool: Any) -> dict[str, Any]:
     schema = (tool.mcp_gateway_schema if isinstance(tool, MCPGatewayTool) else
               deepcopy(tool) if isinstance(tool, dict) else get_tool_json_schema(tool))
-    if getattr(tool, "name", None) == "dispatching_parallel_agent":
+    tool_name = getattr(tool, "name", None)
+    if tool_name in {"dispatching_parallel_agent", "final_answer"}:
         schema["function"]["parameters"]["additionalProperties"] = False
+    if tool_name == "final_answer":
+        schema["function"]["description"] = (
+            "REQUIRED to deliver the final user-facing answer or report. "
+            "Plain-text assistant replies outside this tool stay hidden inside the internal thinking step "
+            "and are NEVER delivered to the user as a final report. "
+            "Call `final_answer` alone (never with other tools) once you are ready to submit the complete final response."
+        )
+        answer_prop = schema["function"]["parameters"].get("properties", {}).get("answer")
+        if isinstance(answer_prop, dict):
+            answer_prop["description"] = (
+                "The complete, well-structured final answer or report to deliver directly to the user."
+            )
     return schema
 
 
@@ -106,31 +119,6 @@ def _should_retry_without_extra_body(error: object) -> bool:
     )
 
 
-def _inject_runtime_context(
-    messages: list[ChatMessage],
-    runtime_context: str | None,
-) -> list[ChatMessage]:
-    if not runtime_context:
-        return messages
-
-    injected = list(messages)
-    for idx, message in enumerate(injected):
-        if message.role != MessageRole.SYSTEM:
-            continue
-        existing = message.content or ""
-        merged = f"{existing}\n\n{runtime_context}" if existing else runtime_context
-        injected[idx] = clone_message(message, content=merged)
-        return injected
-
-    insert_at = len(injected)
-    for idx in range(len(injected) - 1, -1, -1):
-        if injected[idx].role == MessageRole.USER:
-            insert_at = idx
-            break
-    injected.insert(insert_at, ChatMessage(role=MessageRole.SYSTEM, content=runtime_context))
-    return injected
-
-
 @dataclass(frozen=True)
 class AssistantControlResolution:
     source: Literal["natural", "text", "native"]
@@ -151,13 +139,11 @@ class LocalLLMModel(Model):
         self,
         llm_service: LLMService,
         model_id: str | None = None,
-        runtime_context: str | None = None,
         session: object | None = None,
         **kwargs,
     ):
         super().__init__(model_id=model_id or "local-llm", **kwargs)
         self.llm_service = llm_service
-        self.runtime_context = runtime_context
         self._session = session
         self._stream_state_lock = threading.Lock()
         self._stream_states: dict[str, dict[str, Any]] = {}
@@ -172,7 +158,7 @@ class LocalLLMModel(Model):
         return getattr(getattr(self, "_session", None), "tool_protocol", "legacy_text") == "qwen35-native"
 
     def _request_tools(self, tools) -> list[dict] | None:
-        hidden = {"final_answer", "wikipedia_fetch", "wikipedia_search", "wikipedia_summary"}
+        hidden = {"wikipedia_fetch", "wikipedia_search", "wikipedia_summary"}
         schemas = [_tool_json_schema(t) for t in (tools or ())]
         schemas = [s for s in schemas if s["function"]["name"] not in hidden]
         return schemas or None
@@ -605,13 +591,11 @@ class LocalLLMModel(Model):
             extra_body = _reasoning_extra_body_from_context()
         retry_without_extra_body = bool(kwargs.get("retry_without_extra_body"))
         on_provider_accept = kwargs.get("on_provider_accept")
-        runtime_context = kwargs.get("runtime_context") or self.runtime_context
         # 1. 转换消息格式
         # 先预编码 PIL 图片（保持原始格式 JPEG/PNG），再交给 smolagents
         # 处理。smolagents 的 encode_image_base64 总是转为 PNG，JPEG→PNG 会
         # 造成 5-6x 体积膨胀。预编码后 smolagents 看到已经是 image_url 类型，直接跳过。
         llm_messages, protected_desktop_urls = self._prepare_model_messages(messages)
-        llm_messages = _inject_runtime_context(llm_messages, runtime_context)
         service_config = getattr(self.llm_service, "config", None)
         max_image_dimension = getattr(
             getattr(service_config, "model", None), "max_image_dimension", None
@@ -795,10 +779,8 @@ class LocalLLMModel(Model):
             extra_body = _reasoning_extra_body_from_context()
         retry_without_extra_body = bool(kwargs.get("retry_without_extra_body"))
         on_provider_accept = kwargs.get("on_provider_accept")
-        runtime_context = kwargs.get("runtime_context") or self.runtime_context
         # 1. 转换消息格式（同 generate，先预编码保持 JPEG 格式）
         llm_messages, protected_desktop_urls = self._prepare_model_messages(messages)
-        llm_messages = _inject_runtime_context(llm_messages, runtime_context)
         service_config = getattr(self.llm_service, "config", None)
         max_image_dimension = getattr(
             getattr(service_config, "model", None), "max_image_dimension", None
@@ -1605,6 +1587,12 @@ class LocalLLMModel(Model):
                 target = call.function.arguments["target_agent"]
                 return AssistantControlResolution(source="native", control_call=call,
                     switch_agent=SwitchAgentCommand(target_agent=target, raw_payload=content))
+            final_calls = [c for c in calls if c.function.name == "final_answer"]
+            if final_calls and len(calls) != 1:
+                raise QwenToolProtocolError(
+                    "mixed_final_answer",
+                    "final_answer must be called alone and cannot be mixed with other calls or repeated in the same turn.",
+                )
             return AssistantControlResolution(source="native", tool_calls=calls)
 
         reject_legacy_opener(content)
@@ -1682,7 +1670,6 @@ class LocalLLMModel(Model):
                 for tool in tools
                 if isinstance(getattr(tool, "name", None), str)
             }
-            allowed_tools.add("final_answer")
             parsed = parse_text_protocol(
                 content,
                 allowed_tool_names=allowed_tools,
@@ -1698,14 +1685,15 @@ class LocalLLMModel(Model):
             )
             source = "text" if calls or switch_agent is not None else "natural"
 
-        visible_calls = tuple(
-            call
-            for call in calls
-            if call.function.name != "final_answer"
-        )
-        self._validate_tool_call_batch(visible_calls, tools)
+        final_calls = [call for call in calls if call.function.name == "final_answer"]
+        if final_calls and len(calls) != 1:
+            raise TextToolProtocolError(
+                "mixed_final_answer",
+                "final_answer must be called alone and cannot be mixed with other calls or repeated in the same turn.",
+            )
+        self._validate_tool_call_batch(calls, tools)
         return AssistantControlResolution(
             source=source,
-            tool_calls=visible_calls,
+            tool_calls=calls,
             switch_agent=switch_agent,
         )

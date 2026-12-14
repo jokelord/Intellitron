@@ -83,30 +83,6 @@ def resolve_effective_max_tokens(
     return max(1, min(current, context_length))
 
 
-def _inject_runtime_context(
-    messages: List["Message"],
-    runtime_context: Optional[str],
-) -> List["Message"]:
-    if not runtime_context:
-        return messages
-
-    injected = list(messages)
-    for idx, message in enumerate(injected):
-        if message.role != "system":
-            continue
-        existing = message.content or ""
-        merged = f"{existing}\n\n{runtime_context}" if existing else runtime_context
-        injected[idx] = Message(role="system", content=merged)
-        return injected
-
-    insert_at = len(injected)
-    for idx in range(len(injected) - 1, -1, -1):
-        if injected[idx].role == "user":
-            insert_at = idx
-            break
-    injected.insert(insert_at, Message(role="system", content=runtime_context))
-    return injected
-
 # Active request tracking for abort mechanism
 _active_requests: dict = {}
 _requests_lock = threading.Lock()
@@ -693,7 +669,6 @@ class LLMProviderInterface(ABC):
         tools: Optional[List[dict]] = None,
         request_id: Optional[str] = None,
         extra_body: Optional[dict] = None,
-        runtime_context: Optional[str] = None,
         preserve_prompt_shape: bool = False,
     ) -> Union[GenerationResult, Generator[dict, None, None]]:
         """
@@ -815,7 +790,6 @@ class SGLangProvider(LLMProviderInterface):
         tools: Optional[List[dict]] = None,
         request_id: Optional[str] = None,
         extra_body: Optional[dict] = None,
-        runtime_context: Optional[str] = None,
         preserve_prompt_shape: bool = False,
     ) -> Union[GenerationResult, Generator[dict, None, None]]:
         """
@@ -1221,7 +1195,6 @@ class VLLMProvider(LLMProviderInterface):
         tools: Optional[List[dict]] = None,
         request_id: Optional[str] = None,
         extra_body: Optional[dict] = None,
-        runtime_context: Optional[str] = None,
         preserve_prompt_shape: bool = False,
     ) -> Union[GenerationResult, Generator[dict, None, None]]:
         """
@@ -1420,7 +1393,6 @@ class MockLLMProvider(LLMProviderInterface):
         tools: Optional[List[dict]] = None,
         request_id: Optional[str] = None,
         extra_body: Optional[dict] = None,
-        runtime_context: Optional[str] = None,
         preserve_prompt_shape: bool = False,
     ) -> Union[GenerationResult, Generator[dict, None, None]]:
         """生成模拟回复。"""
@@ -1571,7 +1543,6 @@ class OpenAICompatibleProxyProvider(LLMProviderInterface):
         tools: Optional[List[dict]] = None,
         request_id: Optional[str] = None,
         extra_body: Optional[dict] = None,
-        runtime_context: Optional[str] = None,
         preserve_prompt_shape: bool = False,
     ) -> Union[GenerationResult, Generator[dict, None, None]]:
         """
@@ -1812,7 +1783,6 @@ class LLMService:
         tools: Optional[List[dict]] = None,
         request_id: Optional[str] = None,
         extra_body: Optional[dict] = None,
-        runtime_context: Optional[str] = None,
         preserve_prompt_shape: bool = False,
         stream_usage_id: Optional[str] = None,
     ) -> Union[GenerationResult, Generator[dict, None, None]]:
@@ -1840,9 +1810,8 @@ class LLMService:
         if preserve_prompt_shape:
             prepared_messages = messages
         else:
-            runtime_messages = _inject_runtime_context(messages, runtime_context)
             prepared_messages = prepare_multimodal_messages(
-                runtime_messages,
+                messages,
                 max_image_dimension=self.config.model.max_image_dimension,
                 debug=self.debug,
             )
@@ -1876,7 +1845,6 @@ class LLMService:
             tools=tools,
             request_id=request_id,
             extra_body=extra_body,
-            runtime_context=runtime_context,
             preserve_prompt_shape=preserve_prompt_shape,
         )
         if stream and stream_usage_id is not None:
@@ -1906,7 +1874,6 @@ class LLMService:
         top_p: Optional[float] = None,
         tools: Optional[List[dict]] = None,
         extra_body: Optional[dict] = None,
-        runtime_context: Optional[str] = None,
         preserve_prompt_shape: bool = False,
         request_id: Optional[str] = None,
     ) -> GenerationResult:
@@ -1926,7 +1893,6 @@ class LLMService:
                 stream=False,
                 tools=tools,
                 extra_body=extra_body,
-                runtime_context=runtime_context,
                 preserve_prompt_shape=preserve_prompt_shape,
                 request_id=request_id,
             ),
@@ -1943,7 +1909,6 @@ class LLMService:
         tools: Optional[List[dict]] = None,
         request_id: Optional[str] = None,
         extra_body: Optional[dict] = None,
-        runtime_context: Optional[str] = None,
         preserve_prompt_shape: bool = False,
     ) -> AsyncGenerator[dict, None]:
         """
@@ -1965,7 +1930,6 @@ class LLMService:
             tools=tools,
             request_id=request_id,
             extra_body=extra_body,
-            runtime_context=runtime_context,
             preserve_prompt_shape=preserve_prompt_shape,
         )
 

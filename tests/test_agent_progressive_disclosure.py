@@ -69,7 +69,7 @@ def test_read_then_execute_preserves_fixed_schema_and_canonical_observations(tmp
                                                         {'server': 'fixture', 'name': 'echo'}]}),
             transcript(protocol, 'call_mcp_tool', {'server': 'fixture', 'name': 'state', 'arguments': {'value': 37}}),
             transcript(protocol, 'call_mcp_tool', {'server': 'fixture', 'name': 'state', 'arguments': {}}),
-            'Progressive task complete.',
+            transcript(protocol, 'final_answer', {'answer': 'Progressive task complete.'}),
         ])
 
         def chat(**kwargs):
@@ -88,7 +88,9 @@ def test_read_then_execute_preserves_fixed_schema_and_canonical_observations(tmp
             assert len(requests) == 4
             frozen_tools = requests[0]['tools']
             if protocol == 'qwen35-native':
-                assert {tool['function']['name'] for tool in frozen_tools} == {'browse_tools', 'read_tool', 'call_mcp_tool'}
+                assert {tool['function']['name'] for tool in frozen_tools} == {
+                    'browse_tools', 'read_tool', 'call_mcp_tool', 'final_answer'
+                }
             else:
                 assert frozen_tools is None
                 for name in ('browse_tools', 'read_tool', 'call_mcp_tool'):
@@ -116,10 +118,11 @@ def test_read_then_execute_preserves_fixed_schema_and_canonical_observations(tmp
             if protocol == 'qwen35-native':
                 calls = [call for message in history for call in (getattr(message, 'tool_calls', None) or [])]
                 results = [message for message in history if str(message.role) == 'tool']
-                assert len(calls) == len(results) == 3
+                assert len(calls) == len(results) == 4
                 assert {message.tool_call_id for message in results} == {call['id'] for call in calls}
                 assert results[0].name == 'read_tool'
-                assert results[-1].name == 'call_mcp_tool'
+                assert results[-2].name == 'call_mcp_tool'
+                assert results[-1].name == 'final_answer'
         finally:
             assert (await runner.shutdown()).ok
     asyncio.run(run())

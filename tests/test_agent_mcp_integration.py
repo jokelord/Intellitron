@@ -286,9 +286,10 @@ def test_same_server_batch_is_rejected_then_agent_corrects_without_side_effects(
             def legacy(values):
                 calls = [{'name': 'call_mcp_tool', 'arguments': {'server': 'fixture', 'name': 'state', 'arguments': {'value': v}}} for v in values]
                 return '<<TOOL_CALL>>\n' + '\n'.join(json.dumps(item, indent=2) for item in calls) + '\n<<END_TOOL_CALL>>'
-            outputs = iter([legacy([99, 100]), legacy([29]), 'done'])
+            report = '<<TOOL_CALL>>\n{"name":"final_answer","arguments":{"answer":"done"}}\n<<END_TOOL_CALL>>'
+            outputs = iter([legacy([99, 100]), legacy([29]), report])
         else:
-            outputs = iter([call(99) + '\n' + call(100), call(29), 'done'])
+            outputs = iter([call(99) + '\n' + call(100), call(29), native_call('final_answer', {'answer': 'done'})])
         requests = []
         def chat(**kwargs):
             requests.append(kwargs)
@@ -302,23 +303,32 @@ def test_same_server_batch_is_rejected_then_agent_corrects_without_side_effects(
             assert result['answer'] == 'done'
             assert len(requests) == 3
             assert 'same MCP server' in str(requests[1]['messages'])
+            def task_text(request):
+                content = request['messages'][1].content
+                return content[0]['text'] if isinstance(content, list) else content
+            task = task_text(requests[0])
+            assert task.count('final_answer') == 1
+            for request in requests:
+                # Legacy serialization can append the rejection to the same user role.
+                assert task_text(request).startswith(task)
+                assert str(request['messages']).count('[Turn context]') == 1
             session = runner.sessions.get(result['session_id'])
             steps = result['steps']
             assert any('29' in str(step.get('observation', '')) for step in steps)
             invoked_calls = [call for step in steps for call in step.get('tool_calls', [])]
-            assert len(invoked_calls) == 1
+            assert [item['name'] for item in invoked_calls] == ['call_mcp_tool', 'final_answer']
             assert invoked_calls[0]['input'] == {'server': 'fixture', 'name': 'state', 'arguments': {'value': 29}}
             memory = session.agent.write_memory_to_messages()
             assert 'same MCP server' in str(memory)
             if protocol == 'qwen35-native':
                 calls = [c for m in memory for c in (getattr(m, 'tool_calls', None) or [])]
                 observations = [m for m in memory if str(m.role) == 'tool']
-                assert len(calls) == len(observations) == 1
-                assert observations[0].tool_call_id == calls[0]['id']
+                assert len(calls) == len(observations) == 2
+                assert [obs.tool_call_id for obs in observations] == [item['id'] for item in calls]
             else:
                 calls = [m for m in memory if str(m.role) in ('tool-call', 'MessageRole.TOOL_CALL')]
                 observations = [m for m in memory if str(m.role) in ('tool-response', 'MessageRole.TOOL_RESPONSE') and 'Observation:' in str(m.content)]
-                assert len(calls) == len(observations) == 1
+                assert len(calls) == len(observations) == 2
                 assert '"value": 29' in str(calls[0].content)
                 assert '29' in str(observations[0].content)
         finally:

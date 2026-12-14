@@ -10,6 +10,12 @@ agent:
   tool_feedback_omission:
     enabled: false
     threshold_chars: 10000
+  # 异步长超时工具执行：当支持 timeout 参数的工具解析后的超时 >= 阈值时，
+  # 后台分两段向 Agent 投递：先返回后台启动回执（tool role），完成后再投递完整 observation（user role 系统通知）。
+  # timeout < 阈值（或省略走默认短超时）保持原有同步执行行为。
+  async_tool_execution:
+    enabled: true
+    timeout_threshold_seconds: 120
   # Agent 模式：仅支持 `tool_calling`；旧值 `code` 会自动兼容映射到 `tool_calling`
   agent_mode: tool_calling
   # 仅用于新建 Agent context；后端 request_accepted 后会冻结不可变快照。
@@ -58,18 +64,18 @@ agent:
   # 独立于文件工具 roots；这是命令准入规则，不提供 OS 文件系统隔离。
   command_cwd_allowlist:
     - ~/
+    - /tmp
   # Direct file commands validate literal operands and bounded globs against file_operation_roots.
   # Runtime/package commands and trusted Skill launchers manage their own files.
   command_file_executables:
     [ar, awk, bzcat, cat, cp, curl, cut, diff, dpkg-deb, du, file, find, git,
-     grep, head, hexdump, jq, ls, md5sum, mkdir, mv, nm, objdump, od, readelf,
+     grep, head, hexdump, jq, ls, md5sum, mkdir, mv, nm, objdump, od, pandoc, pdftoppm, readelf,
      readlink, realpath, rg, sed, sha256sum, sort, stat, strings, tail, tar,
      test, touch, uniq, unzip, wc, wget, xxd, xzcat, zcat, zipinfo, zstdcat]
   max_exec_timeout_seconds: 3600
   max_output_bytes: 4194304
   termination_grace_seconds: 2.0
-  # Deprecated compatibility switch for legacy sys_ops callers; the Agent
-  # browser skill is governed by exec_command and does not read this flag.
+  # 浏览器技能还需在 allowed_executables 中显式授权启动器。
   allow_browser: true
   # Desktop capture/input authority is pinned when an Agent session is created.
   # Input requires capture and both remain disabled unless explicitly enabled.
@@ -86,9 +92,9 @@ agent:
      {skill: running-linux-gui-commands, path: scripts/agent-gui-diagnose},
      ar, awk, basename, bun, bzcat, cat, cp, curl, cut, date, diff, dirname,
      dpkg-deb, du, echo, env, file, find, git, grep, head, hexdump, jq, ls,
-     md5sum, mkdir, mv, nm, node, npm, npx, objdump, od, pnpm, printf, pwd,
+     md5sum, mkdir, mv, nm, node, npm, npx, objdump, od, pandoc, pdftoppm, pnpm, printf, pwd,
      pytest, python, python3, readelf, readlink, realpath, rg, sed, sha256sum,
-     sleep, sort, stat, strings, tail, tar, test, touch, tr, "true", uniq,
+     sleep, sort, stat, strings, tail, tar, test, timeout, touch, tr, "true", uniq,
      unzip, uv, wc, wget, which, xxd, xzcat, yarn, zcat, zipinfo, zstdcat]
   # EnvironmentBuilder 不继承父进程 PATH；从 agent bin、NVM 和这些受信目录构造。
   nvm_dir: ~/.nvm
@@ -100,11 +106,14 @@ agent:
      # Chromium uses these markers to detect GNOME/KDE and read the user's
      # system proxy settings through the desktop settings service.
      XDG_CURRENT_DESKTOP, DESKTOP_SESSION]
-  # 兼容旧系统命令路径的 Playwright profile；新的纯 skill 使用按 session 隔离的临时 profile。
-  # 如需沿用用户的浏览器 Profile，则注意不写 profile 级子目录(如 /home/user/snap/chromium/common/chromium/Default），
-  # 而应该是 profile 的上一级（顶层容器）的目录：~/snap/chromium/common/chromium/
+  # 直接复用已有 Chromium 用户数据根目录（包含 Local State，不能填 Default 子目录）。
+  # 所有获准会话共享登录态，使用前完全退出 Chromium，完成后由当前会话 close-all。
+  # 设为 null 则按会话隔离，使用 Playwright 自带 Chromium，忽略下面的启动路径。
   playwright_profile_dir: ~/snap/chromium/common/chromium/
-  # null preserves existing fallback roots without unioning search/image authority.
+  # 复用日常浏览器的版本和系统密钥环。使用 Playwright 自带 Chromium 时填 null。
+  playwright_executable_path: /snap/bin/chromium
+  # null 时写入和直接文件命令沿用 read_file.allowed_roots（当前为家目录和 /tmp）。
+  # 显式列表会替换该回退值。搜索和 cd 的授权独立，新会话才读取更新后的权限。
   file_operation_roots: null
   image_input_roots: null
   session_temp_base_dir: /tmp/agent_images
@@ -114,6 +123,7 @@ agent:
   # 仅这些根路径及其子目录允许被搜索；省略 path 参数时会搜索全部这些根路径。
   search_whitelist_paths:
     - "~"
+    - /tmp
   # 本地搜索工具默认排除的噪声目录/文件模式，可按需调整
   search_exclude_globs:
     - .git
@@ -247,6 +257,7 @@ read_file:
   allowed_roots:
     # Quote the home shortcut: an unquoted YAML ~ is null.
     - "~"
+    - /tmp
   max_source_bytes: 536870912
   max_archive_members: 10000
   max_archive_uncompressed_bytes: 1073741824
@@ -332,7 +343,7 @@ web_tools:
     base_url: http://127.0.0.1:8080
     # 搜索 API 路径
     search_path: /search
-    # 单次搜索请求超时（秒）
+    # web_search 默认整次搜索预算，也是 search_and_fetch 每页的超时上限（秒）。
     timeout: 20
     # 返回格式
     format: json
@@ -449,7 +460,7 @@ web_tools:
   crawl4ai_batch_wait_seconds: 0.01
   # 若正文提取少于该字符数，则尝试更保守的回退提取
   fetch_min_text_chars: 200
-  # Stage 1 最终正文质量判定；不是正文候选解析阈值; 以下2个统计结果如任意一个低于对应阈值，则会触发使用 crawl4ai. 
+  # 正文字符数和行数都低于阈值时判为低质量。主抓取失败后尝试备用传输。
   fetch_quality_min_text_chars: 800
   fetch_quality_min_text_lines: 15
   # 是否在主提取不足时启用额外正文提取回退

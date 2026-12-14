@@ -83,6 +83,7 @@ class CommandRuntimeConfig:
     python_executable: str
     nvm_dir: str
     playwright_profile_dir: str | None = None
+    playwright_executable_path: str | None = None
     environment_allowlist: tuple[str, ...] = DEFAULT_ENVIRONMENT_ALLOWLIST
     command_path_entries: tuple[str, ...] = ()
     command_cwd_allowlist: tuple[str, ...] = ()
@@ -124,16 +125,12 @@ class CommandRuntimeConfig:
             if not isinstance(value, str) or not value.strip() or "\x00" in value:
                 raise ValueError(f"{name} must be non-empty text")
             self._validate_configured_path(value, name)
-        if self.playwright_profile_dir is not None:
-            if (
-                not isinstance(self.playwright_profile_dir, str)
-                or not self.playwright_profile_dir.strip()
-                or "\x00" in self.playwright_profile_dir
-            ):
-                raise ValueError("playwright_profile_dir must be non-empty text")
-            self._validate_configured_path(
-                self.playwright_profile_dir, "playwright_profile_dir"
-            )
+        for name in ("playwright_profile_dir", "playwright_executable_path"):
+            value = getattr(self, name)
+            if value is not None:
+                if not isinstance(value, str) or not value.strip() or "\x00" in value:
+                    raise ValueError(f"{name} must be non-empty text")
+                self._validate_configured_path(value, name)
         self._validate_environment_allowlist(self.environment_allowlist)
         self._validate_path_entries(self.command_path_entries)
         object.__setattr__(self, "command_cwd_allowlist", policy.command_cwd_allowlist)
@@ -165,6 +162,7 @@ class CommandRuntimeConfig:
             python_executable=getattr(agent, "python_executable"),
             nvm_dir=getattr(agent, "nvm_dir"),
             playwright_profile_dir=getattr(agent, "playwright_profile_dir", None),
+            playwright_executable_path=getattr(agent, "playwright_executable_path", None),
             environment_allowlist=tuple(
                 getattr(agent, "environment_allowlist", DEFAULT_ENVIRONMENT_ALLOWLIST)
             ),
@@ -276,8 +274,6 @@ class EnvironmentBuilder:
         nvm_dir = self._expand_absolute(self.runtime.nvm_dir, "nvm_dir")
 
         path_entries = self._build_path_entries(agent_bin, nvm_dir)
-        if self.runtime.playwright_profile_dir is not None:
-            self._validate_optional_directory(self.runtime.playwright_profile_dir)
         environment: dict[str, str] = {}
         for name in self.runtime.environment_allowlist:
             value = self._parent_environment.get(name)
@@ -322,6 +318,19 @@ class EnvironmentBuilder:
             env=environment.env,
             cwd=environment.cwd,
         )
+
+    def playwright_environment(self) -> dict[str, str]:
+        """Only a session-bound browser invocation receives the configured paths."""
+        if self.runtime.playwright_profile_dir is None:
+            return {}
+        profile = self._validate_optional_directory(self.runtime.playwright_profile_dir)
+        result = {"AGENT_PLAYWRIGHT_PROFILE_DIR": str(profile)}
+        if self.runtime.playwright_executable_path is not None:
+            # Keep the launcher name intact. /snap/bin/chromium is a multicall symlink.
+            result["AGENT_PLAYWRIGHT_EXECUTABLE_PATH"] = str(self._expand_absolute(
+                self.runtime.playwright_executable_path, "playwright_executable_path"
+            ))
+        return result
 
     def build_shell_compat(self) -> ExecutionEnvironment:
         """Return the fixed environment for explicitly approved shell text.

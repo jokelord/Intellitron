@@ -561,3 +561,31 @@ test('settings dialog exposes progress bar showcase toggle and updates pendingSe
     r.unmount();
   }
 });
+
+test('message list keeps thinking steps expanded when an agent turn ends without final answer and folds when final answer exists', () => {
+  const Component = component('ConversationMessageList');
+  const baseMessage = {
+    id: 'a-no-final',
+    role: 'assistant',
+    content: '',
+    isStreaming: false,
+    agentSteps: [{ id: 't-1', step_type: 'thought', content: '停留在最后一个思考步骤' }],
+  };
+  const r = createRenderer(h(Component, {
+    ...listProps([baseMessage]),
+    foldThinkingAfterFinalAnswer: true,
+  }));
+  try {
+    assert.match(text(r), /停留在最后一个思考步骤/);
+    assert.doesNotMatch(text(r), /思考中/);
+
+    r.update(h(Component, {
+      ...listProps([{ ...baseMessage, content: '通过 final_answer 输出的正文' }]),
+      foldThinkingAfterFinalAnswer: true,
+    }));
+    assert.match(text(r), /通过 final_answer 输出的正文/);
+    assert.doesNotMatch(text(r), /停留在最后一个思考步骤/);
+  } finally {
+    r.unmount();
+  }
+});

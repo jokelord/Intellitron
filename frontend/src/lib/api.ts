@@ -83,6 +83,7 @@ export interface AgentStep {
   display_slot?: 'before_body' | 'after_body';
   // Orchestration fields
   orchestration_type?: 'plan' | 'update' | 'done';
+  orchestration_id?: string;
   stages?: OrchestrationStage[];
   orchestration_update?: OrchestrationUpdate;
   orchestration_summary?: OrchestrationSummary;
@@ -211,6 +212,7 @@ export async function dispatchAgentSessionPayload(
     await handlers.onStep?.({
       id: payload.step_id as string | undefined || createSessionPayloadStepId(payload, 'orchestration_plan'),
       step_type: 'orchestration',
+      ...(typeof payload.orchestration_id === 'string' && { orchestration_id: payload.orchestration_id }),
       orchestration_type: 'plan',
       stages: payload.stages as OrchestrationStage[] | undefined,
     });
@@ -221,6 +223,7 @@ export async function dispatchAgentSessionPayload(
     await handlers.onStep?.({
       id: payload.step_id as string | undefined || createSessionPayloadStepId(payload, 'orchestration_update'),
       step_type: 'orchestration',
+      ...(typeof payload.orchestration_id === 'string' && { orchestration_id: payload.orchestration_id }),
       orchestration_type: 'update',
       orchestration_update: {
         call_id: payload.call_id as string,
@@ -237,6 +240,7 @@ export async function dispatchAgentSessionPayload(
     await handlers.onStep?.({
       id: payload.step_id as string | undefined || createSessionPayloadStepId(payload, 'orchestration_done'),
       step_type: 'orchestration',
+      ...(typeof payload.orchestration_id === 'string' && { orchestration_id: payload.orchestration_id }),
       orchestration_type: 'done',
       orchestration_summary: {
         total: (payload.total_tools ?? payload.total) as number,
@@ -244,6 +248,7 @@ export async function dispatchAgentSessionPayload(
         failed: payload.failed as number,
         skipped: payload.skipped as number,
         timeout: payload.timeout as number,
+        ...(typeof payload.aborted === 'number' && { aborted: payload.aborted }),
         duration_ms: payload.duration_ms as number,
       },
     });
@@ -358,7 +363,7 @@ export interface OrchestrationTool {
   call_id: string;
   name: string;
   args: Record<string, unknown>;
-  status: 'pending' | 'running' | 'completed' | 'failed' | 'skipped' | 'timeout';
+  status: 'pending' | 'running' | 'completed' | 'failed' | 'skipped' | 'timeout' | 'aborted';
   error?: string;
   result_preview?: string;
   duration_ms?: number;
@@ -367,7 +372,7 @@ export interface OrchestrationTool {
 /** 编排进度更新 */
 export interface OrchestrationUpdate {
   call_id: string;
-  status: 'running' | 'completed' | 'failed' | 'skipped' | 'timeout';
+  status: 'running' | 'completed' | 'failed' | 'skipped' | 'timeout' | 'aborted';
   error?: string;
   result_preview?: string;
   duration_ms?: number;
@@ -380,6 +385,7 @@ export interface OrchestrationSummary {
   failed: number;
   skipped: number;
   timeout: number;
+  aborted?: number;
   duration_ms: number;
 }
 
@@ -600,9 +606,6 @@ export interface ConfigResponse {
   };
   platform?: {
     current: string;
-  };
-  runtime_prompts?: {
-    enable_runtime_time_context?: boolean;
   };
   agent?: {
     enabled: boolean;

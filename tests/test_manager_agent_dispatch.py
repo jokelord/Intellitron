@@ -1543,7 +1543,7 @@ async def test_original_dispatch_worker_returns_user_aborted_blackboard_outcome_
     original_model = original_agent.model
     original_hub = original_child_session.event_hub
     original_hub_entry = original_child_session.session_hub_entry
-    original_runtime_context = original_child_session.runtime_context
+    assert not hasattr(original_child_session, "runtime_context")
     original_agent.memory.steps = ["old child memory"]
     original_agent.state = {"old": "state"}
     original_child_session.last_llm_prompt_snapshot = {"old": "snapshot"}
@@ -1562,7 +1562,7 @@ async def test_original_dispatch_worker_returns_user_aborted_blackboard_outcome_
     assert aborted_child_session is original_child_session
     assert aborted_child_session.event_hub is original_hub
     assert aborted_child_session.session_hub_entry is original_hub_entry
-    assert aborted_child_session.runtime_context == original_runtime_context
+    assert not hasattr(aborted_child_session, "runtime_context")
     assert aborted_child_session.agent is not original_agent
     assert aborted_child_session.agent.model is not original_model
     assert aborted_child_session.agent.model._session is aborted_child_session
@@ -1806,9 +1806,8 @@ async def test_terminal_update_failure_still_settles_run_and_reset_rejects_unset
     assert abort_result["status"] == "already_terminal"
 
 
-def test_explicit_reset_binds_fresh_model_when_runtime_time_context_is_disabled():
+def test_explicit_reset_binds_fresh_model_without_a_session_clock():
     runner = _runner()
-    runner.config.runtime_prompts.enable_runtime_time_context = False
     manager = _session(runner, "runtime-off-manager")
     child_id = runner._make_child_identity_id(manager.session_id, "runtime-off-child")
     child_session = _session(
@@ -1840,15 +1839,13 @@ def test_explicit_reset_binds_fresh_model_when_runtime_time_context_is_disabled(
     assert child_session.agent.model is not old_model
     assert child_session.agent.model is not runner.model
     assert child_session.agent.model._session is child_session
-    assert child_session.runtime_context is None
+    assert not hasattr(child_session, "runtime_context")
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("runtime_enabled", [True, False])
-async def test_initial_child_agent_model_is_bound_to_exact_shell(runtime_enabled):
+async def test_initial_child_agent_model_is_bound_to_exact_shell():
     runner = _runner()
-    runner.config.runtime_prompts.enable_runtime_time_context = runtime_enabled
-    manager = _session(runner, f"initial-model-manager-{runtime_enabled}")
+    manager = _session(runner, "initial-model-manager")
     runner._run_child_agent_to_final_report = AsyncMock(
         side_effect=["first report", "second report"]
     )
@@ -1884,12 +1881,8 @@ async def test_initial_child_agent_model_is_bound_to_exact_shell(runtime_enabled
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "failure_target", ["_build_runtime_context_for_profile", "_build_profile_agent"]
-)
-async def test_child_construction_failure_rolls_back_mapping_and_blocks_unrelated_reuse(
-    failure_target,
-):
+async def test_child_construction_failure_rolls_back_mapping_and_blocks_unrelated_reuse():
+    failure_target = "_build_profile_agent"
     runner = _runner()
     manager = _session(runner, f"construction-failure-manager-{failure_target}")
     child_name = "construction-failure-child"

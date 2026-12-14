@@ -184,7 +184,7 @@ curl http://127.0.0.1:8090/internal/healthz
 | `glob` / `grep` | 按路径模式或内容正则搜索白名单目录 |
 | `exec_command` | 执行受安全策略约束的 shell 命令 |
 | `check_process` | 查询匹配的运行中进程 |
-| `playwright-browser-skill` | 通过项目 `.sglang` Python 环境中的 Playwright 做会话隔离浏览器自动化；通过 `exec_command` 调用 skill 入口 |
+| `playwright-browser-skill` | 通过 `exec_command` 调用项目 `.sglang` 中的 Playwright，支持复用已有 Chromium 登录态 |
 | `list_skills` / `read_skill` | 查询并读取项目内置 Skill 的 SOP |
 | `web_fetch` | 抓取指定网页 |
 | `search_and_fetch` | 搜索网页并并发抓取结果正文 |
@@ -194,6 +194,20 @@ curl http://127.0.0.1:8090/internal/healthz
 
 `final_answer` 等内部控制能力不是用户可配置的基础工具。工具是否真正出现在某个 profile 的提示词和 API schema 中，以运行时过滤结果为准。
 旧 `playwright-cli` / `npx playwright-cli` 命令不会再由 `exec_command` 路由执行；浏览器自动化必须读取并使用 `playwright-browser-skill`。
+
+### Playwright 登录态
+
+[Agent 操作配置](config/config-agent-operation.yaml) 中的 `agent.playwright_profile_dir` 指向已有的 Chromium 用户数据根目录（含 `Local State`，不要填 `Default` 子目录）。当前使用 `~/snap/chromium/common/chromium/` 和 `playwright_executable_path: /snap/bin/chromium`，沿用 Snap 的浏览器版本和密钥环。修改后重启后端并新建 Agent 会话。
+
+先在 Chromium 登录目标网站，完全退出 Chromium 后再交给 Agent 操作。Firefox 可继续使用。所有获准的 Agent 会话都能以该账号访问网站，同一时间仅一个会话可用。任务结束时用 `close-all` 释放目录。遇到 `browser_profile_in_use` 请先退出占用的浏览器，不要删除锁文件。网站会话过期时需重新登录。
+
+在 Agent 中运行技能的 `--probe-runtime` 可核对 `profile=shared` 和浏览器启动路径。直接从普通终端调用技能不会加载 Agent 配置。若要改回按会话隔离，将 `playwright_profile_dir` 设为 `null`。
+
+### 本地文档命令
+
+在 [Agent 操作配置](config/config-agent-operation.yaml) 中，`allowed_executables` 控制可执行程序，`command_file_executables` 指定需要校验路径的文件命令。当前配置允许 `pandoc input.md -o output.docx`、`pandoc -t markdown input.docx` 和 `pdftoppm -jpeg -r 80 input.pdf page`。用 `which pandoc` 和 `which pdftoppm` 分别确认程序已安装。Pandoc 仅支持本地路径和部分内置格式，禁止自定义过滤器、Lua 脚本和外部 PDF 引擎。生成 PDF 的步骤见 [Word 技能](backend/skills/ms-word/SKILL.md)。
+
+`file_operation_roots: null` 时，文件写入和上述命令沿用 `read_file.allowed_roots`，当前包含家目录和 `/tmp`。搜索目录和 `cd` 目录单独配置。在共享的 `/tmp` 下使用独立的任务目录，重试时用新文件名，保留原文件。命令准入只检查调用参数，脚本和文档转换器的内部 I/O 需要操作系统层面的隔离。修改配置后重新加载后端配置并新建 Agent 会话，已有会话保留原权限。
 
 ## 配置文件
 

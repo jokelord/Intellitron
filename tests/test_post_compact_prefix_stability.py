@@ -37,7 +37,6 @@ def test_first_and_later_post_compact_calls_keep_stable_prefix_and_schema():
     )
     model = LocalLLMModel(
         llm_service=service,
-        runtime_context="PINNED RUNTIME",
         session=session,
     )
     tool = _tool()
@@ -62,7 +61,7 @@ def test_first_and_later_post_compact_calls_keep_stable_prefix_and_schema():
     )
     later = service.chat.call_args.kwargs
 
-    assert first["messages"][0].content == "PROFILE\n\nPINNED RUNTIME"
+    assert first["messages"][0].content == "PROFILE"
     assert later["messages"][: len(first["messages"])] == first["messages"]
     assert first["tools"] == later["tools"]
     assert first["tools"][0]["function"]["name"] == "search"

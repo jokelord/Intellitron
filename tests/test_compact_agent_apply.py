@@ -94,22 +94,21 @@ def test_replace_agent_memory_archives_lightweight_metadata_only():
     assert session.last_compactable_agent_name is None
 
 
-def test_replace_agent_memory_does_not_touch_runtime_context():
-    """Stable prefix invariant: runtime_context is session-pinned and untouched."""
+def test_replace_agent_memory_does_not_inherit_turn_context():
     from backend.agent.agent_runner import AgentRunner
     from backend.config import CompactionPromptsConfig
 
     cfg = get_config()
     runner = AgentRunner(llm_service=_StubLLM(), config=cfg)
     session = _make_session_with_steps(["hi"])
-    session.runtime_context = "Current local time: 2026-06-06 00:00"
+    session.agent.memory.steps[0]._turn_context_block = "old block"
     cfg.agent_prompts.compaction = CompactionPromptsConfig(
         status_message="", no_tools_preamble="", main_prompt="",
         custom_instructions_header="", no_tools_trailer="",
         summary_envelope_preface="[", summary_envelope_suffix="]",
     )
     runner._replace_agent_memory(session, "summary", "compact-1")
-    assert session.runtime_context == "Current local time: 2026-06-06 00:00"
+    assert not hasattr(session.agent.memory.steps[0], "_turn_context_block")
 
 
 def test_should_auto_compact_returns_false_without_orchestrator():

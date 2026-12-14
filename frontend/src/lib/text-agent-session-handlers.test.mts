@@ -7,7 +7,8 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { getStreamingTerminalBehavior } from './answer-now-ui.ts';
-import { LLMClient, type AgentSessionPayloadHandlers } from './api.ts';
+import { dispatchAgentSessionPayload, LLMClient, type AgentSessionPayloadHandlers, type AgentStep } from './api.ts';
+import { childAgentStreamEventToStep, mergeChildTranscriptStep } from './child-agent-transcript.ts';
 import {
   createTextAgentSessionHandlers,
   settleKnownAnswerNowRejection,
@@ -132,6 +133,36 @@ function createHarness(initialMessages: Message[] = []) {
     getTerminalCalls: () => terminalCalls,
   };
 }
+
+test('deferred mixed-tool completion updates its original live and replayed plan', async () => {
+  const harness = createHarness();
+  const run = harness.addOptimisticTurn('inspect', 1);
+  const handlers = createTextAgentSessionHandlers(harness.environment, { current: run });
+  const plan = (id: string) => ({
+    type: 'orchestration_plan', orchestration_id: id,
+    stages: [{ stage_id: 0, parallel: true, tools: [{ call_id: 'same', name: 'exec_command', args: {}, status: 'running' }] }],
+  });
+  const events = [
+    plan('first'), plan('second'),
+    { type: 'orchestration_update', orchestration_id: 'first', call_id: 'same', status: 'timeout' },
+    { type: 'orchestration_done', orchestration_id: 'first', total_tools: 1, completed: 0, timeout: 1, duration_ms: 17 },
+  ];
+  let childSteps: AgentStep[] = [];
+  for (const event of events) {
+    await dispatchAgentSessionPayload(event, handlers);
+    const step = childAgentStreamEventToStep(event);
+    assert.ok(step);
+    childSteps = mergeChildTranscriptStep(childSteps, step);
+  }
+  const liveSteps = harness.getMessages().find((m) => m.id === run.assistantMessageId)?.agentSteps ?? [];
+  for (const steps of [liveSteps, childSteps]) {
+    const [first, second] = steps.filter((s) => s.orchestration_type === 'plan');
+    assert.equal(first.stages?.[0].tools[0].status, 'timeout');
+    assert.equal(first.orchestration_summary?.timeout, 1);
+    assert.equal(second.stages?.[0].tools[0].status, 'running');
+    assert.equal(second.orchestration_summary, undefined);
+  }
+});
 
 test('raw tool-call debug merges into preceding partial thought without duplicating text', () => {
   const raw = '<<TOOL_CALL>>\n{\"name\":\"read_file\",\"arguments\":{\n  "file_path": "/tmp/a"\n}}\n<<END_TOOL_CALL>>';

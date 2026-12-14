@@ -64,9 +64,6 @@ export function useConversationBootstrap(options: BootstrapOptions) {
       latest.current.onConfig?.(config);
       if (!config.inference)
         return;
-      s.setRuntimeContextConfig({
-        enable_runtime_time_context: config.runtime_prompts?.enable_runtime_time_context ?? false
-      });
       s.setAgentEntryAgentName(config.agent?.entry_agent_name ?? 'coordinator_1');
       const tools = readAgentToolServerConfig(config.agent);
       if (!tools && [config.agent?.tool_configuration_schema_version, config.agent?.tool_configuration?.schema_version, config.agent?.schema_version].includes(2)) {

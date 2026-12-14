@@ -102,7 +102,6 @@ def _make_session_after_1st_compact(
     runner = AgentRunner(llm_service=stub, config=cfg, compact_orchestrator=object())
     agent = runner._build_profile_agent(
         "coordinator_1",
-        runtime_context="ctx",
         session=None,
     )
     envelope = (

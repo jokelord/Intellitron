@@ -23,6 +23,18 @@ function prepare(messages: Message[], enabled: boolean) {
     currentUserContent: 'next', preserveFullHistory: selected.preserveFullHistory });
 }
 
+test('a retained Chat reference always identifies the complete original user content', () => {
+  const raw = 'question '.repeat(500);
+  const messages = [{ ...turn(1)[0], content: raw }];
+  const send = (maxContextLength: number) => buildChatWireMessages({
+    messages, chatSessionId: sid, maxContextLength, currentUserContent: 'next',
+  });
+  const retained = send(32768);
+  assert.equal(retained[0].content, raw);
+  assert.equal(retained[0].metadata?.chat_turn_ref, ref(1));
+  assert.deepEqual(send(8300), [{ role: 'user', content: 'next' }]);
+});
+
 test('first enable uses the last accepted off window as a complete prefix, without resurrecting excluded UI messages', () => {
   const oldUi = history();
   const previousOff = buildChatWireMessages({ messages: oldUi, maxContextLength: 100000, currentUserContent: 'question 16' });

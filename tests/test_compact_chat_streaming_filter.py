@@ -208,7 +208,7 @@ async def test_chat_completions_streams_drops_pre_compact_messages(
         f"LLM received: {llm_input!r}"
     )
     assert llm_input[0]["role"] == "user"
-    assert llm_input[0]["content"] == "current question"
+    assert llm_input[0]["content"].startswith("current question\n\n[Turn context]\n")
     assert "INTERNAL COMPACT CONTROL RULE" not in str(llm_input)
 
 
@@ -268,7 +268,8 @@ async def test_chat_completions_streams_replaces_compact_summary_with_envelope(
         f"pre_summary messages must be dropped, but found in: {llm_input!r}"
     )
     assert "old reply 1" not in str(llm_input)
-    assert llm_input[1]["content"] == "new question after compact"
+    assert "[Turn context]" not in llm_input[0]["content"]
+    assert llm_input[1]["content"].startswith("new question after compact\n\n[Turn context]\n")
     assert "INTERNAL COMPACT CONTROL RULE" not in str(llm_input)
 
 
@@ -396,7 +397,7 @@ async def test_responses_streaming_filters_metadata_without_compact_control_inje
     llm_input = captured["llm_messages"][0]
     assert len(llm_input) == 1
     assert llm_input[0]["role"] == "user"
-    assert llm_input[0]["content"] == "current question"
+    assert llm_input[0]["content"].startswith("current question\n\n[Turn context]\n")
     assert "old user" not in str(llm_input)
     assert "INTERNAL COMPACT CONTROL RULE" not in str(llm_input)
 

@@ -119,7 +119,8 @@ def test_dynamic_attributes_on_ordinary_tool_do_not_select_mcp_projection():
     }
 
 
-def test_legacy_prompt_exposes_only_fixed_gateways_without_builtin_grants():
+@pytest.mark.parametrize("protocol", ["legacy_text", "qwen35-native"])
+def test_prompt_exposes_only_fixed_gateways_without_builtin_grants(protocol):
     from unittest.mock import MagicMock
     from backend.agent.agent_runner import AgentRunner
     from backend.mcp import MCPServerCatalog, MCPServerDescription
@@ -127,9 +128,10 @@ def test_legacy_prompt_exposes_only_fixed_gateways_without_builtin_grants():
     runtime = SimpleNamespace(catalog=catalog)
     runner = AgentRunner(MagicMock(), get_config(), mcp_runtime=runtime)
     snapshot = runner.tool_catalog.resolve_candidate(candidate(runner.tool_catalog))
-    agent = runner._build_profile_agent('basic_agent', tool_snapshot=snapshot, tool_protocol_override='legacy_text')
+    agent = runner._build_profile_agent('basic_agent', tool_snapshot=snapshot, tool_protocol_override=protocol)
     assert set(agent.tools) - {'final_answer'} == {'browse_tools', 'read_tool', 'call_mcp_tool'}
     prompt = agent.initialize_system_prompt()
+    assert prompt.count("final_answer") == 1
     assert definition().description not in prompt
     assert 'mcp__rea__probe' not in prompt
     assert '"optional"' not in prompt
@@ -254,7 +256,9 @@ def test_invalid_mcp_envelope_is_agent_parsing_feedback_before_batch_execution()
     from smolagents.models import ChatMessage
     from smolagents.memory import ActionStep
     from smolagents.utils import AgentParsingError
-    runner = AgentRunner(MagicMock(), get_config(), mcp_runtime=SimpleNamespace(catalog=MCPServerCatalog((MCPServerDescription('rea', True, 'r1', (definition(),)),))))
+    config = get_config()
+    config = replace(config, agent=replace(config.agent, entry_agent_name="basic_agent"))
+    runner = AgentRunner(MagicMock(), config, mcp_runtime=SimpleNamespace(catalog=MCPServerCatalog((MCPServerDescription('rea', True, 'r1', (definition(),)),))))
     stage = runner.stage_agent_request_admission(None, 'tool_calling', None, 0,
                                                 tool_configuration=candidate(runner.tool_catalog))
     session, scope = runner._begin_staged_agent_request(stage, 'tool_calling', lambda *_: None)

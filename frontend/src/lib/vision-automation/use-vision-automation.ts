@@ -60,7 +60,14 @@ export interface VisionAutomationSubmitLifecycle {
   onStableTerminal(result: RequestStatusResult): Promise<void>;
 }
 
+/** Page-local ownership. Never serialized into media, history, or wire metadata. */
+interface VoiceSubmission {
+  replay?: Message['voiceReplay'];
+  acceptVoice?: () => void;
+}
+
 export interface VisionAutomationSubmitInput {
+  voice?: VoiceSubmission;
   binding: AutomationBinding;
   submission: SubmissionAttemptIdentity;
   requestId: string;
@@ -165,6 +172,7 @@ interface CaptureAttemptStats {
 }
 
 interface SubmissionTransaction {
+  voice?: VoiceSubmission;
   binding: AutomationBinding;
   submission: SubmissionAttemptIdentity;
   requestId: string;
@@ -589,7 +597,7 @@ export class VisionAutomationController {
     this.emit();
   }
 
-  async send(userText: string): Promise<boolean> {
+  async send(userText: string, voice?: VoiceSubmission): Promise<boolean> {
     if (this.captureSuspended) return false;
     if (this.options.isModelBusy()) {
       throw new Error("Cannot send Vision automation while the model is busy");
@@ -615,6 +623,7 @@ export class VisionAutomationController {
     const batch = this.sampler.freeze();
     this.sampler = null;
     const transaction: SubmissionTransaction = {
+      voice,
       binding,
       submission,
       requestId: this.id("request"),
@@ -1518,6 +1527,7 @@ export class VisionAutomationController {
     );
     try {
       await this.options.submit({
+        voice: transaction.voice,
         binding: transaction.binding,
         submission: transaction.submission,
         requestId: transaction.requestId,
@@ -1984,7 +1994,7 @@ export interface UseVisionAutomationResult {
   retrySources(): Promise<boolean>;
   retryFailedSource(failedSource: FailedSourceIdentity): Promise<boolean>;
   setManualImageCount(manualImageCount: number): void;
-  send(userText: string): Promise<boolean>;
+  send(userText: string, voice?: VoiceSubmission): Promise<boolean>;
   retrySubmit(): Promise<boolean>;
   retryStatus(): Promise<RequestStatusResult | null>;
   abort(): Promise<void>;
@@ -2034,7 +2044,7 @@ export function useVisionAutomation(
     retrySources: () => controller.retrySources(),
     retryFailedSource: (failedSource) => controller.retryFailedSource(failedSource),
     setManualImageCount: (manualImageCount) => controller.setManualImageCount(manualImageCount),
-    send: (userText) => controller.send(userText),
+    send: (userText, voice) => controller.send(userText, voice),
     retrySubmit: () => controller.retrySubmit(),
     retryStatus: () => controller.retryStatus(),
     abort: () => controller.abort(),

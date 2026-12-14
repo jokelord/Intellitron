@@ -566,7 +566,8 @@ test('text and vision pages preserve manual agent mode on refresh and clear queu
   assert.equal(refreshed.agentMode, true); assert.equal(refreshed.enableThinking, false);
   for (const relative of ['../app/page.tsx', '../app/vision/page.tsx']) {
     const route = await readFile(path.join(testDir, relative), 'utf8');
-    assert.match(route, /useConversationBootstrap\(/); assert.match(route, /clearConversation\([\s\S]*setMessageQueue\(\[\]\)/);
+    assert.match(route, /useConversationBootstrap\(/);
+    assert.match(route, /clearConversation\([\s\S]*resetDraft:[^\n]*clearMessageQueue\(\)/);
   }
 });
 

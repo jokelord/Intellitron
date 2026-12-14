@@ -919,6 +919,18 @@ test("AudioWorklet emits fixed transferable Float32 frames and supports pausing"
   assert.doesNotMatch(source, /this\.(?:history|frames)\s*=\s*\[\]/);
 });
 
+test("redundant resume keeps partial PCM and in-flight acknowledgements", async () => {
+  const processor = await createMockWorkletProcessor({frameSamples: 320, maxBufferedFrames: 2});
+  for (let i = 0; i < 7; i++) {
+    if (i === 4) processor.port.onmessage?.({data: {type: "resume", epoch: 0}});
+    processor.process([[Float32Array.from({length: 128}, (_, j) => 128 * i + j)]], []);
+  }
+  const frames = processor.port.messages as {samples: Float32Array}[];
+  assert.deepEqual(frames.flatMap(frame => [...frame.samples]), Array.from({length: 640}, (_, i) => i));
+  assert.equal(processor.inFlightFrames, 2);
+  assert.equal(processor.frameOffset, 256);
+});
+
 test("AudioWorklet bounds in-flight frames and emits one overflow control", async () => {
   const processor = await createMockWorkletProcessor({
     frameSamples: 2,
@@ -1224,11 +1236,12 @@ test("controller delivers callbacks only for final transcripts", async () => {
   const errorBlock = controllerSource.match(
     /case ["']utterance_error["']:\s*\{([\s\S]*?)case ["']fatal_error["']:/,
   )?.[1] ?? "";
-  assert.doesNotMatch(deltaBlock, /onFinalTranscript/);
+  assert.doesNotMatch(deltaBlock, /onFinalTranscript|submitTranscript/);
   assert.match(finalBlock, /config\.autoSend && transcript/);
   assert.doesNotMatch(finalBlock, /event\.text\.trim\(\)/);
-  assert.match(finalBlock, /onFinalTranscript\(transcript, replay\)/);
-  assert.doesNotMatch(errorBlock, /onFinalTranscript/);
+  assert.match(finalBlock, /submitTranscript\(resources, transcript, replay\)/);
+  assert.match(source, /const submitTranscript =[\s\S]*?onFinalTranscript\(transcript, replay, onAccepted\)/);
+  assert.doesNotMatch(errorBlock, /onFinalTranscript|submitTranscript/);
 });
 
 test("trailing-space transcript remains available to dictation magic-send matching", () => {

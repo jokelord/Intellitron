@@ -17,7 +17,7 @@ description: 通过真实浏览器打开网页、读取页面、点击输入、�
 
 除下文的 `--probe-runtime` 诊断外，所有调用都必须带当前会话的 `{{SESSION_ID}}`；不要复制或猜测其他 session ID。
 
-同一会话的后续调用会继续使用当前标签页和 Cookie。任务完成后调用 `close-all` 释放该会话的浏览器上下文。
+同一会话的后续调用会继续使用当前标签页。任务完成后务必执行 `close-all` 释放浏览器并保存站点持久数据。用户正在手动登录时保持窗口打开，等用户确认完成后再继续。
 
 ## 推荐工作流
 
@@ -49,7 +49,7 @@ description: 通过真实浏览器打开网页、读取页面、点击输入、�
 - 标签页：`tab-list`、`tab-new [URL]`、`tab-select INDEX`、`tab-close`
 - 输出：`screenshot [--filename=PATH]`、`pdf [--filename=PATH]`
 - 页面检查：`eval JAVASCRIPT`（只用于读取或操作当前网页 DOM，不执行操作系统命令）
-- 状态：`state-save PATH`、`cookie-list`、`cookie-get NAME`
+- 仅隔离模式可用的状态命令：`state-save PATH`、`cookie-list`、`cookie-get NAME`
 - 释放：`close`（当前标签页）、`close-all`（当前 session 的浏览器上下文）
 
 不在上述列表中的命令不要自行猜测；报告当前入口不支持该能力。
@@ -62,7 +62,9 @@ description: 通过真实浏览器打开网页、读取页面、点击输入、�
 ## 标签页和登录态
 
 - 如果点击后快照显示 `Open tabs` 中出现新标签页而当前页仍是原页面，先 `tab-list`，再 `tab-select INDEX`；不要重复点击。
-- 同一会话会复用 Cookie 和 localStorage。不要把 `state-save` 文件或 profile 路径当成另一个会话的输入。
+- 使用 `exec_command` 直接调用入口。后端指定浏览器及 Profile，不要传路径、用 `env` 包装或另外启动浏览器。诊断中的 `profile=shared` 表示跨会话复用，`profile=session` 表示按会话隔离。
+- 先打开用户指定的目标网页，根据页面判断是否已登录。共享模式会沿用 Chromium 已保存的 Cookie、localStorage 和 IndexedDB。不要导出凭据、读取密码或要求用户发送验证码。若仍需登录，使用有界面窗口请用户自行完成，之后用 `snapshot` 确认。任务结束时不要退出网站账户或清除站点数据。
+- `browser_profile_in_use` 表示目录被占用，请提示用户完全退出 Chromium，或在占用目录的原会话执行 `close-all`。不要删除锁文件、结束其他进程、猜测其他会话 ID 或切换到空目录。
 - `upload`、`screenshot`、`pdf` 和 `state-save` 的文件必须位于 Agent 工作目录或 `/tmp` 下；需要分析用户本地图片时优先使用 `load-local-images` 技能。
 
 ## 安全和故障处理

@@ -841,7 +841,7 @@ def test_step_stream_rejects_noncanonical_textual_attempt_before_execution(
     agent.process_tool_calls.assert_not_called()
 
 
-def test_step_stream_keeps_xml_like_tool_text_as_natural_final_answer(agent_runner):
+def test_step_stream_keeps_xml_like_tool_text_inert_without_executing(agent_runner):
     raw = (
         "<think>consider</think>\n<tool_call>\n<function=read_file>\n"
         "<parameter=file_path>/tmp/a</parameter>\n</function>\n</tool_call>"
@@ -854,10 +854,12 @@ def test_step_stream_keeps_xml_like_tool_text_as_natural_final_answer(agent_runn
     assert not any(isinstance(output, RawToolCallDebug) for output in outputs)
     assert any(
         isinstance(output, ActionOutput)
-        and output.is_final_answer
-        and output.output == raw
+        and not output.is_final_answer
+        and output.output is None
         for output in outputs
     )
+    assert getattr(memory_step, "_paused_without_tool_call", False) is True
+    assert memory_step.model_output == raw
     agent.process_tool_calls.assert_not_called()
 
 
@@ -883,10 +885,12 @@ def test_step_stream_keeps_fenced_legacy_examples_out_of_raw_debug(
     assert not any(isinstance(output, RawToolCallDebug) for output in outputs)
     assert any(
         isinstance(output, ActionOutput)
-        and output.is_final_answer
-        and output.output == raw
+        and not output.is_final_answer
+        and output.output is None
         for output in outputs
     )
+    assert getattr(memory_step, "_paused_without_tool_call", False) is True
+    assert memory_step.model_output == raw
     agent.process_tool_calls.assert_not_called()
 
 
@@ -978,10 +982,12 @@ def test_step_stream_real_adapter_never_executes_fenced_controls(agent_runner, r
 
     assert any(
         isinstance(output, ActionOutput)
-        and output.is_final_answer
-        and output.output == raw
+        and not output.is_final_answer
+        and output.output is None
         for output in outputs
     )
+    assert getattr(memory_step, "_paused_without_tool_call", False) is True
+    assert memory_step.model_output == raw
     agent.process_tool_calls.assert_not_called()
 
 
@@ -1308,10 +1314,11 @@ def test_step_stream_keeps_whole_content_fenced_tool_example_inert(
     assert not any(isinstance(output, RawToolCallDebug) for output in outputs)
     assert any(
         isinstance(output, ActionOutput)
-        and output.is_final_answer
-        and output.output == raw
+        and not output.is_final_answer
+        and output.output is None
         for output in outputs
     )
+    assert getattr(memory_step, "_paused_without_tool_call", False) is True
     agent.process_tool_calls.assert_not_called()
     assert memory_step.model_output == raw
     assert memory_step.model_output_message.content == raw
@@ -1335,10 +1342,12 @@ def test_step_stream_split_reasoning_fence_keeps_content_markers_inert(
     assert not any(isinstance(output, RawToolCallDebug) for output in outputs)
     assert any(
         isinstance(output, ActionOutput)
-        and output.is_final_answer
-        and output.output == content
+        and not output.is_final_answer
+        and output.output is None
         for output in outputs
     )
+    assert getattr(memory_step, "_paused_without_tool_call", False) is True
+    assert memory_step.model_output == content
     agent.process_tool_calls.assert_not_called()
 
 
@@ -1357,10 +1366,12 @@ def test_step_stream_malformed_split_fence_remains_inert_natural_text(
     assert not any(isinstance(output, RawToolCallDebug) for output in outputs)
     assert any(
         isinstance(output, ActionOutput)
-        and output.is_final_answer
-        and output.output == content
+        and not output.is_final_answer
+        and output.output is None
         for output in outputs
     )
+    assert getattr(memory_step, "_paused_without_tool_call", False) is True
+    assert memory_step.model_output == content
     agent.process_tool_calls.assert_not_called()
 
 
@@ -1372,10 +1383,12 @@ def test_step_stream_whole_fenced_missing_tool_closer_is_inert(agent_runner):
 
     assert any(
         isinstance(output, ActionOutput)
-        and output.is_final_answer
-        and output.output == raw
+        and not output.is_final_answer
+        and output.output is None
         for output in outputs
     )
+    assert getattr(memory_step, "_paused_without_tool_call", False) is True
+    assert memory_step.model_output == raw
     assert not any(isinstance(output, RawToolCallDebug) for output in outputs)
     agent.process_tool_calls.assert_not_called()
 
@@ -1404,10 +1417,12 @@ def test_step_stream_empty_fallback_fenced_tool_example_is_inert(agent_runner):
     assert not any(isinstance(output, RawToolCallDebug) for output in outputs)
     assert any(
         isinstance(output, ActionOutput)
-        and output.is_final_answer
-        and output.output == raw
+        and not output.is_final_answer
+        and output.output is None
         for output in outputs
     )
+    assert getattr(memory_step, "_paused_without_tool_call", False) is True
+    assert memory_step.model_output == raw
     agent.process_tool_calls.assert_not_called()
 
 
@@ -1552,8 +1567,10 @@ def test_step_stream_ignores_control_marker_in_reasoning_and_keeps_fenced_exampl
     with patch.object(agent, "write_memory_to_messages", return_value=[]):
         outputs = list(agent._step_stream(memory_step))
 
-    assert outputs[-1].is_final_answer is True
-    assert outputs[-1].output == fenced
+    assert outputs[-1].is_final_answer is False
+    assert outputs[-1].output is None
+    assert getattr(memory_step, "_paused_without_tool_call", False) is True
+    assert memory_step.model_output == fenced
     agent.process_tool_calls.assert_not_called()
 
 
@@ -4493,18 +4510,25 @@ async def test_run_basic_stream_releases_live_on_agent_exception(agent_runner):
 @pytest.mark.anyio
 async def test_run_basic_stream_streams_sse_without_backend_live(agent_runner):
     """Disabling backend Live must not disable SSE content streaming."""
+    from smolagents.default_tools import FinalAnswerTool
+
     agent = agent_runner._build_agent("tool_calling")
-    agent.tools = {}
+    agent.tools = {"final_answer": FinalAnswerTool()}
     agent.managed_agents = {}
     agent.stream_outputs = True
     agent._cli_stream_source = "basic_agent"
     agent.logger.console = MagicMock()
 
-    agent.model.generate_stream = MagicMock(
-        return_value=iter([ChatMessageStreamDelta(content="根据用户指令，输出第一条文本。")])
+    framed_final = _tool_block(
+        "final_answer",
+        '{\n  "answer": "根据用户指令，输出第一条文本。"\n}',
     )
-    agent.model._last_stream_content = "根据用户指令，输出第一条文本。"
-    agent.model._last_stream_reasoning = ""
+    agent.model.generate_stream = MagicMock(
+        return_value=iter([ChatMessageStreamDelta(content=framed_final)])
+    )
+    agent.model.get_stream_state = MagicMock(
+        return_value={"content": framed_final, "reasoning": ""}
+    )
     agent.model.llm_service.get_stream_usage.return_value = {
         "prompt_tokens": 1,
         "completion_tokens": 1,

@@ -91,6 +91,7 @@ class OperationCapability:
     python_executable: str
     nvm_dir: str
     playwright_profile_dir: str | None = None
+    playwright_executable_path: str | None = None
     environment_allowlist: tuple[str, ...] = DEFAULT_ENVIRONMENT_ALLOWLIST
     command_path_entries: tuple[str, ...] = ()
     command_cwd_allowlist: tuple[str, ...] = ()
@@ -188,6 +189,7 @@ class OperationCapability:
             python_executable=self.python_executable,
             nvm_dir=self.nvm_dir,
             playwright_profile_dir=self.playwright_profile_dir,
+            playwright_executable_path=self.playwright_executable_path,
             environment_allowlist=self.environment_allowlist,
             command_path_entries=self.command_path_entries,
             command_cwd_allowlist=self.command_cwd_allowlist,
@@ -333,6 +335,7 @@ def build_session_capability(
             python_executable=runtime.python_executable,
             nvm_dir=runtime.nvm_dir,
             playwright_profile_dir=runtime.playwright_profile_dir,
+            playwright_executable_path=runtime.playwright_executable_path,
             environment_allowlist=runtime.environment_allowlist,
             command_path_entries=runtime.command_path_entries,
             command_cwd_allowlist=runtime.command_cwd_allowlist,

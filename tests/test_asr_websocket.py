@@ -324,6 +324,96 @@ def _gating_vad_overrides(**overrides):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("frame_ms, idle_ms", [(20, 0), (20, 800), (64, 0)])
+async def test_real_chunk_boundaries_never_count_unjudged_or_interrupted_silence(frame_ms, idle_ms):
+    import io
+    import soundfile as sf
+    from backend.asr.session import AsrSession
+    from backend.asr.vad import SileroVadAdapter
+
+    config = _config(
+        audio={"capture_frame_ms": frame_ms, "input_gain_db": 0},
+        recording={"end_no_voice_duration_ms": 1800, "end_no_voice_trim_pad_ms": 0,
+                   "posttrigger_tail_ms": 0, "pretrigger_buffer_ms": 550},
+        vad={"compute_warmup_context_ms": 100, "compute_suspend_after_quiet_ms": 500},
+    )
+    client = FakeAsrClient()
+    socket = ControlledWebSocket()
+
+    def predict(chunk, rate):
+        assert chunk.size == 512 and rate == 16000
+        return np.float32(0.95 if np.max(chunk) > 0.05 else 0.01)
+
+    session = AsrSession(
+        socket, config, sglang_client=client, inference_semaphore=asyncio.Semaphore(1),
+        vad_factory=lambda: SileroVadAdapter(config.vad, model=predict),
+    )
+    # Align live speech with the model after 100 ms of ring replay on wake.
+    lead = idle_ms * 16
+    speech = 5120 - (1600 % 512 if idle_ms else 0)
+    if frame_ms == 64:
+        # Every transport frame contains speech followed by one silent chunk.
+        source = np.tile(np.r_[np.full(512, .2), np.zeros(512)], 36)
+    else:
+        # 56 low chunks = 1792 ms. At 2140 ms, 28 ms of fresh voice are pending.
+        source = np.r_[np.zeros(lead), np.full(speech, .2), np.zeros(56 * 512), np.full(5120, .3)]
+    pcm = np.r_[source, np.zeros(32000)].astype("<f4")
+    size = config.audio.frame_samples
+    try:
+        for i in range(0, pcm.size - size + 1, size):
+            await session._process_binary(pcm[i:i + size].tobytes(), i, 0.0)
+            if session._inference_task:
+                assert i + size >= source.size - 512 + 1800 * 16
+                await session._inference_task
+                break
+        wav, = client.wav_payloads
+        submitted, rate = sf.read(io.BytesIO(wav))
+        assert rate == 16000
+        kept = source[lead:len(source) - (512 if frame_ms == 64 else 0)]
+        first = np.flatnonzero(submitted > .05)[0]
+        np.testing.assert_allclose(submitted[first:first + kept.size], kept, atol=1/32768)
+        assert submitted.size - first - kept.size < size
+    finally:
+        await session.abort(send_event=False)
+
+
+@pytest.mark.asyncio
+async def test_wav_preparation_failure_restores_readiness_before_next_utterance(monkeypatch):
+    from backend.asr import session
+
+    encode = session.encode_wav
+    client = FakeAsrClient()
+    socket = ControlledWebSocket()
+    owner = session.AsrSession(
+        socket, _short_utterance_config(), sglang_client=client,
+        inference_semaphore=asyncio.Semaphore(1), vad_factory=FakeVad,
+    )
+
+    def fail(*args):
+        raise RuntimeError("private WAV detail")
+
+    monkeypatch.setattr(session, "encode_wav", fail)
+    task = asyncio.create_task(owner.run())
+    try:
+        await socket.send_control(_start_message())
+        await _wait_for_event(socket, "ready")
+        for attempt in range(2):
+            await socket.send_pcm(np.full(320, .2, np.float32))
+            await socket.send_pcm(np.zeros(320, np.float32))
+            if attempt == 0:
+                error = await _wait_for_event(socket, "utterance_error")
+                assert "private WAV detail" not in error["message"]
+                assert not owner._transcribing and owner._active_utterance is None
+                assert socket.sent[-1] == {"type": "state_changed", "state": "buffering"}
+                monkeypatch.setattr(session, "encode_wav", encode)
+        await _wait_for_event(socket, "transcript")
+        assert client.calls == 1
+    finally:
+        await socket.send_control({"type": "abort"})
+        await asyncio.wait_for(task, timeout=1)
+
+
+@pytest.mark.asyncio
 async def test_vad_compute_gating_suspends_inference_during_quiet_and_resumes_on_sound():
     from backend.asr.service import AsrService
 

@@ -1,6 +1,6 @@
 'use client';
 import { useState, useRef, useReducer } from 'react';
-import { DEFAULT_SETTINGS, type Message, type ChatSettings, type AgentRunState, type RuntimeContextConfig } from '../message-types.ts';
+import { DEFAULT_SETTINGS, type Message, type ChatSettings, type AgentRunState } from '../message-types.ts';
 import { classifyAgentSessionRecoveryError } from '../agent-session-recovery.ts';
 import { SessionHubRecoveryCoordinator, SessionHubBookmarkTransactionRegistry, SessionHubLiveAttachmentRegistry, type SessionHubRecoveryCandidate } from '../session-hub-recovery.ts';
 import { DEFAULT_WEBUI_SKIN_ID, type WebUIConfig } from '../web-ui-config.ts';
@@ -34,9 +34,6 @@ export function useConversationState() {
   const [modelName, setModelName] = useState<string>('加载中...');
   const [maxContextLength, setMaxContextLength] = useState<number>(1048576);
   const [serverDefaults, setServerDefaults] = useState<ChatSettings | null>(null);
-  const [runtimeContextConfig, setRuntimeContextConfig] = useState<RuntimeContextConfig>({
-    enable_runtime_time_context: false,
-  });
   const [webUIConfig, setWebUIConfig] = useState<WebUIConfig | undefined>(undefined);
   const [yamlMessageTemplates, setYamlMessageTemplates] = useState<string[]>([]);
   const [messageTemplates, setMessageTemplates] = useState<string[]>([]);
@@ -49,7 +46,6 @@ export function useConversationState() {
   const inputModeRef = useRef<VoiceInputMode>('keyboard');
   const [selectedSkinId, setSelectedSkinId] = useState<string>(DEFAULT_WEBUI_SKIN_ID);
   const [pendingSkinId, setPendingSkinId] = useState<string>(DEFAULT_WEBUI_SKIN_ID);
-  const [runtimeTimeContext, setRuntimeTimeContext] = useState<string | null>(null);
   const [agentSessionId, setAgentSessionId] = useState<string | undefined>(undefined);
   const [agentToolState, dispatchAgentToolState] = useReducer(reduceAgentToolSessionState, EMPTY_AGENT_TOOL_SESSION_STATE);
   const [agentToolCatalog, setAgentToolCatalog] = useState<AgentBusinessToolCatalog>({
@@ -105,6 +101,7 @@ export function useConversationState() {
   const releaseVoiceReplayRef = useRef<(replay: NonNullable<Message['voiceReplay']>) => void>(() => {
   });
   const voiceModeTransitionRef = useRef(false);
+  const voiceModeGenerationRef = useRef(0);
   const stopWasClickedRef = useRef(false);
   const isLoadingRef = useRef(false);
   const activeAgentRunRef = useRef<AgentRunState | null>(null);
@@ -143,8 +140,6 @@ export function useConversationState() {
     setMaxContextLength,
     serverDefaults,
     setServerDefaults,
-    runtimeContextConfig,
-    setRuntimeContextConfig,
     webUIConfig,
     setWebUIConfig,
     yamlMessageTemplates,
@@ -168,8 +163,6 @@ export function useConversationState() {
     setSelectedSkinId,
     pendingSkinId,
     setPendingSkinId,
-    runtimeTimeContext,
-    setRuntimeTimeContext,
     agentSessionId,
     setAgentSessionId,
     agentToolState,
@@ -218,6 +211,7 @@ export function useConversationState() {
     pendingKeyboardVoiceReplayRef,
     releaseVoiceReplayRef,
     voiceModeTransitionRef,
+    voiceModeGenerationRef,
     stopWasClickedRef,
     isLoadingRef,
     activeAgentRunRef,

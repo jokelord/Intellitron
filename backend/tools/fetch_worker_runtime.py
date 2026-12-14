@@ -141,13 +141,17 @@ class CrawlRuntime:
             if entry['cancelled']:
                 entry['done'].set()
                 return None
+            # Own the dispatch task before the first await. A cancellation
+            # during DNS must never be acknowledged as a queued request.
+            entry['task'] = asyncio.current_task()
             allow_private = bool(cfg.get('allow_private_network_fetch', False))
             await asyncio.to_thread(
                 _validate_fetch_target_network,
                 url,
                 allow_private_network=allow_private,
             )
-            entry['task'] = asyncio.current_task()
+            if entry['cancelled']:
+                return None
             context = None
             page = None
             session_id = uuid.uuid4().hex
@@ -204,6 +208,19 @@ class CrawlRuntime:
                             except RuntimeError:
                                 pass
                         break
+
+            async def close_resources():
+                if close_tasks:
+                    await asyncio.gather(*close_tasks, return_exceptions=True)
+                if manager is not None:
+                    manager.sessions.pop(session_id, None)
+                if context is not None:
+                    try:
+                        await context.close()
+                    except Exception:
+                        # Only a failed close poisons the shared worker.
+                        import os
+                        os._exit(70)
 
             try:
                 kwargs = _build_crawl4ai_run_config_kwargs(cfg, entry['payload']['timeout'], CacheMode.BYPASS)
@@ -288,18 +305,14 @@ class CrawlRuntime:
                 )
                 return result, value
             finally:
-                if close_tasks:
-                    await asyncio.gather(*close_tasks, return_exceptions=True)
-                if manager is not None:
-                    manager.sessions.pop(session_id, None)
-                if context is not None:
-                    try: await context.close()
-                    except BaseException:
-                        # A context that cannot close poisons this worker. The
-                        # supervisor reaps its entire process group.
-                        import os
-                        os._exit(70)
-                entry['done'].set()
+                # Stop may race a successful fetch already closing its page.
+                # Keep cleanup alive and defer the ACK until it has finished.
+                cleanup = asyncio.create_task(close_resources())
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    await cleanup
+                    raise
 
         class RequestDispatcher(MemoryAdaptiveDispatcher):
             async def _fetch_request(self, url):
@@ -387,8 +400,12 @@ def _response(result, url, profile):
         if not body:
             body = getattr(result, 'text', '') or ''
             content_type = 'text/plain'
-    return {'status_code': int(getattr(result,'status_code',None) or 200),
-            'final_url': str(getattr(result,'url',None) or url), 'body': str(body),
+    status = getattr(result, 'redirected_status_code', None)
+    if status is None:
+        status = getattr(result, 'status_code', None)
+    final_url = getattr(result, 'redirected_url', None) or getattr(result, 'url', None) or url
+    return {'status_code': int(status or 0),
+            'final_url': str(final_url), 'body': str(body),
             'content_type': content_type, 'transport':'crawl4ai', 'profile':profile}
 
 

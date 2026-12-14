@@ -66,6 +66,9 @@ def test_zero_budget_never_starts_transport(monkeypatch):
 
 def test_known_blocked_page_skips_native_parser_and_falls_back(monkeypatch):
     from backend.tools import web_tools as w
+    monkeypatch.setattr(w.socket, 'getaddrinfo', lambda *a, **kw: [
+        (w.socket.AF_INET, w.socket.SOCK_STREAM, 6, '', ('93.184.216.34', 443))
+    ])
     monkeypatch.setattr(w, '_get_fetch_config', lambda: {'fetch_transport':'curl','fetch_fallback_transport':'crawl4ai'})
     monkeypatch.setattr(w, '_fetch_with_curl_hedged', lambda **kw: {'status_code':403,'body':'blocked'})
     monkeypatch.setattr(w, '_fetch_with_crawl4ai', lambda **kw: {'status_code':200,'body':'good '*300,'content_type':'text/plain'})

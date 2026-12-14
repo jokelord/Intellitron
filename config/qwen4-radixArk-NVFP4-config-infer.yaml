@@ -78,8 +78,8 @@ sglang:
   compile_max_jobs: 4
   # Triton 自身的 JIT 并发线程数；与 MAX_JOBS 分别控制两条编译路径。
   triton_num_compile_threads: 4
-  # KV Cache 存储精度：Qwen4-NVFP4 官方配置不量化 KV cache，保持 null（auto）
-  kv_cache_dtype: null
+  # KV Cache 存储精度：Qwen4-NVFP4 官方配置不量化 KV cache，保持 null（auto）; bfloat16 试验性： 底层推理内核/调度器上的兼容稳定性 fix bug
+  kv_cache_dtype: bfloat16
   # ========== Qwen4 Hybrid GDN + QSA + PLE 配置 ==========
   # mamba 状态内存与完整 KV cache 内存比值（--mamba-full-memory-ratio）；
   # 留 null 让 SGLang 按 Qwen4 的 40 层（30 GDN + 10 QSA）架构自动计算（勿沿用 Qwen3.8-27B 的 3.9）

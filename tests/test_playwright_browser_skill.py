@@ -1,4 +1,5 @@
 from pathlib import Path
+from dataclasses import replace
 import fcntl
 import importlib.util
 import json
@@ -605,8 +606,10 @@ def _wait_until(predicate, timeout=5.0):
 
 
 @pytest.fixture
-def local_browser_daemon(tmp_path):
+def local_browser_daemon(tmp_path, monkeypatch):
     # Exercise the real CLI and daemon with an inert substitute for Chromium.
+    monkeypatch.delenv("AGENT_PLAYWRIGHT_PROFILE_DIR", raising=False)
+    monkeypatch.delenv("AGENT_PLAYWRIGHT_EXECUTABLE_PATH", raising=False)
     playwright = tmp_path / "playwright"
     playwright.mkdir()
     (playwright / "__init__.py").touch()
@@ -620,6 +623,11 @@ import time
 from types import SimpleNamespace
 
 root = Path(os.environ["BROWSER_TEST_STATE"])
+
+from builtins import TimeoutError
+
+def wait_for_event(*args, **kwargs):
+    raise TimeoutError
 
 class Page:
     def evaluate(self, expression):
@@ -640,7 +648,8 @@ class Page:
         return os.getpid()
 
 def sync_playwright():
-    context = SimpleNamespace(pages=[Page()], close=lambda: None)
+    context = SimpleNamespace(pages=[Page()], close=lambda: None, is_closed=lambda: False,
+                              wait_for_event=wait_for_event)
     driver = SimpleNamespace(
         chromium=SimpleNamespace(launch_persistent_context=lambda **kwargs: context),
         stop=lambda: None,
@@ -1116,6 +1125,174 @@ def test_browser_skill_state_is_derived_independently_per_session():
     assert skill._profile_path("session-a") != skill._profile_path("session-b")
     assert str(skill._socket_path("session-a")).startswith("/tmp/agent-browser/")
     assert str(skill._profile_path("session-a")).startswith("/tmp/agent-browser/")
+
+
+def test_agent_passes_only_pinned_profile_to_browser(tmp_path, monkeypatch):
+    from backend.tools import sys_ops
+
+    profile = tmp_path / "my profile"
+    profile.mkdir()
+    cap = replace(build_session_capability(get_config(), session_id="browser-test", mode="tool_calling"),
+                  playwright_profile_dir=str(profile))
+    seen = []
+    monkeypatch.setattr(sys_ops, "_run_shell_compat_process",
+                        lambda command, **kwargs: seen.append(kwargs["env"]) or "ok")
+    monkeypatch.setenv("AGENT_PLAYWRIGHT_PROFILE_DIR", "/tmp/other")
+    command = f"{LAUNCHER} --session-id {cap.session_id} snapshot"
+
+    def run(cmd, capability=cap):
+        return exec_command(cmd, session_id=capability.session_id, capability=capability)
+
+    assert run(command) == "ok"
+    assert seen[-1]["AGENT_PLAYWRIGHT_PROFILE_DIR"] == str(profile)
+    assert seen[-1]["AGENT_PLAYWRIGHT_EXECUTABLE_PATH"] == "/snap/bin/chromium"
+    assert run("printf ok") == "ok"
+    assert "AGENT_PLAYWRIGHT_PROFILE_DIR" not in seen[-1]
+    assert run(command, replace(cap, playwright_profile_dir=None)) == "ok"
+    assert not any(k.startswith("AGENT_PLAYWRIGHT_") for k in seen[-1])
+    for prefix in ("AGENT_PLAYWRIGHT_PROFILE_DIR=/tmp/other", "env AGENT_PLAYWRIGHT_EXECUTABLE_PATH=/tmp/other"):
+        assert "protected_environment_override" in run(f"{prefix} {command}")
+    assert "invalid_browser_skill_invocation" in run(f"env -i {command}")
+    assert "browser_disabled" in run(command, replace(cap, allow_browser=False))
+    assert len(seen) == 3
+
+
+def test_shared_profile_uses_matching_browser_and_respects_singleton(tmp_path, monkeypatch):
+    import playwright.sync_api
+
+    skill = _load_browser_skill_module()
+    profile = tmp_path / "profile"
+    profile.mkdir(mode=0o700)
+    (profile / "Local State").touch()
+    monkeypatch.setenv("AGENT_PLAYWRIGHT_PROFILE_DIR", str(profile))
+    monkeypatch.setenv("AGENT_PLAYWRIGHT_EXECUTABLE_PATH", "/snap/bin/chromium")
+    launches = []
+    context = SimpleNamespace(pages=[object()], close=lambda: None)
+    driver = SimpleNamespace(chromium=SimpleNamespace(
+        launch_persistent_context=lambda **kw: launches.append(kw) or context), stop=lambda: None)
+    monkeypatch.setattr(playwright.sync_api, "sync_playwright", lambda: SimpleNamespace(start=lambda: driver))
+    lock = profile / "SingletonLock"
+    lock.symlink_to("host-123")
+    with pytest.raises(skill.BrowserSkillError) as caught:
+        skill.BrowserRuntime("first")._ensure_context()
+    assert caught.value.code == "browser_profile_in_use"
+    assert lock.is_symlink() and not launches
+    lock.unlink()
+    for session in ("first", "second"):
+        runtime = skill.BrowserRuntime(session)
+        assert runtime._ensure_context() is context
+        with pytest.raises(skill.BrowserSkillError) as busy:
+            skill.BrowserRuntime("other")._ensure_context()
+        assert busy.value.code == "browser_profile_in_use"
+        runtime.close()
+    assert len(launches) == 2
+    for options in launches:
+        assert options["user_data_dir"] == str(profile)
+        assert options["executable_path"] == "/snap/bin/chromium"
+        assert "--password-store=basic" in options["ignore_default_args"]
+        assert options["chromium_sandbox"]
+
+
+def test_shared_profile_rejects_uninitialized_or_linked_directories(tmp_path, monkeypatch):
+    skill = _load_browser_skill_module()
+    profile = tmp_path / "existing"
+    profile.mkdir(mode=0o755)
+    original_mode = profile.stat().st_mode
+    monkeypatch.setenv("AGENT_PLAYWRIGHT_PROFILE_DIR", str(profile))
+    with pytest.raises(skill.BrowserSkillError) as invalid:
+        skill._prepare_profile("test")
+    assert invalid.value.code == "invalid_profile_dir"
+    assert profile.stat().st_mode == original_mode
+    assert not list(profile.iterdir())
+    (profile / "Local State").touch()
+    link = tmp_path / "link"
+    link.symlink_to(profile)
+    monkeypatch.setenv("AGENT_PLAYWRIGHT_PROFILE_DIR", str(link))
+    with pytest.raises(skill.BrowserSkillError, match="symlink"):
+        skill._prepare_profile("test")
+
+
+@pytest.mark.parametrize("command", ["cookie-list", "cookie-get session", "state-save file.json"])
+def test_shared_profile_does_not_export_credentials(command, monkeypatch, tmp_path):
+    skill = _load_browser_skill_module()
+    monkeypatch.setenv("AGENT_PLAYWRIGHT_PROFILE_DIR", str(tmp_path))
+    with pytest.raises(skill.BrowserSkillError) as denied:
+        skill.BrowserRuntime("test").execute(command)
+    assert denied.value.code == "browser_profile_export_disabled"
+
+
+def test_password_value_never_becomes_snapshot_label():
+    result = _run_snapshot_script(_load_browser_skill_module(), """
+        const field = new Element("pass", {
+            tag: "input", typeAttribute: "password", attrs: {value: "private-value"}
+        });
+        console.log(JSON.stringify(collect([field], snapshotOptions)));
+    """)
+    assert result["elements"][0]["type"] == "password"
+    assert "private-value" not in json.dumps(result)
+
+
+def test_daemon_switches_profile_before_accepting_next_action(local_browser_daemon):
+    browser = local_browser_daemon
+    session = browser.sessions[0]
+    original = browser.evaluate(session)
+    (browser.state / "shared").mkdir()
+    (browser.state / "shared" / "Local State").touch()
+    browser.env["AGENT_PLAYWRIGHT_PROFILE_DIR"] = str(browser.state / "shared")
+    shared = browser.evaluate(session)
+    assert shared != original
+    assert browser.evaluate(session) == shared
+    del browser.env["AGENT_PLAYWRIGHT_PROFILE_DIR"]
+    assert browser.evaluate(session) != shared
+
+
+def test_shared_profile_persists_site_data_after_close_all(tmp_path, monkeypatch):
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as driver:
+        if not Path(driver.chromium.executable_path).is_file():
+            pytest.skip("Playwright Chromium is not installed")
+    skill = _load_browser_skill_module()
+    monkeypatch.setenv("AGENT_PLAYWRIGHT_PROFILE_DIR", str(tmp_path))
+    monkeypatch.delenv("AGENT_PLAYWRIGHT_EXECUTABLE_PATH", raising=False)
+    (tmp_path / "Local State").write_text("{}")
+    for session in ("writer", "reader"):
+        runtime = skill.BrowserRuntime(session, headless=True)
+        try:
+            page = runtime.page
+            page.route("**/*", lambda route: route.fulfill(content_type="text/html", body="<html></html>"))
+            runtime.execute("open https://profile.test/")
+            observed = page.evaluate("""async write => {
+                const db = await new Promise((resolve, reject) => {
+                    const req = indexedDB.open("test", 1);
+                    req.onupgradeneeded = () => req.result.createObjectStore("items");
+                    req.onsuccess = () => resolve(req.result);
+                    req.onerror = reject;
+                });
+                const tx = db.transaction("items", write ? "readwrite" : "readonly");
+                const store = tx.objectStore("items");
+                if (write) {
+                    document.cookie = "fake=ok; Max-Age=600";
+                    localStorage.test = "ok";
+                    store.put("ok", 1);
+                }
+                const read = store.get(1);
+                await new Promise((resolve, reject) => {
+                    tx.oncomplete = resolve;
+                    tx.onabort = reject;
+                });
+                return [document.cookie, localStorage.test, read.result];
+            }""", session == "writer")
+            assert observed == ["fake=ok", "ok", "ok"]
+            if session == "reader":
+                runtime.release_closed_browser()
+                assert runtime.page is page
+                page.close()
+                runtime.release_closed_browser()
+                assert runtime._context is None
+                assert runtime._profile_fd is None
+        finally:
+            runtime.execute("close-all")
 
 
 def test_agent_exec_policy_allows_only_the_registered_skill_launcher():

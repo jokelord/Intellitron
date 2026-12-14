@@ -40,7 +40,6 @@ interface TransportMemoryOptions {
   isCurrent(): boolean;
 }
 export interface ChatConversationTransportOptions extends TransportMemoryOptions {
-  runtimeContext: string | null;
   setMessages: Dispatch<SetStateAction<Message[]>>;
   newlyCompactMarkedRef: {
     current: Set<string>;
@@ -84,7 +83,6 @@ export async function runChatConversationTransport(options: ChatConversationTran
     chatSessionId: turn.sessionId,
     maxContextLength: options.maxContextLength,
     systemPrompt: settings.systemPrompt,
-    runtimeContext: options.runtimeContext,
     currentUserContent: turn.userContent,
     preserveFullHistory: historyWindow.preserveFullHistory
   });

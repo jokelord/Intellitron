@@ -14,6 +14,7 @@ import uuid
 import re
 from copy import deepcopy
 from dataclasses import dataclass
+from datetime import datetime
 from itertools import takewhile
 from types import SimpleNamespace
 from typing import Any, AsyncGenerator, Dict, List, Optional, Union
@@ -23,6 +24,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, StrictBool, model_validator
 
 from ..config import get_config
+from ..turn_context import capture_receipt
 from backend.agent.canonical_messages import canonicalize_model_messages
 from ..llm_service import (
     LLMService,
@@ -501,6 +503,13 @@ def _ordinary_chat_history(request):
         and not (message.metadata or {}).get("compact_summary")]
 
 
+def _has_user_submission(messages):
+    if not messages or messages[-1].role != "user":
+        return False
+    metadata = getattr(messages[-1], "metadata", None) or {}
+    return not (metadata.get("compact_summary") or metadata.get("pre_compact"))
+
+
 def _validate_chat_history_anchor(request, record):
     if request.chat_history_start_ref is None:
         return
@@ -742,8 +751,8 @@ async def produce_chat_nonstream_session(
                 publisher.abandon_if_unaccepted()
             raise
         if memory_turn is not None:
-            memory_turn.admit_bootstrap()
             try:
+                memory_turn.admit_bootstrap()
                 messages = await memory_turn.prepare(service, messages, tools, max_tokens, enable_thinking)
             except ChatMemoryAborted:
                 outcome = "aborted"
@@ -854,6 +863,13 @@ async def create_chat_completion(request: ChatCompletionRequest, raw_request: Re
     Returns:
         ChatCompletionResponse 或 StreamingResponse（流式）
     """
+    return await _create_chat_completion(request, raw_request, capture_receipt())
+
+
+async def _create_chat_completion(
+    request: ChatCompletionRequest, raw_request: Request, received_at: datetime,
+):
+    has_submission = _has_user_submission(request.messages)
     debug.api(
         f"收到聊天请求: model={request.model}, messages_count={len(request.messages)}"
     )
@@ -930,8 +946,7 @@ async def create_chat_completion(request: ChatCompletionRequest, raw_request: Re
     clear_historical_memories = bool(
         request.enable_local_memory
         and can_retrieve_local_memory
-        and request.messages
-        and request.messages[-1].role == "user"
+        and has_submission
         and chat_content_text(raw_user_content).strip()
         and memory_service is not None
         and getattr(getattr(memory_service, "config", None), "enabled", True)
@@ -945,10 +960,12 @@ async def create_chat_completion(request: ChatCompletionRequest, raw_request: Re
         try:
             canonical_messages, bootstrap_updates = existing_chat.resolve_chat_bootstrap(
                 request.messages, request.chat_history_start_ref,
+                current_user_is_new=has_submission,
                 allow_image_omission=request.vision_automation is not None)
             retiring_bootstrap = existing_chat.bootstrap_retirements(canonical_messages)
             canonical_messages, history_updates, retiring = existing_chat.resolve_local_memory_history(
                 canonical_messages,
+                current_user_is_new=has_submission,
                 allow_image_omission=request.vision_automation is not None,
                 clear_historical_memories=clear_historical_memories,
             )
@@ -970,7 +987,7 @@ async def create_chat_completion(request: ChatCompletionRequest, raw_request: Re
         initial_bootstrap_updates = {request.chat_history_start_ref: deepcopy(request.messages[:-1])}
     memory_turn = ChatMemoryTurn(service=memory_service,
         enabled=request.enable_local_memory, request_id=req_id,
-        raw_content=raw_user_content,
+        raw_content=raw_user_content, received_at=received_at if has_submission else None,
         record=existing_chat, updates=history_updates, retiring=retiring,
         history_start_ref=request.chat_history_start_ref, bootstrap_updates=bootstrap_updates,
         initial_bootstrap_updates=initial_bootstrap_updates, retiring_bootstrap=retiring_bootstrap,
@@ -1142,6 +1159,7 @@ async def create_chat_completion(request: ChatCompletionRequest, raw_request: Re
     outcome = "error"
     try:
         async def _ordinary_sync():
+            memory_turn.admit_bootstrap()
             prepared = await memory_turn.prepare(service, final_messages, converted_tools, request.max_tokens, request.enable_thinking)
             return await service.chat_async(
                 messages=prepared,
@@ -1333,7 +1351,7 @@ def _prepare_chat_messages_for_llm(
     """
     prompts_cfg = get_config().agent_prompts.compaction
     if prompts_cfg is None:
-        return messages
+        return canonicalize_model_messages(original_chat_messages) if original_chat_messages is not None else messages
 
     if original_chat_messages is not None:
         try:
@@ -1409,7 +1427,11 @@ async def _generate_stream_response(
     response_id = f"chatcmpl-{uuid.uuid4().hex[:8]}"
     created = int(time.time())
     if memory_turn is not None:
-        memory_turn.admit_bootstrap()
+        try:
+            memory_turn.admit_bootstrap()
+        except ChatMemoryAborted:
+            yield _ChatStreamTerminal("aborted")
+            return
 
     # Apply the /compact filter as the DEFAULT view of the messages that
     # reach the LLM. This is defense-in-depth for the manual-/compact
@@ -1450,7 +1472,7 @@ async def _generate_stream_response(
                 # compact needs it, but the count is consistent either way.
                 current_user_message: Optional[Message] = None
                 compact_source_messages = prepared_messages
-                if prepared_messages and getattr(prepared_messages[-1], "role", None) == "user":
+                if prepared_messages and _has_user_submission(original_chat_messages):
                     current_user_message = prepared_messages[-1]
                     compact_source_messages = prepared_messages[:-1]
 
@@ -1487,7 +1509,8 @@ async def _generate_stream_response(
                         completed_event = None
                         memory_bootstrap_snapshot = (memory_turn.record.local_memory_bootstrap_snapshot()
                             if memory_turn is not None and memory_turn.record is not None else {})
-                        memory_compact_snapshot = (memory_turn.record.local_memory_source_snapshot()
+                        memory_compact_snapshot = (memory_turn.record.compact_source_snapshot(
+                            original_chat_messages[:-1] if current_user_message is not None else original_chat_messages)
                             if memory_turn is not None and memory_turn.record is not None else {})
 
                         def _is_chat_aborted() -> bool:
@@ -1774,6 +1797,7 @@ async def create_response(request: Request):
     ClawdBot 使用的端点，支持灵活的请求格式
     自动适配并转换为标准的 Chat Completions 格式
     """
+    received_at = capture_receipt()
     try:
         # 获取原始请求体
         raw_body = await request.json()
@@ -1807,7 +1831,7 @@ async def create_response(request: Request):
 
         # Use the exact Chat path so /responses cannot bypass image admission,
         # idempotency, acceptance ordering, or terminal cleanup.
-        return await create_chat_completion(chat_request, request)
+        return await _create_chat_completion(chat_request, request, received_at)
 
     except HTTPException:
         # 重新抛出 HTTP 异常

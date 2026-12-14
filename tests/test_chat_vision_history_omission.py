@@ -207,7 +207,9 @@ async def test_chat_hub_real_provider_receives_exact_final_vision_history():
     provider_messages = captured["messages"]
     assert [message.role for message in provider_messages] == ["user", "user"]
     assert provider_messages[0].content == placeholder
-    assert provider_messages[1].content == request.messages[1].content
+    assert provider_messages[1].content[:-1] == request.messages[1].content
+    assert provider_messages[1].content[-1]["type"] == "text"
+    assert provider_messages[1].content[-1]["text"].startswith("[Turn context]\n")
     assert [message.model_dump() for message in request.messages] == original_dump
     assert "event_sequence" not in json.dumps(
         [message.content for message in provider_messages]

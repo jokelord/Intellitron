@@ -106,7 +106,11 @@ def test_active_tool_prompts_explain_native_control_and_parameter_encoding():
         assert "true/false/null" in prompt
         assert "不放 Markdown 代码围栏" in prompt
         assert "不要自行生成结果" in prompt
-        assert "自然语言回答" in prompt
+        assert "最终回复" in prompt
+        if profile in {"manager_agent", "basic_agent"}:
+            assert prompt.count("final_answer") == 1
+        else:
+            assert "final_answer" not in prompt
 
 
 def _parse_web_ui(content=None):
@@ -421,25 +425,16 @@ class TestParseAgentPromptsConfig:
         assert cfg.agent_instructions == "basic instructions"
         assert cfg.toolcalling_agent == {"system_prompt": "basic system prompt"}
 
-
-class TestParseMiscConfig:
-    def test_parse_runtime_prompts_config_exposes_runtime_time_context_flag(self):
-        loader = ConfigLoader.__new__(ConfigLoader)
-        loader._data = {"runtime_prompts": {"enable_runtime_time_context": True}}
-        loader._agent_prompts_data = {}
-
-        cfg = loader._parse_runtime_prompts_config()
-
-        assert cfg.enable_runtime_time_context is True
-
-    def test_parse_misc_config_keeps_compatibility_with_runtime_prompts(self):
-        loader = ConfigLoader.__new__(ConfigLoader)
-        loader._data = {"runtime_prompts": {"enable_runtime_time_context": True}}
-        loader._agent_prompts_data = {}
-
-        cfg = loader._parse_misc_config()
-
-        assert cfg.enable_runtime_time_context is True
+    @pytest.mark.parametrize("invalid", [
+        None, [], {"receipt": "No timestamp"}, {"receipt": "{timestamp} {timestamp}"},
+        {"receipt": "{timestamp} {unknown}"}, {"reminder": "Call nothing"},
+        {"reminder": None}, {"reminder": "final_answer final_answer"},
+        {"reminder": "Call final_answer_backup."},
+    ])
+    def test_invalid_turn_context_is_rejected_at_load(self, invalid):
+        loader = self._make_loader_with_prompt_data({"turn_context": invalid})
+        with pytest.raises(ValueError, match="turn_context"):
+            loader._parse_agent_prompts_config()
 
     def test_parse_multi_agent_prompt_preserves_unknown_future_profile_for_getattr(self):
         loader = TestParseAgentPromptsConfig()._make_loader_with_prompt_data(
@@ -481,14 +476,14 @@ def test_real_config_files_use_multi_agent_prompt_layout():
     cfg = ConfigLoader().load(reload=True)
 
     assert cfg.agent.entry_agent_name in cfg.agent.enabled_agent_profiles
-    assert cfg.agent.entry_agent_name in cfg.agent.enabled_agent_profiles
     assert cfg.agent.enabled_agent_profiles == [
         "coordinator_1",
         "coordinator_2",
         "manager_agent",
         "basic_agent",
     ]
-    assert cfg.agent.manager_agent_max_parallel_children == 4
+    operation = yaml.safe_load((PROMPTS_PATH.parent / "config-agent-operation.yaml").read_text())
+    assert cfg.agent.manager_agent_max_parallel_children == operation["agent"]["manager_agent_max_parallel_children"]
     assert cfg.agent.manager_agent_child_event_buffer_limit == 5000
     assert cfg.agent.max_agent_switches_per_turn >= 0
     assert cfg.agent.coordinator_1_timeout_seconds == 20

@@ -18,6 +18,7 @@ from backend.asr.models import (
     RecordingEvent,
     RecordingState,
     UtteranceMetadata,
+    VadSpan,
 )
 from backend.asr.ring_buffer import PretriggerRingBuffer
 
@@ -41,6 +42,8 @@ class RecordingStateMachine:
         self.state = RecordingState.BUFFERING
         self.last_committed_sample_index = last_committed_sample_index
         self.end_no_voice_samples = 0
+        self._verified_end: int | None = None
+        self._silence_floor = 0
 
         self._ring = PretriggerRingBuffer(
             self._samples_for_ms(recording_config.pretrigger_buffer_ms)
@@ -73,6 +76,8 @@ class RecordingStateMachine:
         dbfs: float,
         vad_probability: float,
         vad_is_speech: bool,
+        *,
+        vad_spans: list[VadSpan] | None = None,
     ) -> list[RecordingEvent]:
         if self._terminal:
             return []
@@ -93,23 +98,42 @@ class RecordingStateMachine:
                 f"{self._next_sample_index}, got {frame.start_sample_index}"
             )
 
+        if vad_spans is None:
+            vad_spans = [VadSpan(
+                frame.start_sample_index, frame.end_sample_index,
+                vad_probability, vad_is_speech,
+            )]
+        for span in vad_spans:
+            if not 0 <= span.start_sample_index < span.end_sample_index <= frame.end_sample_index:
+                raise ValueError("invalid VAD sample range")
+            if not 0.0 <= span.probability <= 1.0:
+                raise ValueError("invalid VAD probability")
+        # A cached observation can be displayed, but cannot confirm new speech.
+        confirmation = next((s for s in vad_spans if s.is_speech), None)
+        vad_is_speech = confirmation is not None
+        if confirmation is not None:
+            vad_probability = confirmation.probability
+
+        was_recording = self.state is RecordingState.RECORDING
         events: list[RecordingEvent] = []
         if self.state is RecordingState.BUFFERING:
-            vad_trigger_active = (
-                vad_is_speech or vad_probability >= self._vad.threshold
-            )
-            trigger_active = (
-                dbfs >= self._trigger.start_threshold_dbfs
-                if self._trigger.enabled
-                else vad_trigger_active
-            )
-            if trigger_active:
-                self._trigger_samples += frame.samples.size
+            required = self._samples_for_ms(self._trigger.min_trigger_duration_ms)
+            if self._trigger.enabled:
+                if dbfs >= self._trigger.start_threshold_dbfs:
+                    self._trigger_samples += frame.samples.size
+                else:
+                    self._trigger_samples = 0
             else:
-                self._trigger_samples = 0
-            if self._trigger_samples >= self._samples_for_ms(
-                self._trigger.min_trigger_duration_ms
-            ):
+                for span in vad_spans:
+                    if span.is_speech or span.probability >= self._vad.threshold:
+                        self._trigger_samples += span.end_sample_index - span.start_sample_index
+                        if self._trigger_samples >= required:
+                            confirmation = span
+                            vad_probability = span.probability
+                            break
+                    else:
+                        self._trigger_samples = 0
+            if self._trigger_samples >= required:
                 snapshot = self._ring.snapshot(
                     min_start_index=self.last_committed_sample_index
                 )
@@ -128,9 +152,7 @@ class RecordingStateMachine:
                 body_samples = self._utterance_length - self._pretrigger_samples
                 if body_samples >= max_samples:
                     self._append_tail_from_frame(frame)
-                vad_confirmed = vad_is_speech or (
-                    not self._trigger.enabled and vad_trigger_active
-                )
+                vad_confirmed = vad_is_speech or not self._trigger.enabled
                 if not self._trigger.require_vad_confirmation or vad_confirmed:
                     self._silero_confirmed = vad_confirmed
                     events.append(self._transition(RecordingState.RECORDING))
@@ -192,21 +214,6 @@ class RecordingStateMachine:
             body_samples = self._utterance_length - self._pretrigger_samples
             if body_samples >= max_samples:
                 events.extend(self._begin_max_duration_finalizing(frame))
-            else:
-                # 结束判定只依赖 Silero VAD 人声概率，不使用绝对静音(SPL)判断：
-                # 嘈杂环境下 RMS 长期高于阈值也能正常收尾，避免无限录音。
-                no_voice = vad_probability < self._vad.threshold
-                if no_voice:
-                    self.end_no_voice_samples += frame.samples.size
-                else:
-                    self.end_no_voice_samples = 0
-                if self.end_no_voice_samples >= self._samples_for_ms(
-                    self._recording.end_no_voice_duration_ms
-                ):
-                    self._arm_no_voice_trim()
-                    events.append(self._transition(RecordingState.FINALIZING))
-                    if self._recording.posttrigger_tail_ms == 0:
-                        events.extend(self._finish(max_duration_reached=False))
 
         elif self.state is RecordingState.FINALIZING:
             tail_samples = self._samples_for_ms(
@@ -224,6 +231,30 @@ class RecordingStateMachine:
                         max_duration_reached=self._max_duration_reached
                     )
                 )
+
+        if self.state is RecordingState.RECORDING:
+            if not was_recording:
+                self._silence_floor = (
+                    confirmation.end_sample_index if confirmation else frame.end_sample_index
+                )
+            # Count only fresh, contiguous evidence after confirmation. One
+            # capture frame can contain both the start and several quiet blocks.
+            for span in vad_spans:
+                start = max(span.start_sample_index, self._silence_floor)
+                if span.end_sample_index <= start:
+                    continue
+                if self._verified_end != start or span.probability >= self._vad.threshold:
+                    self.end_no_voice_samples = 0
+                if span.probability < self._vad.threshold:
+                    self.end_no_voice_samples += span.end_sample_index - start
+                self._verified_end = span.end_sample_index
+            if self.end_no_voice_samples >= self._samples_for_ms(
+                self._recording.end_no_voice_duration_ms
+            ):
+                self._arm_no_voice_trim()
+                events.append(self._transition(RecordingState.FINALIZING))
+                if self._recording.posttrigger_tail_ms == 0:
+                    events.extend(self._finish(max_duration_reached=False))
 
         self._ring.append(frame)
         self._next_sample_index = frame.end_sample_index
@@ -265,6 +296,7 @@ class RecordingStateMachine:
         self._trim_keep_length = None
         self._trim_discard_samples = 0
         self.end_no_voice_samples = 0
+        self._verified_end = None
 
     def _append_utterance(
         self, frame: IndexedAudioFrame, *, max_new_samples: int | None = None
@@ -333,8 +365,10 @@ class RecordingStateMachine:
 
     def _arm_no_voice_trim(self) -> None:
         """Capture the verified-silent tail span to drop before ASR submission."""
+        assert self._verified_end is not None
+        verified_length = self._verified_end - self._utterance_start
         window_samples = min(
-            self.end_no_voice_samples, self._utterance_length
+            self.end_no_voice_samples, verified_length
         )
         pad_samples = min(
             self._samples_for_ms(self._recording.end_no_voice_trim_pad_ms),
@@ -342,7 +376,7 @@ class RecordingStateMachine:
         )
         self._trim_discard_samples = window_samples - pad_samples
         self._trim_keep_length = (
-            self._utterance_length - self._trim_discard_samples
+            verified_length - self._trim_discard_samples
             if self._trim_discard_samples > 0
             else None
         )
@@ -353,6 +387,7 @@ class RecordingStateMachine:
         if self._utterance_length < minimum_samples:
             return [self._reject("too_short")]
 
+        end_sample_index = self._utterance_start + self._utterance_length
         if (
             not max_duration_reached
             and self._trim_discard_samples > 0
@@ -360,6 +395,10 @@ class RecordingStateMachine:
         ):
             keep = self._trim_keep_length
             drop_end = keep + self._trim_discard_samples
+            # A retained live suffix or post-trigger tail still ends at its
+            # original source index, regardless of the shorter WAV length.
+            if drop_end == self._utterance_length:
+                end_sample_index = self._utterance_start + keep
             samples = np.concatenate(
                 (
                     self._utterance_buffer[:keep],
@@ -369,7 +408,6 @@ class RecordingStateMachine:
         else:
             samples = self._utterance_buffer[: self._utterance_length].copy()
 
-        end_sample_index = self._utterance_start + samples.size
         metadata = UtteranceMetadata(
             pretrigger_samples=self._pretrigger_samples,
             recorded_samples=samples.size - self._pretrigger_samples,

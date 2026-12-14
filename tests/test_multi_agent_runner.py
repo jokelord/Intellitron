@@ -2,7 +2,7 @@ import json
 import asyncio
 import pytest
 from copy import deepcopy
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 from smolagents.memory import ActionStep
 from smolagents.monitoring import Timing
@@ -77,46 +77,14 @@ def test_runner_config_preserves_prompt_compatibility_keys():
     assert runner.config.agent_prompts.vlm_instructions is None
 
 
-def test_runner_can_build_runtime_context_for_coordinator_2_and_basic_agent():
+def test_entry_and_rebuilt_agent_profiles_never_pin_runtime_time():
     runner = _make_runner()
-    assert runner._build_runtime_context_for_profile("coordinator_1") is None
-    assert runner._build_runtime_context_for_profile("coordinator_2") is not None
-    assert runner._build_runtime_context_for_profile("basic_agent") is not None
-
-
-def test_runner_builds_runtime_context_when_enabled_for_supported_profiles():
-    runner = _make_runner()
-    runner.config.runtime_prompts.enable_runtime_time_context = True
-
-    assert runner._build_runtime_context_for_profile("coordinator_1") is None
-    assert runner._build_runtime_context_for_profile("coordinator_2") is not None
-    assert runner._build_runtime_context_for_profile("basic_agent") is not None
-
-
-def test_real_config_enables_runtime_time_context_for_supported_profiles():
-    config = get_config()
-
-    assert config.runtime_prompts.enable_runtime_time_context is True
-
-
-def test_runtime_context_is_not_built_for_coordinator_2_when_disabled():
-    runner = _make_runner()
-    runner.config.runtime_prompts.enable_runtime_time_context = False
-
-    assert runner._build_runtime_context_for_profile("coordinator_2") is None
-    assert runner._build_runtime_context_for_profile("basic_agent") is None
-
-
-def test_runtime_context_is_pinned_per_session():
-    runner = _make_runner()
-    runner.config.runtime_prompts.enable_runtime_time_context = True
     session = runner.get_or_create_session(None)
-
-    first = runner._build_runtime_context_for_profile("coordinator_2", session=session)
-    second = runner._build_runtime_context_for_profile("coordinator_2", session=session)
-
-    assert first == second
-    assert session.runtime_context == first
+    assert not hasattr(session, "runtime_context")
+    for profile in runner.config.agent.enabled_agent_profiles:
+        agent = runner._build_profile_agent(profile, session=session)
+        assert "Current local time:" not in agent.system_prompt
+        assert agent.model._session is session
 
 
 def test_get_or_create_session_initializes_entry_profile_session_state():
@@ -130,7 +98,7 @@ def test_get_or_create_session_initializes_entry_profile_session_state():
 
     assert mock_build_profile.call_count == 1
     assert mock_build_profile.call_args.kwargs == {
-        "session": None, "runtime_context": None,
+        "session": None,
         "tool_snapshot": session.tool_configuration_snapshot,
     }
     assert session.tool_configuration_snapshot.mcp_disclosure_protocol == 'progressive_v1'
@@ -183,7 +151,6 @@ def test_prepare_session_for_new_turn_prefers_active_agent_memory_and_state():
     assert mock_build_profile.call_count == 1
     assert mock_build_profile.call_args.kwargs == {
         "session": session,
-        "runtime_context": None,
     }
     assert mock_build_profile.call_args.args == ("coordinator_1",)
     assert session.agent is rebuilt_entry_agent
@@ -265,7 +232,6 @@ def test_get_or_create_session_reuse_preserves_shared_history_semantics():
     assert mock_build_profile.call_count == 1
     assert mock_build_profile.call_args.kwargs == {
         "session": session,
-        "runtime_context": None,
     }
     assert mock_build_profile.call_args.args == ("coordinator_1",)
     assert reused.agent is rebuilt_entry_agent
@@ -572,7 +538,7 @@ def test_run_stream_with_basic_agent_entry_skips_coordinator_routing_and_dispatc
 
     payloads = [json.loads(event[6:]) for event in events]
     mock_route.assert_not_called()
-    mock_basic.assert_called_once_with(session, "hello", None, None)
+    mock_basic.assert_called_once_with(session, "hello", None, None, turn_stamp=ANY, memory_turn=None)
     assert payloads == [
         {"type": "session_start", "session_id": "basic-entry-stream-session"},
         {"type": "agent_step", "step_type": "thought", "content": "basic thought"},
@@ -618,7 +584,7 @@ def test_run_sync_with_basic_agent_entry_skips_coordinator_routing():
         "steps": [],
     }
     mock_route.assert_not_called()
-    mock_basic.assert_called_once_with(session, "hello", None, None)
+    mock_basic.assert_called_once_with(session, "hello", None, None, turn_stamp=ANY, memory_turn=None)
 
 
 def test_run_sync_invalid_coordinator_route_returns_stable_fallback_response():
@@ -1266,11 +1232,10 @@ def test_run_sync_switches_to_basic_agent_and_reuses_raw_user_task():
     assert mock_build.call_count == 1
     assert mock_build.call_args.kwargs == {
         "session": session,
-        "runtime_context": None,
     }
     assert mock_build.call_args.args == ("basic_agent",)
     mock_basic.assert_called_once_with(
-        session, "帮我搜索这张图的信息", decoded_images, None
+        session, "帮我搜索这张图的信息", decoded_images, None, turn_stamp=ANY, memory_turn=None
     )
     assert session.agent is basic_agent
     assert session.active_agent is basic_agent
@@ -1520,11 +1485,10 @@ def test_run_stream_shorthand_switch_routes_into_basic_stream_instead_of_returni
     assert mock_build.call_count == 1
     assert mock_build.call_args.kwargs == {
         "session": session,
-        "runtime_context": None,
     }
     assert mock_build.call_args.args == ("basic_agent",)
     mock_basic.assert_called_once_with(
-        session, "使用浏览器 打开 example.com", None, None
+        session, "使用浏览器 打开 example.com", None, None, turn_stamp=ANY, memory_turn=None
     )
 
 
@@ -2174,7 +2138,7 @@ def test_run_stream_coordinator_2_secondary_handoff_switches_to_basic_agent():
         yield 'data: {"type": "done", "session_id": "coord2-secondary-handoff-session"}\n\n'
 
     def _run_basic_stream_side_effect(
-        active_session, active_message, active_images, _enable_thinking=None
+        active_session, active_message, active_images, _enable_thinking=None, *, turn_stamp, memory_turn
     ):
         if active_session.current_agent_name == "coordinator_2":
             assert active_session.agent is coordinator_2_agent
@@ -2386,7 +2350,7 @@ def test_run_stream_coordinator_2_secondary_handoff_keeps_trailing_message_compl
         yield 'data: {"type": "done", "session_id": "coord2-secondary-handoff-trailing-event-session"}\n\n'
 
     def _run_basic_stream_side_effect(
-        active_session, active_message, active_images, _enable_thinking=None
+        active_session, active_message, active_images, _enable_thinking=None, *, turn_stamp, memory_turn
     ):
         if active_session.current_agent_name == "coordinator_2":
             return _coordinator_2_stream()
@@ -2492,7 +2456,7 @@ def test_run_stream_coordinator_2_secondary_handoff_emits_dispatch_before_messag
         yield 'data: {"type": "done", "session_id": "coord2-handoff-order-session"}\n\n'
 
     def _run_basic_stream_side_effect(
-        active_session, active_message, active_images, _enable_thinking=None
+        active_session, active_message, active_images, _enable_thinking=None, *, turn_stamp, memory_turn
     ):
         if active_session.current_agent_name == "coordinator_2":
             return _coordinator_2_stream()
@@ -2580,7 +2544,7 @@ def test_run_stream_coordinator_2_secondary_handoff_stops_when_trailing_event_is
         yield 'data: {"type": "done", "session_id": "coord2-secondary-handoff-trailing-abort-session"}\n\n'
 
     def _run_basic_stream_side_effect(
-        active_session, active_message, active_images, _enable_thinking=None
+        active_session, active_message, active_images, _enable_thinking=None, *, turn_stamp, memory_turn
     ):
         if active_session.current_agent_name == "coordinator_2":
             return _coordinator_2_stream()
@@ -3779,7 +3743,7 @@ def test_run_stream_coordinator_2_secondary_handoff_never_surfaces_switch_marker
         yield 'data: {"type": "done", "session_id": "coord2-handoff-no-content-json-session"}\n\n'
 
     def _run_basic_stream_side_effect(
-        active_session, active_message, active_images, _enable_thinking=None
+        active_session, active_message, active_images, _enable_thinking=None, *, turn_stamp, memory_turn
     ):
         if active_session.current_agent_name == "coordinator_2":
             return _coordinator_2_stream()
@@ -3851,7 +3815,7 @@ def test_run_stream_coordinator_2_secondary_handoff_ignores_lone_agent_switched_
         yield 'data: {"type": "done", "session_id": "coord2-no-fallback-handoff-session"}\n\n'
 
     def _run_basic_stream_side_effect(
-        active_session, active_message, active_images, _enable_thinking=None
+        active_session, active_message, active_images, _enable_thinking=None, *, turn_stamp, memory_turn
     ):
         if active_session.current_agent_name == "coordinator_2":
             return _coordinator_2_stream()
@@ -3940,7 +3904,7 @@ def test_run_stream_coordinator_2_secondary_handoff_buffers_dual_signal_agent_sw
         yield 'data: {"type": "done", "session_id": "coord2-secondary-handoff-buffer-switch-session"}\n\n'
 
     def _run_basic_stream_side_effect(
-        active_session, active_message, active_images, _enable_thinking=None
+        active_session, active_message, active_images, _enable_thinking=None, *, turn_stamp, memory_turn
     ):
         if active_session.current_agent_name == "coordinator_2":
             return _coordinator_2_stream()
@@ -4181,7 +4145,7 @@ def test_run_stream_rejects_coordinator_2_secondary_handoff_to_non_basic_agent()
         yield 'data: {"type": "done", "session_id": "coord2-invalid-secondary-handoff-session"}\n\n'
 
     def _run_basic_stream_side_effect(
-        active_session, active_message, active_images, _enable_thinking=None
+        active_session, active_message, active_images, _enable_thinking=None, *, turn_stamp, memory_turn
     ):
         assert active_session.current_agent_name == "coordinator_2"
         return _coordinator_2_stream()
@@ -4475,7 +4439,7 @@ def test_run_stream_passthrough_keeps_dispatch_stream_disabled():
         },
         {"type": "done", "session_id": "stream-passthrough-session"},
     ]
-    mock_basic.assert_called_once_with(session, "hello", None, None)
+    mock_basic.assert_called_once_with(session, "hello", None, None, turn_stamp=ANY, memory_turn=None)
 
 
 def _async_events(events):
@@ -4572,7 +4536,9 @@ async def test_coordinator_2_real_sync_secondary_handoff_runs_one_step_and_hands
         calls.append(kwargs)
         if len(calls) == 1:
             return GenerationResult(text="<<SWITCH_AGENT>> basic_agent")
-        return GenerationResult(text="Handled by basic_agent cleanly.")
+        return GenerationResult(
+            text='<<TOOL_CALL>>\n{\n  "name": "final_answer",\n  "arguments": {\n    "answer": "Handled by basic_agent cleanly."\n  }\n}\n<<END_TOOL_CALL>>'
+        )
 
     runner.llm_service.chat.side_effect = fake_chat
     runner.llm_service.get_stream_usage.return_value = None

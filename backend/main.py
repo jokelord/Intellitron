@@ -1182,9 +1182,6 @@ async def get_current_config():
         "platform": {
             "current": current_config.platform.current,
         },
-        "runtime_prompts": {
-            "enable_runtime_time_context": current_config.runtime_prompts.enable_runtime_time_context,
-        },
         "agent": {
             "enabled": current_config.agent.enabled,
             "mode": current_config.agent.agent_mode,

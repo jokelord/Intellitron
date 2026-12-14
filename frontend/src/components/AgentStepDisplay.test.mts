@@ -303,3 +303,30 @@ test('omitted or blank component_titles render no fallback title text', () => {
   assert.doesNotMatch(reasoningText, /展开推理过程|收起推理过程/);
   reasoningRenderer.unmount();
 });
+
+test('AgentStepDisplay stays expanded on turnComplete when no final answer exists and folds once final answer arrives', () => {
+  const baseProps = {
+    steps: [{ id: 'thought-last', step_type: 'thought', content: '正在停留在思考阶段等待指令' }],
+    webUIConfig: testWebUIConfig,
+    autoFoldOnTurnComplete: true,
+    defaultCollapsed: false,
+  };
+  const renderer = createRenderer(React.createElement(AgentStepDisplay, {
+    ...baseProps,
+    turnComplete: true,
+    hasFinalAnswer: false,
+  }));
+  const toggle = () => renderer.findOne((node: any) => node.type === 'button' && renderer.text(node).includes('思维链'));
+
+  assert.equal(toggle().props['aria-expanded'], true);
+  assert.equal(renderer.text(renderer.container).includes('正在停留在思考阶段等待指令'), true);
+
+  renderer.update(React.createElement(AgentStepDisplay, {
+    ...baseProps,
+    turnComplete: true,
+    hasFinalAnswer: true,
+  }));
+  assert.equal(toggle().props['aria-expanded'], false);
+  assert.equal(renderer.text(renderer.container).includes('正在停留在思考阶段等待指令'), false);
+  renderer.unmount();
+});

@@ -112,53 +112,22 @@ def test_generate_stream_split_control_opener_is_hidden_but_raw_content_is_retai
     )
 
 
-def test_generate_stream_merges_runtime_context_into_first_system_message():
-    mock_llm_service = _make_mock_llm_service()
-    model = LocalLLMModel(
-        llm_service=mock_llm_service,
-        model_id="test-model",
-        runtime_context="Current local time: Wednesday, 2026-05-27 20:09",
-    )
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("has_system", [True, False])
+def test_generation_never_injects_stale_runtime_time(stream, has_system):
+    service = _make_mock_llm_service()
+    model = LocalLLMModel(llm_service=service, model_id="test-model")
+    messages = [ChatMessage(role=MessageRole.USER, content="hello")]
+    if has_system:
+        messages.insert(0, ChatMessage(role=MessageRole.SYSTEM, content="Original prompt"))
 
-    messages = [
-        ChatMessage(role=MessageRole.SYSTEM, content="Base system prompt"),
-        ChatMessage(role=MessageRole.USER, content="hello"),
-    ]
-
-    for _ in model.generate_stream(messages):
-        pass
-
-    stream_call = mock_llm_service.chat.call_args_list[0]
-    injected_messages = stream_call.kwargs["messages"]
-
-    assert injected_messages[0].role == MessageRole.SYSTEM
-    assert "Base system prompt" in str(injected_messages[0].content)
-    assert "Current local time: Wednesday, 2026-05-27 20:09" in str(
-        injected_messages[0].content
-    )
-    assert sum(1 for message in injected_messages if message.role == MessageRole.SYSTEM) == 1
-
-
-def test_generate_stream_does_not_insert_runtime_context_before_system_prompt():
-    mock_llm_service = _make_mock_llm_service()
-    model = LocalLLMModel(
-        llm_service=mock_llm_service,
-        model_id="test-model",
-        runtime_context="Current local time: Wednesday, 2026-05-27 20:09",
-    )
-
-    messages = [
-        ChatMessage(role=MessageRole.USER, content="hello"),
-    ]
-
-    for _ in model.generate_stream(messages):
-        pass
-
-    stream_call = mock_llm_service.chat.call_args_list[0]
-    injected_messages = stream_call.kwargs["messages"]
-
-    assert injected_messages[0].role == MessageRole.SYSTEM
-    assert str(injected_messages[0].content) == "Current local time: Wednesday, 2026-05-27 20:09"
+    kwargs = {"runtime_context": "Current local time: Wednesday, 2026-05-27 20:09"}
+    if stream:
+        list(model.generate_stream(messages, **kwargs))
+    else:
+        model.generate(messages, **kwargs)
+    sent = service.chat.call_args_list[0].kwargs["messages"]
+    assert [(m.role, m.content) for m in sent] == [(m.role, m.content) for m in messages]
 
 
 def test_generate_stream_aborted_stops_without_fallback():

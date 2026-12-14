@@ -155,6 +155,7 @@ export function ConversationMessageList({
                       {(() => {
                         const agentSteps = message.agentSteps || [];
                         const isCycleMessage = message.bubbleKind === 'cycle';
+                        const hasFinalAnswerContent = typeof message.content === 'string' && message.content.trim().length > 0;
                         const afterBodySteps = agentSteps.filter((step) => step.display_slot !== 'before_body');
                         const defaultLeadingSteps = agentSteps.filter((step) => step.step_type !== 'dispatch' || step.display_slot === 'before_body');
                         const defaultTrailingSteps = agentSteps.filter((step) => step.step_type === 'dispatch' && step.display_slot === 'after_body');
@@ -196,6 +197,7 @@ export function ConversationMessageList({
                                 bubbleCharacterLimit={bubbleCharacterLimit}
                                 webUIConfig={webUIConfig}
                                 turnComplete={!message.isStreaming}
+                                hasFinalAnswer={hasFinalAnswerContent}
                                 autoFoldOnTurnComplete={foldThinkingAfterFinalAnswer}
                                 defaultCollapsed={isCycleMessage ? false : settings.agentMode && !settings.showReasoning}
                               />
@@ -221,6 +223,7 @@ export function ConversationMessageList({
                                 bubbleCharacterLimit={bubbleCharacterLimit}
                                 webUIConfig={webUIConfig}
                                 turnComplete={!message.isStreaming}
+                                hasFinalAnswer={hasFinalAnswerContent}
                                 autoFoldOnTurnComplete={foldThinkingAfterFinalAnswer}
                                 defaultCollapsed={isCycleMessage ? false : settings.agentMode && !settings.showReasoning}
                               />

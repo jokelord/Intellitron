@@ -74,7 +74,7 @@ test("text and vision pages own and persist the controlled immediate-send state"
     let current: any;
     const Probe = () => {
       const state = useConversationState();
-      const actions = useConversationCommands({state, pageMode, busy: false, cycleStatus: 'idle', send() {}, voiceController: {isVoiceMode: false}, buildRuntimeTimeContext: () => ''});
+      const actions = useConversationCommands({state, pageMode, busy: false, cycleStatus: 'idle', send() {}, voiceController: {isVoiceMode: false}});
       current = { state, actions }; return null;
     };
     const renderer = createRenderer(React.createElement(Probe));

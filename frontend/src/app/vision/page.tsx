@@ -20,7 +20,7 @@ import { useConversationVoice } from '@/lib/conversation/use-conversation-voice'
 import { useConversationCommands } from '@/lib/conversation/use-conversation-commands';
 import { clearConversation, confirmConversationSettings, finalizeConversationStop, stopOrdinaryConversation } from '@/lib/conversation/conversation-actions';
 import { hasVisionConversationCapability } from '@/lib/vision-automation/use-vision-conversation-adapter';
-import { useConversationSend, createConversationTurnMessages, type ConversationDraft } from '@/lib/conversation/use-conversation-send';
+import { useConversationSend, createConversationTurnMessages, waitForVoiceAdmission, type ConversationDraft } from '@/lib/conversation/use-conversation-send';
 import { rejectConversationToolAdmission } from '@/lib/conversation/conversation-tool-admission';
 import React, { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo, useReducer } from 'react';
 import { flushSync } from 'react-dom';
@@ -308,7 +308,7 @@ async function encodeAutomationFrame(
  * 对话消息接口（包含UI状态）
  */
 import {
-  Message, AgentRunState, ChatSettings, RuntimeContextConfig,
+  Message, AgentRunState, ChatSettings,
   DEFAULT_SETTINGS, generateId, buildAgentContextMessages, buildChatWireMessages,
   decideChatSettingsPersist, getManagerDispatchesAfterOrchestrationStep,
   mergeManagerChildAgentUpdateIntoMessages,
@@ -319,7 +319,7 @@ import {
 export default function VisionChat() {
   const conversationState = useConversationState();
   const {isManualCompacting, manualCompactRef} = conversationState;
-  const { messages, setMessages, input, setInput, isLoading, setIsLoading, stoppedMessageId, setStoppedMessageId, stoppedTrackedMessageIds, setStoppedTrackedMessageIds, showSettings, setShowSettings, settingsTab, setSettingsTab, pendingSettings, setPendingSettings, agentSessionId, setAgentSessionId, agentToolState, dispatchAgentToolState, agentToolCatalog, setAgentToolCatalog, agentToolNotice, setAgentToolNotice, unknownAgentToolNoticeShownRef, chatSessionId, setChatSessionId, recoveryCandidate, setRecoveryCandidate, attachedRecoverySessionId, setAttachedRecoverySessionId, recoveryError, setRecoveryError, stopError, setStopError, compactError, setCompactError, activeInteractionModeRef, currentRequestId, setCurrentRequestId, settings, setSettings, settingsRef, localMemoryRequestsRef, chatHistoryRequestsRef, connectionStatus, setConnectionStatus, modelName, setModelName, maxContextLength, setMaxContextLength, serverDefaults, setServerDefaults, runtimeContextConfig, setRuntimeContextConfig, webUIConfig, setWebUIConfig, yamlMessageTemplates, setYamlMessageTemplates, messageTemplates, setMessageTemplates, messageTemplateImmediateSend, setMessageTemplateImmediateSend, messageTemplateStorageError, setMessageTemplateStorageError, voiceConfig, setVoiceConfig, dictationMagicSendSettings, setDictationMagicSendSettings, showDictationMagicSendSettings, setShowDictationMagicSendSettings, inputMode, setInputMode, inputModeRef, selectedSkinId, setSelectedSkinId, pendingSkinId, setPendingSkinId, showInputActions, setShowInputActions, runtimeTimeContext, setRuntimeTimeContext, agentEntryAgentName, setAgentEntryAgentName, isLoadingRef, inputRef, abortControllerRef, recoveryCoordinatorRef, bookmarkTransactionsRef, liveChatAttachmentsRef, liveAgentAttachmentsRef, currentRequestIdRef, hasLoadedSettingsRef, pendingKeyboardVoiceReplayRef, releaseVoiceReplayRef, voiceModeTransitionRef, isHydratedRef, skippedInitialSettingsPersistRef, manuallyToggledReasoningIdsRef, stopWasClickedRef, activeAgentRunRef, messagesRef, lightboxSrc, setLightboxSrc, slashMenu, setSlashMenu, collapsedCompact, setCollapsedCompact, newlyCompactMarkedRef } = conversationState;
+  const { messages, setMessages, input, setInput, isLoading, setIsLoading, stoppedMessageId, setStoppedMessageId, stoppedTrackedMessageIds, setStoppedTrackedMessageIds, showSettings, setShowSettings, settingsTab, setSettingsTab, pendingSettings, setPendingSettings, agentSessionId, setAgentSessionId, agentToolState, dispatchAgentToolState, agentToolCatalog, setAgentToolCatalog, agentToolNotice, setAgentToolNotice, unknownAgentToolNoticeShownRef, chatSessionId, setChatSessionId, recoveryCandidate, setRecoveryCandidate, attachedRecoverySessionId, setAttachedRecoverySessionId, recoveryError, setRecoveryError, stopError, setStopError, compactError, setCompactError, activeInteractionModeRef, currentRequestId, setCurrentRequestId, settings, setSettings, settingsRef, localMemoryRequestsRef, chatHistoryRequestsRef, connectionStatus, setConnectionStatus, modelName, setModelName, maxContextLength, setMaxContextLength, serverDefaults, setServerDefaults, webUIConfig, setWebUIConfig, yamlMessageTemplates, setYamlMessageTemplates, messageTemplates, setMessageTemplates, messageTemplateImmediateSend, setMessageTemplateImmediateSend, messageTemplateStorageError, setMessageTemplateStorageError, voiceConfig, setVoiceConfig, dictationMagicSendSettings, setDictationMagicSendSettings, showDictationMagicSendSettings, setShowDictationMagicSendSettings, inputMode, setInputMode, inputModeRef, selectedSkinId, setSelectedSkinId, pendingSkinId, setPendingSkinId, showInputActions, setShowInputActions, agentEntryAgentName, setAgentEntryAgentName, isLoadingRef, inputRef, abortControllerRef, recoveryCoordinatorRef, bookmarkTransactionsRef, liveChatAttachmentsRef, liveAgentAttachmentsRef, currentRequestIdRef, hasLoadedSettingsRef, pendingKeyboardVoiceReplayRef, releaseVoiceReplayRef, voiceModeTransitionRef, isHydratedRef, skippedInitialSettingsPersistRef, manuallyToggledReasoningIdsRef, stopWasClickedRef, activeAgentRunRef, messagesRef, lightboxSrc, setLightboxSrc, slashMenu, setSlashMenu, collapsedCompact, setCollapsedCompact, newlyCompactMarkedRef } = conversationState;
 
   const [draftImages, setDraftImages] = useState<VisionDraftImage[]>([]);
   const images = useMemo(() => draftImages.map((image) => image.dataUrl), [draftImages]);
@@ -651,18 +651,6 @@ export default function VisionChat() {
     setMessages((prev: Message[]) => finalizeStreamingAssistantMessage(prev));
   }, []);
 
-  const buildRuntimeTimeContext = useCallback(() => {
-    return `Current local time: ${new Date().toLocaleString('en-US', {
-      weekday: 'long',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    })}`;
-  }, []);
-
   const trackedStoppedMessageIds = new Set(stoppedTrackedMessageIds);
 
 
@@ -749,9 +737,9 @@ export default function VisionChat() {
   /**
    * 发送消息
    */
-  const { messageQueue, setMessageQueue, enqueueIfBusy } = useConversationSend({
+  const { clearMessageQueue, enqueueIfBusy } = useConversationSend({
     state: conversationState, busy: conversationBusy, isBusyNow: isVisionRequestBusyNow,
-    sendQueued: draft => handleSend(draft.text, undefined, undefined, undefined, draft),
+    sendQueued: draft => handleSend(draft.text, draft.replay, undefined, undefined, draft),
     restoreImages: (dataUrls, draft) => {
       imagesRef.current = dataUrls;
       const attachments = draft && queuedDraftImages.current.get(draft);
@@ -765,6 +753,7 @@ export default function VisionChat() {
     automationInput?: VisionAutomationSubmitInput,
     magicSendSourceInput?: string,
     queuedDraft?: ConversationDraft,
+    acceptVoice?: () => void,
   ) => {
     if (manualCompactRef.current) return;
     if (!automationInput && !queuedDraft && pendingManualMediaRef.current > 0) return;
@@ -791,7 +780,8 @@ export default function VisionChat() {
     }
     if(!automationInput && visionAutomation.state.armed) {
       try {
-        const accepted = await visionAutomation.send(trimmedInput);
+        const accepted = await visionAutomation.send(trimmedInput, { replay, acceptVoice });
+        if (accepted) acceptVoice?.();
         if(magicSendSourceInput) {
           setInput((current) => clearAcceptedDictationMagicSendSource(
             accepted,
@@ -807,12 +797,16 @@ export default function VisionChat() {
 
     // If currently loading, queue the message for later with its attached images.
     if(!automationInput && enqueueIfBusy(trimmedInput, turnImages, (nextDraft) => {
+      if (replay) nextDraft.replay = replay;
       const attachments = queuedDraft ? queuedDraftImages.current.get(queuedDraft) : draftImages;
       if (attachments?.length === nextDraft.images.length
         && attachments.every((image, index) => image.dataUrl === nextDraft.images[index])) {
         queuedDraftImages.current.set(nextDraft, attachments);
       }
-    })) return;
+    })) {
+      acceptVoice?.();
+      return;
+    }
     // Generate a unique request ID for this chat request
     let requestId = automationInput?.requestId
       ?? `req_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
@@ -989,6 +983,7 @@ export default function VisionChat() {
         releaseVoiceReplayRef.current(pending.replay);
       }
       pendingKeyboardVoiceReplayRef.current = null;
+      acceptVoice?.();
     };
     if(pageMutation.commit === undefined) {
       pageMutation.commit = () => {
@@ -1007,14 +1002,6 @@ export default function VisionChat() {
       }
     };
     if(!acceptanceBound) applyPageMutation();
-
-    let effectiveRuntimeTimeContext: string | null = null;
-    if(runtimeContextConfig.enable_runtime_time_context) {
-      effectiveRuntimeTimeContext = runtimeTimeContext ?? buildRuntimeTimeContext();
-      if(!runtimeTimeContext) {
-        setRuntimeTimeContext(effectiveRuntimeTimeContext);
-      }
-    }
 
     let cleanupCommitted = false;
     let cleanupDiscarded = false;
@@ -1342,7 +1329,7 @@ turn: { pageMode: 'vision', requestId, controller, interactionMode: 'agent', ses
       } else {
         // ====== 普通聊天模式 ======
         await runChatConversationTransport({          
-turn: { pageMode: 'vision', requestId, controller, interactionMode: 'chat', sessionId: effectiveChatSessionId!, historyMessages: historyMessages, userContent: buildMultimodalContent(wireUserText, currentImages), agentText: wireUserText || '(图片已附加，请分析)', images: currentImages, visionAutomation: automationInput?.visionAutomation ?? cleanupStage?.visionAutomation, preserveFullHistory: Boolean(automationInput || cleanupStage), hasUserText: trimmedInput.trim().length > 0, userMessage, assistantMessage, agentRun }, settings, maxContextLength, localMemoryRequestsRef, chatHistoryRequestsRef, localMemoryEnabled: settingsRef.current.enableLocalMemory, runtimeContext: effectiveRuntimeTimeContext, setMessages, newlyCompactMarkedRef, isCurrent: () => Boolean(liveChatAttachment && liveChatAttachmentsRef.current.isCurrent(liveChatAttachment)), onDone: () => {
+turn: { pageMode: 'vision', requestId, controller, interactionMode: 'chat', sessionId: effectiveChatSessionId!, historyMessages: historyMessages, userContent: buildMultimodalContent(wireUserText, currentImages), agentText: wireUserText || '(图片已附加，请分析)', images: currentImages, visionAutomation: automationInput?.visionAutomation ?? cleanupStage?.visionAutomation, preserveFullHistory: Boolean(automationInput || cleanupStage), hasUserText: trimmedInput.trim().length > 0, userMessage, assistantMessage, agentRun }, settings, maxContextLength, localMemoryRequestsRef, chatHistoryRequestsRef, localMemoryEnabled: settingsRef.current.enableLocalMemory, setMessages, newlyCompactMarkedRef, isCurrent: () => Boolean(liveChatAttachment && liveChatAttachmentsRef.current.isCurrent(liveChatAttachment)), onDone: () => {
             localMemoryRequestsRef.current.delete(requestId);
             chatHistoryRequestsRef.current.delete(requestId);
             if(!liveChatAttachment
@@ -1435,9 +1422,6 @@ turn: { pageMode: 'vision', requestId, controller, interactionMode: 'chat', sess
     agentEntryAgentName,
     agentToolCatalog,
     agentToolState,
-    runtimeContextConfig.enable_runtime_time_context,
-    runtimeTimeContext,
-    buildRuntimeTimeContext,
     maxContextLength,
     buildMultimodalContent,
     agentSessionId,
@@ -1452,16 +1436,22 @@ turn: { pageMode: 'vision', requestId, controller, interactionMode: 'chat', sess
 
   useLayoutEffect(() => {
     handleSendRef.current = handleSend;
-    automationSubmitRef.current = (automationInput) => handleSend(undefined, undefined, automationInput);
+    automationSubmitRef.current = (automationInput) => handleSend(
+      undefined, automationInput.voice?.replay, automationInput, undefined, undefined, automationInput.voice?.acceptVoice,
+    );
   }, [handleSend]);
 
   const sendConversationInput = (text?: string, replay?: Message['voiceReplay'], source?: string) => handleSend(text, replay, undefined, source);
-  const { voiceController, dictationMagicSendPending, handleVoiceModeChange, insertDictationTextAtCursor } = useConversationVoice({ state: conversationState, send: sendConversationInput, busy: conversationBusy, pendingAcceptance: hasPendingAcceptance, cycleRunning: cycleStatus === 'running' });
+  const { voiceController, dictationMagicSendPending, handleVoiceModeChange, insertDictationTextAtCursor } = useConversationVoice({
+    state: conversationState, send: sendConversationInput, busy: conversationBusy, pendingAcceptance: hasPendingAcceptance,
+    cycleRunning: cycleStatus === 'running',
+    sendVoice: (text, replay, onAccepted) => waitForVoiceAdmission(accept => handleSend(text, replay, undefined, undefined, undefined, accept), onAccepted),
+  });
   const { handleMessageTemplatesChange, handleRestoreMessageTemplates, handleMessageTemplateImmediateSendChange, handleInsertMessageTemplate, handleSendMessageTemplate, filteredSlashCommands, disabledCommandMap, handleSelectSlashCommand, handleSubmit, handleKeyDown, onInputChange } = useConversationCommands({ state: conversationState, pageMode: 'vision', busy: conversationBusy,
     isBusyNow: () => isVisionRequestBusyNow() || pendingAcceptanceRequestRef.current !== null
       || compactBlockingSendPreparationsRef.current > 0 || cycleStartGuardRef.current.active
       || visionAutomation.controller.getState().phase === 'freezing',
-    cycleStatus, send: sendConversationInput, voiceController, buildRuntimeTimeContext });
+    cycleStatus, send: sendConversationInput, voiceController });
 
   // 听写：把最终转写插入输入框光标处（未聚焦则追加到末尾）
 
@@ -1624,7 +1614,7 @@ turn: { pageMode: 'vision', requestId, controller, interactionMode: 'chat', sess
   /**
    * 清空对话
    */
-  const handleClear = () => clearConversation({ pageMode: 'vision', state: conversationState, voice: voiceController, cancelPendingCycleStart: cancelCycleStart, resetDraft: () => { setMessageQueue([]); replaceDraftImages([]); }, detachSession: () => { const detached = agentSessionOwnershipRef.current.detach()?.sessionId ?? agentSessionIdRef.current; agentSessionIdRef.current = undefined; return detached; }, detachLocal: abortAutomationAndInvalidate, afterClear: () => { acceptanceMutationsRef.current.clear(); pendingAcceptanceRequestRef.current = null; setHasPendingAcceptance(false); }, });
+  const handleClear = () => clearConversation({ pageMode: 'vision', state: conversationState, voice: voiceController, cancelPendingCycleStart: cancelCycleStart, resetDraft: () => { clearMessageQueue(); replaceDraftImages([]); }, detachSession: () => { const detached = agentSessionOwnershipRef.current.detach()?.sessionId ?? agentSessionIdRef.current; agentSessionIdRef.current = undefined; return detached; }, detachLocal: abortAutomationAndInvalidate, afterClear: () => { acceptanceMutationsRef.current.clear(); pendingAcceptanceRequestRef.current = null; setHasPendingAcceptance(false); }, });
 
   /**
    * 停止当前聊天（普通模式）

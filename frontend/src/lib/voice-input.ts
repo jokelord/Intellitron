@@ -88,8 +88,9 @@ export interface VoiceInputOptions {
   resumeBlocked?: boolean;
   onFinalTranscript: (
     transcript: string,
-    replay?: VoiceReplayAudio,
-  ) => void | Promise<void>;
+    replay: VoiceReplayAudio | undefined,
+    onAccepted: () => void,
+  ) => boolean | void | Promise<boolean | void>;
   onError?: (error: VoiceError) => void;
 }
 
@@ -102,6 +103,7 @@ export interface VoiceInputController {
   deactivateVoice: () => Promise<string>;
   abortVoice: () => Promise<void>;
   pauseForResponse: () => void;
+  submitPendingTranscript: () => void;
   releaseReplay: (replay: VoiceReplayAudio) => void;
   inputGain: VoiceInputGainControl | null;
 }
@@ -177,6 +179,7 @@ interface VoiceResources {
   serverReady: boolean;
   resumeRequested: boolean;
   continuationPaused: boolean;
+  pendingSubmission: { replay?: VoiceReplayAudio; submitting: boolean } | null;
   reconnectPending: boolean;
   connectSocket: (() => void) | null;
   transportCleanup: Promise<void>;
@@ -566,6 +569,8 @@ export function disposeVoiceResources(
 ): Promise<void> {
   if (resources.cleanupPromise) return resources.cleanupPromise;
   resources.closing = true;
+  if (resources.pendingSubmission?.replay) resources.revokeReplay(resources.pendingSubmission.replay);
+  resources.pendingSubmission = null;
   if (resources.pendingReplay) {
     resources.revokeReplay(resources.pendingReplay);
     resources.pendingReplay = null;
@@ -749,8 +754,8 @@ export function useVoiceInput({
   }, [config]);
 
   const releaseReplay = useCallback((replay: VoiceReplayAudio) => {
+    if (!replayObjectUrlsRef.current.delete(replay.url)) return;
     URL.revokeObjectURL(replay.url);
-    replayObjectUrlsRef.current.delete(replay.url);
   }, []);
 
   const releaseCurrent = useCallback((
@@ -793,12 +798,14 @@ export function useVoiceInput({
     const generation = generationRef.current + 1;
     generationRef.current = generation;
     const cleanup = releaseCurrent(true);
-    await cleanup;
     if (mountedRef.current) dispatch({ type: "deactivate", generation });
+    await cleanup;
   }, [releaseCurrent]);
 
   const deactivateVoice = useCallback(async () => {
     const transcript = stateRef.current.pendingTranscript;
+    // A normal keyboard transition transfers the replay to the editable draft.
+    if (resourcesRef.current) resourcesRef.current.pendingSubmission = null;
     const generation = generationRef.current + 1;
     generationRef.current = generation;
     const cleanup = releaseCurrent(true);
@@ -815,12 +822,13 @@ export function useVoiceInput({
 
   const resumeRetainedCapture = useCallback((resources: VoiceResources) => {
     if (!mountedRef.current || !resumeEligibleRef.current || resources.closing || resourcesRef.current !== resources
-      || resources.generation !== generationRef.current || !resources.resumeRequested
+      || resources.generation !== generationRef.current || !resources.capturePaused || !resources.resumeRequested
       || !resources.serverReady || !resources.socketReady
       || resources.socket?.readyState !== WebSocket.OPEN) return;
     resources.capturePaused = false;
     resources.resumeRequested = false;
     resources.continuationPaused = false;
+    resources.pendingSubmission = null;
     resources.worklet?.port.postMessage({ type: "resume", epoch: resources.captureEpoch });
     dispatch({ type: "resume", generation: resources.generation, sessionId: resources.sessionId });
   }, []);
@@ -850,6 +858,7 @@ export function useVoiceInput({
     dispatch({ type: "pause_for_response", generation });
     const resources = resourcesRef.current;
     if (!resources || resources.closing) return;
+    resources.pendingSubmission = null;
     const discardUnfinishedUtterance = !resources.continuationPaused;
     pauseVoiceCapture(resources);
     resources.resumeRequested = false;
@@ -867,6 +876,44 @@ export function useVoiceInput({
       resources.transportCleanup = waitForVoiceAbortAcknowledgement(socket, resources.abortTimeoutSeconds);
     }
   }, []);
+
+  const submitTranscript = useCallback(async (
+    resources: VoiceResources, transcript: string, replay?: VoiceReplayAudio,
+  ) => {
+    const pending = resources.pendingSubmission;
+    if (!transcript.trim() || !pending || pending.submitting || resources.closing) return;
+    pending.submitting = true;
+    // Vision may resolve an ambiguous request via Retry Status well after
+    // this attempt returns. Only the original utterance may be consumed.
+    const ownsTranscript = () => resourcesRef.current === resources && !resources.closing
+      && resources.generation === generationRef.current && resources.pendingSubmission === pending;
+    const onAccepted = () => {
+      if (!ownsTranscript()) return;
+      resources.pendingSubmission = null;
+      dispatch({ type: "pause_for_response", generation: resources.generation });
+    };
+    try {
+      const result = callbacksRef.current.onFinalTranscript(transcript, replay, onAccepted);
+      const accepted = typeof result === "object" ? await result : result;
+      if (accepted !== false) onAccepted();
+    } catch {
+      if (ownsTranscript()) {
+        callbacksRef.current.onError?.({
+          code: "backend_error", message: "Could not send the transcript. Try again.", recoverable: true,
+        });
+      }
+    } finally {
+      pending.submitting = false;
+    }
+  }, []);
+
+  const submitPendingTranscript = useCallback(() => {
+    const resources = resourcesRef.current;
+    const current = stateRef.current;
+    if (resources && current.phase === "transcript_ready" && current.generation === resources.generation) {
+      void submitTranscript(resources, current.pendingTranscript.trim(), current.pendingReplay ?? undefined);
+    }
+  }, [submitTranscript]);
 
   const activateVoice = useCallback(async () => {
     if (!getAccessSnapshot().status?.authenticated || !config?.enabled || isLoading) return;
@@ -941,6 +988,7 @@ export function useVoiceInput({
         serverReady: false,
         resumeRequested: false,
         continuationPaused: false,
+        pendingSubmission: null,
         reconnectPending: false,
         connectSocket: null,
         transportCleanup: Promise.resolve(),
@@ -1182,20 +1230,20 @@ export function useVoiceInput({
               pauseVoiceCapture(resources);
               resources.serverReady = false;
               resources.continuationPaused = true;
+              resources.pendingSubmission = { replay, submitting: false };
               dispatch({ type: "transcript", generation, text: transcript, replay });
               if (config.autoSend && transcript.trim()) {
-                dispatch({ type: "pause_for_response", generation });
-                void Promise.resolve(
-                  callbacksRef.current.onFinalTranscript(transcript, replay),
-                );
+                void submitTranscript(resources, transcript, replay);
               }
               break;
             }
             case "utterance_error": {
               if (!resources.continuationPaused) {
-                resources.resumeRequested = true;
                 dispatch({ type: "utterance_error", generation });
-                resumeRetainedCapture(resources);
+                if (resources.capturePaused) {
+                  resources.resumeRequested = true;
+                  resumeRetainedCapture(resources);
+                }
               }
               if (shouldNotifyVoiceUtteranceError(event.code)) {
                 callbacksRef.current.onError?.({
@@ -1262,7 +1310,7 @@ export function useVoiceInput({
     } finally {
       finishActivationSetup();
     }
-  }, [abortVoice, config, isLoading, releaseCurrent, releaseReplay, reportFailure, resumeRetainedCapture]);
+  }, [abortVoice, config, isLoading, releaseCurrent, releaseReplay, reportFailure, resumeRetainedCapture, submitTranscript]);
 
   useEffect(() => subscribeAccess(() => {
     if (!getAccessSnapshot().status?.authenticated) void abortVoice();
@@ -1291,6 +1339,7 @@ export function useVoiceInput({
     deactivateVoice,
     abortVoice,
     pauseForResponse,
+    submitPendingTranscript,
     releaseReplay,
     inputGain: config && inputGainDbState !== null
       ? {

@@ -7,7 +7,7 @@
 子配置文件路由（由 config-overall.yaml 声明）：
   infer  → config-*-infer.yaml （模型基本信息 model 段 + 推理/KV Cache/SGLang/vLLM/容器）
   server → config-server.yaml  （服务端/前端地址）
-  misc   → config-misc.yaml    （compact/debug/platform/logging/runtime prompts）
+  misc   → config-misc.yaml    （compact/debug/platform/logging）
   agent_operation → config-agent-operation.yaml （agent/read_file/mcp/web_tools）
   vision → config-vision.yaml （vision_upload 手动上传图片 + camera 手动拍照 + 视觉自动化）
 
@@ -44,6 +44,7 @@ from backend.security.environment_builder import (
 from backend.security.skill_executables import resolve_skill_executables
 from backend.agent.tool_configuration import BUSINESS_TOOL_NAMES, SPECIAL_TOOL_NAMES
 from backend.computer_use.config import ComputerUseConfig
+from backend.turn_context import TurnContextTemplates
 from backend.retrieval.config import LocalMemoryConfig, load_local_memory_config
 
 if TYPE_CHECKING:
@@ -434,12 +435,6 @@ class LoggingConfig:
 
 
 @dataclass
-class RuntimePromptsConfig:
-    """运行时提示配置"""
-    enable_runtime_time_context: bool = False
-
-
-@dataclass
 class ContainerConfig:
     """TensorRT-LLM 容器配置"""
 
@@ -608,12 +603,45 @@ class ToolFeedbackOmissionConfig:
 
 
 @dataclass
+class AsyncToolExecutionConfig:
+    """Async two-phase background execution for long-timeout tool calls."""
+
+    enabled: bool = True
+    timeout_threshold_seconds: float = 120.0
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.enabled, bool):
+            raise ValueError("agent.async_tool_execution.enabled must be a boolean")
+        raw_threshold = self.timeout_threshold_seconds
+        if isinstance(raw_threshold, bool) or not isinstance(
+            raw_threshold, (int, float)
+        ):
+            raise ValueError(
+                "agent.async_tool_execution.timeout_threshold_seconds must be finite and positive"
+            )
+        try:
+            numeric_threshold = float(raw_threshold)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(
+                "agent.async_tool_execution.timeout_threshold_seconds must be finite and positive"
+            ) from None
+        if not math.isfinite(numeric_threshold) or numeric_threshold <= 0:
+            raise ValueError(
+                "agent.async_tool_execution.timeout_threshold_seconds must be finite and positive"
+            )
+        self.timeout_threshold_seconds = numeric_threshold
+
+
+@dataclass
 class AgentConfig:
     """Agent 工具调用配置"""
 
     enabled: Optional[bool] = None
     tool_feedback_omission: ToolFeedbackOmissionConfig = field(
         default_factory=ToolFeedbackOmissionConfig
+    )
+    async_tool_execution: AsyncToolExecutionConfig = field(
+        default_factory=AsyncToolExecutionConfig
     )
     agent_mode: str = "tool_calling"  # 仅支持 tool_calling；旧值 code 会兼容映射
     entry_agent_name: str = "manager_agent"
@@ -652,6 +680,7 @@ class AgentConfig:
         None  # [{"pattern": "...", "reason": "..."}]
     )
     playwright_profile_dir: Optional[str] = None
+    playwright_executable_path: Optional[str] = None
     search_whitelist_paths: List[str] = field(default_factory=list)
     file_operation_roots: Optional[List[str]] = None
     image_input_roots: Optional[List[str]] = None
@@ -712,6 +741,7 @@ class AgentPromptsConfig:
     compaction: Optional["CompactionPromptsConfig"] = None
     business_tool_protocol: str = ""
     mcp_gateway_instructions: str = DEFAULT_MCP_GATEWAY_INSTRUCTIONS
+    turn_context: TurnContextTemplates = field(default_factory=TurnContextTemplates)
     native_tool_protocol_prompt: str = ""
     legacy_prompt_compatibility: dict[str, object] = field(default_factory=dict, repr=False)
     business_tool_modules: dict[str, dict[str, object]] = field(default_factory=dict)
@@ -1062,7 +1092,6 @@ class AppConfig:
     debug: DebugConfig = field(default_factory=DebugConfig)
     platform: PlatformConfig = field(default_factory=PlatformConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)
-    runtime_prompts: RuntimePromptsConfig = field(default_factory=RuntimePromptsConfig)
     container: ContainerConfig = field(default_factory=ContainerConfig)
     agent: AgentConfig = field(default_factory=AgentConfig)
     agent_prompts: AgentPromptsConfig = field(default_factory=AgentPromptsConfig)
@@ -1274,7 +1303,6 @@ class ConfigLoader:
             debug=self._parse_debug_config(),
             platform=self._parse_platform_config(),
             logging=self._parse_logging_config(),
-            runtime_prompts=self._parse_runtime_prompts_config(),
             container=self._parse_container_config(),
             agent=self._parse_agent_config(),
             agent_prompts=self._parse_agent_prompts_config(),
@@ -1765,15 +1793,6 @@ class ConfigLoader:
             colorize=self._get_bool("logging", "colorize", True),
         )
 
-    def _parse_runtime_prompts_config(self) -> RuntimePromptsConfig:
-        """解析运行时提示配置"""
-        return RuntimePromptsConfig(
-            enable_runtime_time_context=self._get_bool(
-                "runtime_prompts", "enable_runtime_time_context", False
-            )
-            or False,
-        )
-
     def _parse_web_ui_config(self) -> WebUIConfig:
         """Parse web UI skin configuration."""
         web_ui_raw = self._data.get("webUI")
@@ -2006,10 +2025,6 @@ class ConfigLoader:
             inference_progress_bar=parsed_inference_progress_bar,
             message_templates=parsed_message_templates,
         )
-
-    def _parse_misc_config(self) -> RuntimePromptsConfig:
-        """兼容旧名称的运行时提示配置解析入口。"""
-        return self._parse_runtime_prompts_config()
 
     def _parse_container_config(self) -> ContainerConfig:
         """解析容器配置"""
@@ -2262,10 +2277,39 @@ class ConfigLoader:
             raise ValueError(
                 "agent.tool_feedback_omission.threshold_chars must be a positive integer"
             )
+        raw_async_tool_execution = self._get("agent", "async_tool_execution", {})
+        if not isinstance(raw_async_tool_execution, dict):
+            raise ValueError("agent.async_tool_execution must be a mapping")
+        async_tool_enabled = raw_async_tool_execution.get("enabled", True)
+        if not isinstance(async_tool_enabled, bool):
+            raise ValueError("agent.async_tool_execution.enabled must be a boolean")
+        raw_async_threshold = raw_async_tool_execution.get(
+            "timeout_threshold_seconds", 120.0
+        )
+        if isinstance(raw_async_threshold, bool) or not isinstance(
+            raw_async_threshold, (int, float)
+        ):
+            raise ValueError(
+                "agent.async_tool_execution.timeout_threshold_seconds must be finite and positive"
+            )
+        try:
+            async_threshold_seconds = float(raw_async_threshold)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(
+                "agent.async_tool_execution.timeout_threshold_seconds must be finite and positive"
+            ) from None
+        if not math.isfinite(async_threshold_seconds) or async_threshold_seconds <= 0:
+            raise ValueError(
+                "agent.async_tool_execution.timeout_threshold_seconds must be finite and positive"
+            )
         agent_config = AgentConfig(
             enabled=self._get_bool("agent", "enabled", True),
             tool_feedback_omission=ToolFeedbackOmissionConfig(
                 enabled=omission_enabled, threshold_chars=omission_threshold,
+            ),
+            async_tool_execution=AsyncToolExecutionConfig(
+                enabled=async_tool_enabled,
+                timeout_threshold_seconds=async_threshold_seconds,
             ),
             agent_mode=normalize_agent_mode(raw_agent_mode),
             entry_agent_name=self._get("agent", "entry_agent_name", "manager_agent")
@@ -2306,6 +2350,7 @@ class ConfigLoader:
                 "agent", "command_blacklist"
             ),  # [{"pattern": "...", "reason": "..."}]
             playwright_profile_dir=self._get("agent", "playwright_profile_dir"),
+            playwright_executable_path=self._get("agent", "playwright_executable_path"),
             search_whitelist_paths=self._get_str_list(
                 "agent",
                 "search_whitelist_paths",
@@ -2394,6 +2439,7 @@ class ConfigLoader:
             "compaction",
             "business_tool_protocol",
             "mcp_gateway_instructions",
+            "turn_context",
             "native_tool_protocol_prompt",
             "business_tool_modules",
             "tool_prompt_combinations",
@@ -2420,6 +2466,7 @@ class ConfigLoader:
             explorer_agent=data.get("explorer_agent") or {},
             auditor_agent=data.get("auditor_agent") or {},
             vlm_instructions=data.get("vlm_instructions"),
+            turn_context=TurnContextTemplates.load(data.get("turn_context", {})),
             native_tool_protocol_prompt=data.get("native_tool_protocol_prompt", ""),
             legacy_prompt_compatibility=json.loads(
                 (Path(__file__).resolve().parents[1] / "config/compatibility/legacy-agent-prompts.json").read_text(encoding="utf-8")

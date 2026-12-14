@@ -23,8 +23,13 @@ class Page(BaseHTTPRequestHandler):
             self.send_response(204)
             self.end_headers()
             return
+        if self.path == '/redirect':
+            self.send_response(302)
+            self.send_header('Location', '/missing')
+            self.end_headers()
+            return
         self.seen_cookies.append(self.headers.get('Cookie', ''))
-        self.send_response(200)
+        self.send_response(404 if self.path == '/missing' else 200)
         self.send_header('Content-Type', 'text/html; charset=utf-8')
         self.send_header('Set-Cookie', 'isolated=private; Path=/')
         self.end_headers()
@@ -39,6 +44,7 @@ def main():
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     cfg = dict(_get_fetch_config(), fetch_worker_processes=1,
+               allow_private_network_fetch=True, fetch_proxy=None,
                crawl4ai_wait_until='domcontentloaded')
     base = f'http://127.0.0.1:{server.server_port}'
     try:
@@ -47,9 +53,12 @@ def main():
                 base + '/' + str(n), 30, cfg), range(3)))
         results.append(_fetch_with_crawl4ai(base + '/next', 30, cfg))
         assert all('Browser smoke article' in result['body'] for result in results)
+        redirected = _fetch_with_crawl4ai(base + '/redirect', 30, cfg)
+        assert redirected['final_url'] == base + '/missing', redirected
+        assert redirected['status_code'] == 404, redirected
         # Ignore favicon/background requests: all pages have fresh contexts.
         assert all(not value for value in Page.seen_cookies), Page.seen_cookies
-        print('PASS: four real browser page results, parallel batch and next request, no cookie carryover')
+        print('PASS: real parallel browser batch, no cookie carryover, final URL and HTTP 404 after redirect')
     finally:
         shutdown_fetch_pool()
         server.shutdown()

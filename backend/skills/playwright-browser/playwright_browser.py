@@ -7,8 +7,8 @@ interpreter and keeps one headed persistent Playwright context per Agent
 session in a local daemon.  No npm package or global playwright-cli is used.
 
 The private daemon protocol negotiates caller cancellation on a Unix-domain
-socket and then sends one JSON command on that connection. Socket and profile
-paths are derived from a validated session-id hash.
+socket and then sends one JSON command on that connection. Sockets stay
+session-scoped even when the backend selects a shared Chromium profile.
 """
 
 from __future__ import annotations
@@ -34,9 +34,9 @@ from urllib.parse import urlparse
 
 _SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 _REF_RE = re.compile(r"^e[0-9]{1,4}$")
-# Keep state under one fixed, private temporary root.  The Agent command
-# policy intentionally cannot redirect this path through an environment
-# assignment or an extra launcher argument.
+# The backend supplies these protected values only to the trusted launcher.
+_PROFILE_ENV = "AGENT_PLAYWRIGHT_PROFILE_DIR"
+_EXECUTABLE_ENV = "AGENT_PLAYWRIGHT_EXECUTABLE_PATH"
 _STATE_ROOT = Path("/tmp/agent-browser")
 _SOCKET_ROOT = _STATE_ROOT / "sockets"
 _PROFILE_ROOT = _STATE_ROOT / "profiles"
@@ -164,7 +164,7 @@ _SNAPSHOT_EVALUATE_SCRIPT = r"""
 
             let label = element.getAttribute('aria-label')
                 || element.getAttribute('placeholder')
-                || element.getAttribute('value')
+                || (typeValue !== 'password' && element.getAttribute('value'))
                 || element.getAttribute('name');
             if (!label) {
                 try {
@@ -271,7 +271,47 @@ def _socket_path(session_id: str) -> Path:
 
 
 def _profile_path(session_id: str) -> Path:
+    """Only skill-owned, session-local directories may be cleaned up."""
     return _PROFILE_ROOT / _session_key(session_id)
+
+
+def _profile_key() -> str:
+    # Never reuse a daemon started with another profile or Chromium build.
+    settings = [os.environ.get(key) for key in (_PROFILE_ENV, _EXECUTABLE_ENV)]
+    return hashlib.sha256(json.dumps(settings).encode()).hexdigest()
+
+
+def _profile_busy() -> BrowserSkillError:
+    return BrowserSkillError(
+        "Chromium 用户数据目录已被占用。请完全退出 Chromium，或在占用它的 Agent 会话中执行 close-all。请勿删除锁文件。",
+        code="browser_profile_in_use",
+    )
+
+
+def _prepare_profile(session_id: str) -> Path:
+    _ensure_state_dirs()
+    if _PROFILE_ENV not in os.environ:
+        profile = _profile_path(session_id)
+        _ensure_private_dir(profile)
+        return profile
+    # Never chmod, initialize or repair the user's daily browser directory.
+    profile = Path(os.environ[_PROFILE_ENV])
+    _reject_symlink_components(profile)
+    if (
+        not profile.is_absolute()
+        or not profile.is_dir()
+        or profile.stat().st_uid != os.getuid()
+        or not (profile / "Local State").is_file()
+    ):
+        raise BrowserSkillError(
+            "请检查 playwright_profile_dir，必须指向当前用户已有的 Chromium 用户数据根目录（包含 Local State）。",
+            code="invalid_profile_dir",
+        )
+    # Chromium's lock is normally a dangling symlink. Chromium itself
+    # arbitrates any concurrent starts that race this early check.
+    if os.path.lexists(profile / "SingletonLock"):
+        raise _profile_busy()
+    return profile
 
 
 def _reject_symlink_components(path: Path) -> None:
@@ -350,6 +390,7 @@ class BrowserRuntime:
         self.headless = bool(headless)
         self._playwright = None
         self._context = None
+        self._profile_fd: int | None = None
         self._current_page_index = 0
 
     def _ensure_context(self):
@@ -362,27 +403,69 @@ class BrowserRuntime:
                 f".sglang Playwright import failed: {type(exc).__name__}: {exc}"
             ) from exc
 
-        profile = _profile_path(self.session_id)
-        _ensure_state_dirs()
-        _reject_symlink_components(profile)
-        _ensure_private_dir(profile)
-        _reject_symlink_components(profile)
+        profile = _prepare_profile(self.session_id)
+        launch_options = {}
+        if _PROFILE_ENV in os.environ:
+            # Headless shells may omit Chromium's own SingletonLock. Lock the
+            # directory inode across Agents without writing a lock into it.
+            fd = os.open(profile, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                os.close(fd)
+                if isinstance(exc, BlockingIOError):
+                    raise _profile_busy() from exc
+                raise
+            self._profile_fd = fd
+            if _EXECUTABLE_ENV not in os.environ:
+                launch_options["channel"] = "chromium"
+        if _EXECUTABLE_ENV in os.environ:
+            # Leave password storage selection to the desktop browser launcher.
+            launch_options.update(
+                executable_path=os.environ[_EXECUTABLE_ENV],
+                chromium_sandbox=True,
+                ignore_default_args=["--password-store=basic", "--use-mock-keychain"],
+            )
         try:
             self._playwright = sync_playwright().start()
             self._context = self._playwright.chromium.launch_persistent_context(
                 user_data_dir=str(profile),
                 headless=self.headless,
                 viewport={"width": 1440, "height": 1000},
+                **launch_options,
             )
+            if not self._context.pages:
+                self._context.new_page()
         except Exception as exc:
             self.close()
+            if "ProcessSingleton" in str(exc) or "SingletonLock" in str(exc):
+                raise _profile_busy() from exc
+            if "snap-confine" in str(exc):
+                raise BrowserSkillError(
+                    "Snap Chromium 启动受限，请检查后端运行环境能否正常启动 Snap。",
+                    code="browser_snap_launch_failed",
+                ) from exc
             raise BrowserSkillError(
                 f"无法启动 Playwright Chromium（检查图形会话或浏览器缓存）：{type(exc).__name__}: {exc}"
             ) from exc
-        if not self._context.pages:
-            self._context.new_page()
         self._current_page_index = min(self._current_page_index, len(self._context.pages) - 1)
         return self._context
+
+    def release_closed_browser(self) -> None:
+        """Pump close events while idle so quitting the GUI releases our flock."""
+        from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+        context = self._context
+        if context is None:
+            return
+        if not context.is_closed() and context.pages:
+            try:
+                context.wait_for_event("close", timeout=10)
+            except PlaywrightTimeoutError:
+                pass
+        # Full Chromium can keep the process alive with no windows left.
+        if context.is_closed() or not context.pages:
+            self.close()
 
     @property
     def pages(self):
@@ -403,11 +486,14 @@ class BrowserRuntime:
                 self._context.close()
         finally:
             self._context = None
-            if self._playwright is not None:
-                try:
+            try:
+                if self._playwright is not None:
                     self._playwright.stop()
-                finally:
-                    self._playwright = None
+            finally:
+                self._playwright = None
+                if self._profile_fd is not None:
+                    os.close(self._profile_fd)
+                    self._profile_fd = None
 
     def _tabs(self) -> str:
         pages = self.pages
@@ -681,6 +767,12 @@ class BrowserRuntime:
         action = argv[0]
         args = argv[1:]
 
+        if _PROFILE_ENV in os.environ and action in {"cookie-list", "cookie-get", "state-save"}:
+            raise BrowserSkillError(
+                "共享浏览器不导出登录凭据，请根据目标网页判断登录状态。",
+                code="browser_profile_export_disabled",
+            )
+
         if action in {"open", "goto"}:
             if len(args) != 1:
                 raise BrowserSkillError(f"{action} requires exactly one URL")
@@ -797,8 +889,11 @@ class BrowserRuntime:
             self._current_page_index = min(self._current_page_index, len(self.pages) - 1)
             return self.snapshot()
         if action == "close":
+            if len(self.pages) == 1:
+                self.close()
+                return "Browser tab closed.\nNo open tabs."
             self.page.close()
-            return "Browser tab closed.\n" + (self._tabs() if self._context and self.pages else "No open tabs.")
+            return "Browser tab closed.\n" + self._tabs()
         if action == "close-all":
             self.close()
             return "Browser context closed for this Agent session."
@@ -917,7 +1012,7 @@ def _handle_connection(
     if request is None:
         return False
     if supervised and request.get("command") == _PROTOCOL_COMMAND:
-        if not _send_response(conn, {"ok": True, "result": _PROTOCOL_RESPONSE}):
+        if not _send_response(conn, {"ok": True, "result": _PROTOCOL_RESPONSE, "profile": _profile_key()}):
             return False
         request = _read_message(conn, _MAX_REQUEST_BYTES)
         if request is None:
@@ -984,6 +1079,10 @@ def _run_daemon(session_id: str, *, headless: bool, supervised: bool = False) ->
     runtime = BrowserRuntime(session_id, headless=headless)
     try:
         while True:
+            if _PROFILE_ENV in os.environ and runtime._context is not None:
+                if not select.select([server], [], [], 1.0)[0]:
+                    runtime.release_closed_browser()
+                    continue
             conn, _ = server.accept()
             with conn:
                 try:
@@ -1002,12 +1101,11 @@ def _run_daemon(session_id: str, *, headless: bool, supervised: bool = False) ->
             if stop:
                 break
     finally:
-        runtime.close()
-        server.close()
         try:
-            path.unlink()
-        except FileNotFoundError:
-            pass
+            runtime.close()
+        finally:
+            server.close()
+            path.unlink(missing_ok=True)
     return 0
 
 
@@ -1075,8 +1173,8 @@ def _negotiate(conn: socket.socket) -> bool:
     conn.settimeout(_COMMAND_TIMEOUT_SECONDS)
     _send_request(conn, _PROTOCOL_COMMAND)
     response = _read_message(conn)
-    if response == {"ok": True, "result": _PROTOCOL_RESPONSE}:
-        return True
+    if response and response.get("ok") and response.get("result") == _PROTOCOL_RESPONSE:
+        return response.get("profile") == _profile_key()
     if response and response.get("error") == f"unsupported browser subcommand: {_PROTOCOL_COMMAND}":
         return False
     raise BrowserSkillError("browser skill daemon could not negotiate caller cancellation")
@@ -1183,7 +1281,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"virtual_env={os.environ.get('VIRTUAL_ENV', '<unset>')}")
             print(f"playwright={version} path={playwright.__file__}")
             with sync_playwright() as playwright_runtime:
-                chromium = Path(playwright_runtime.chromium.executable_path)
+                chromium = Path(os.environ.get(_EXECUTABLE_ENV, playwright_runtime.chromium.executable_path))
+                print("profile=" + ("shared" if _PROFILE_ENV in os.environ else "session"))
                 print(f"chromium={chromium} exists={chromium.is_file()}")
                 if not chromium.is_file():
                     return 78

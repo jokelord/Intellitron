@@ -23,7 +23,7 @@ try {
 } finally {Module._load = oldLoad;}
 
 type Mode = 'text'|'vision';
-export function routeHarness(t: TestContext, pageMode: Mode, agentMode: boolean, modelType: Mode = pageMode, options: {toolConfigurationVersion?: 2; malformedToolConfig?: boolean; mcpCache?: {managerAgentMcpServers?: unknown; basicAgentMcpServers?: unknown}; recoveredToolConfiguration?: unknown; toolRejection?: string; recover?: boolean; recoveryBookmarkMode?: 'chat'|'agent'; recoverLegacyBookmark?: boolean; recoverEndsWithManualCompact?: boolean; recoveryFailure?: '404'|'transient'; cycleEnabled?: boolean; cycleProgram?: {steps:any[];scheduledMessages:any[]}; missingRecoveryRequestId?: boolean; delayAcceptance?: boolean; abortAware?: boolean; stopPayloadError?: boolean; stopRejected?: boolean; agentIdleTimeoutSeconds?: number; anonymous?: boolean; allowlist?: boolean; allowlistReason?: 'local'|'ingress'|'bypass'|null; localAdmin?: boolean; statusDenied?: boolean; loginFailure?: boolean; statusFailure?: boolean; logoutFailure?: boolean; cycleStartUnauthorized?: boolean} = {}) {
+export function routeHarness(t: TestContext, pageMode: Mode, agentMode: boolean, modelType: Mode = pageMode, options: {voiceEnabled?: boolean; toolConfigurationVersion?: 2; malformedToolConfig?: boolean; mcpCache?: {managerAgentMcpServers?: unknown; basicAgentMcpServers?: unknown}; recoveredToolConfiguration?: unknown; toolRejection?: string; recover?: boolean; recoveryBookmarkMode?: 'chat'|'agent'; recoverLegacyBookmark?: boolean; recoverEndsWithManualCompact?: boolean; recoveryFailure?: '404'|'transient'; cycleEnabled?: boolean; cycleProgram?: {steps:any[];scheduledMessages:any[]}; missingRecoveryRequestId?: boolean; delayAcceptance?: boolean; abortAware?: boolean; stopPayloadError?: boolean; stopRejected?: boolean; agentIdleTimeoutSeconds?: number; anonymous?: boolean; allowlist?: boolean; allowlistReason?: 'local'|'ingress'|'bypass'|null; localAdmin?: boolean; statusDenied?: boolean; loginFailure?: boolean; statusFailure?: boolean; logoutFailure?: boolean; cycleStartUnauthorized?: boolean} = {}) {
   const storage = new Map<string,string>();
   const localStorage = {getItem: (key: string) => storage.get(key) ?? null, setItem: (key: string,value: string) => storage.set(key,value), removeItem: (key: string) => storage.delete(key)};
   // Literal cache keys exercise the existing presence-precedence contract.
@@ -52,12 +52,21 @@ export function routeHarness(t: TestContext, pageMode: Mode, agentMode: boolean,
   const accepted: any[] = [], statuses: string[] = [], navigation: string[] = [];
   let mediaCalls = 0;
   const config = {
-    ...(options.localAdmin ? {server:{port:9127}} : {}),
-    model:{model_name:'Route Qwen',model_type:modelType,max_context_length:4096},
+    ...(options.localAdmin || options.voiceEnabled ? {server:{port:9127}} : {}),
+    ...(options.voiceEnabled ? {asr: {
+      enabled: true, sample_rate_hz: 16000, capture_frame_ms: 20, max_buffered_frames: 250,
+      input_gain_db: 0, input_gain_min_db: -12, input_gain_max_db: 30, input_gain_step_db: 1,
+      clip_limit: .999, auto_send: true, streaming: false, websocket_path: '/v1/asr/stream',
+      require_secure_context: true, abort_timeout_seconds: .05,
+      dictation_magic_send: {commands: [], poll_interval_ms: 100},
+      browser_constraints: {echo_cancellation: false, noise_suppression: false, auto_gain_control: false},
+    }} : {}),
+    model:{model_name:'Route Qwen',model_type:modelType,max_context_length:32768},
     inference:{temperature:.6,top_p:.95,top_k:50,repetition_penalty:1,max_tokens:1024},
     agent:{enabled:agentMode,entry_agent_name:'coordinator_1',tool_configuration_schema_version:1,tool_catalog_revision:'route-tools',business_tool_catalog:[{name:'read_file',order:0}],default_profile_tools:{manager_agent:['read_file'],basic_agent:['read_file']}},
     cycle:{enabled:options.cycleEnabled ?? false,default_sequence:[],default_scheduled_messages:[]},
-    runtime_prompts:{enable_runtime_time_context:false},
+    // A stale server setting must never re-enable a browser clock.
+    runtime_prompts:{enable_runtime_time_context:true},
     frontend:{chat_stream_idle_timeout_seconds:30,agent_stream_idle_timeout_seconds:options.agentIdleTimeoutSeconds ?? 30,cycle_stream_idle_timeout_seconds:30},
     webUI:{components:{page_header:{display:true,text_title:'Text route',vision_title:'Vision route'},message_templates:{items:['Route template']}},skin:{id:'default'}},
     ...(modelType === 'vision' ? {vision:{enabled:true,max_image_size:10485760,supported_formats:'png,jpg',max_image_tokens:1000,camera_max_dimension:1024,capture_dimension:1280}} : {}),
@@ -84,6 +93,7 @@ export function routeHarness(t: TestContext, pageMode: Mode, agentMode: boolean,
   currentRouter = {prefetch:(path:string)=>navigation.push(`prefetch:${path}`),replace:(path:string)=>navigation.push(`replace:${path}`),push:(path:string)=>navigation.push(`push:${path}`)};
   const json = (value:unknown) => new Response(JSON.stringify(value),{status:200,headers:{'Content-Type':'application/json'}});
   const sessionSequences=new Map<string,number>();
+  const sessionTurns=new Map<string,number>();
   let requestCount = 0;
   let releaseAcceptance: (() => void) | undefined;
   let holdResponses = false;
@@ -102,11 +112,26 @@ export function routeHarness(t: TestContext, pageMode: Mode, agentMode: boolean,
   const emitRecovered=(payload:any)=>{if(options.missingRecoveryRequestId) delete payload.request_id;recoveryStream!.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({...payload,event_sequence:++recoverySequence})}\n\n`));};
   const responseFor = (body:any,agent:boolean,signal?:AbortSignal|null) => {
     const index = ++requestCount;
+    const turnIndex = (sessionTurns.get(body.session_id) ?? 0) + 1;
+    sessionTurns.set(body.session_id, turnIndex);
     const sequenceBase=sessionSequences.get(body.session_id)??0;
     const requestAccepted = {event_sequence:1,type:'request_accepted',request_id:body.request_id,session_id:body.session_id,status:'accepted',...(agent&&body.tool_configuration?{tool_configuration:{...body.tool_configuration,locked:true,fingerprint:'route-fingerprint',...(body.tool_configuration.schema_version===2?{mcp_catalog_revisions:Object.fromEntries([...body.tool_configuration.manager_agent_mcp_servers,...body.tool_configuration.basic_agent_mcp_servers].map((name:string)=>[name,'rea-r1']))}:{})}}:{})};
     accepted.push(requestAccepted);
     const answer = `Visible answer ${index}`;
-    const payloads = agent ? [requestAccepted,{event_sequence:2,type:'timeline_event',event:{kind:'turn_started',session_id:body.session_id,turn_index:index,user_content:body.message,images:[],mode:'tool_calling'}},{event_sequence:3,type:'content',content:answer},{event_sequence:4,type:'done',session_id:body.session_id}] : [requestAccepted,{event_sequence:2,type:'timeline_event',event:{kind:'message_delta',source:'chat',display:'chat_bubble',text:answer,partial:true}},{event_sequence:3,type:'done',session_id:body.session_id}];
+    const userContent = agent ? body.message : body.messages.at(-1).content;
+    const payloads = [
+      requestAccepted,
+      {event_sequence:2,type:'timeline_event',event:{
+        kind:'turn_started',session_id:body.session_id,turn_index:turnIndex,images:[],
+        user_content:typeof userContent === 'string' ? userContent : userContent.filter((part:any)=>part.type==='text').map((part:any)=>part.text).join(''),
+        mode:agent?'tool_calling':'chat',
+        ...(!agent && {message_id:`chat:${body.session_id}:${turnIndex}:assistant`,
+          history_start_ref:body.chat_history_start_ref ?? `chat:${body.session_id}:${turnIndex}:user`}),
+      }},
+      agent ? {event_sequence:3,type:'content',content:answer}
+        : {event_sequence:3,type:'timeline_event',event:{kind:'message_delta',source:'chat',display:'chat_bubble',text:answer,partial:true}},
+      {event_sequence:4,type:'done',session_id:body.session_id},
+    ];
     for(const payload of payloads)payload.event_sequence+=sequenceBase;
     sessionSequences.set(body.session_id,sequenceBase+payloads.length);
     return new Response(new ReadableStream({start(controller){
@@ -139,6 +164,7 @@ export function routeHarness(t: TestContext, pageMode: Mode, agentMode: boolean,
       recoverySequence=0;
       return new Response(new ReadableStream({start(controller){
         recoveryStream=controller;
+        sessionTurns.set(recoveredSessionId, options.recoverEndsWithManualCompact ? 1 : 2);
         if (options.recoverEndsWithManualCompact) {
           if (!options.missingRecoveryRequestId) emitRecovered({type:'request_accepted',request_id:'recovered-completed-request',session_id:recoveredSessionId,status:'accepted'});
           emitRecovered({type: 'timeline_event', event: {

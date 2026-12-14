@@ -181,6 +181,7 @@ async def test_auto_compact_rebuilds_with_only_envelope_and_current_user(
     assert final[1]["role"] == "user", (
         f"second message should be the current user query, got role={final[1]['role']!r}"
     )
-    assert final[1]["content"] == "current user query (the trigger)", (
+    assert "[Turn context]" not in final[0]["content"]
+    assert final[1]["content"].startswith("current user query (the trigger)\n\n[Turn context]\n"), (
         f"second message should be the trigger, got: {final[1]['content']!r}"
     )

@@ -96,7 +96,14 @@ def test_production_request_contains_native_prompt_and_exact_api_schema(profile)
     assert 'Qwen 原生工具调用协议' in text
     assert body['extra_body']['chat_template_kwargs']['raw_request_tools'] == body['tools']
     names = [s['function']['name'] for s in body['tools']]
-    assert 'final_answer' not in names
+    if profile in ('manager_agent', 'basic_agent'):
+        assert 'final_answer' in names
+        final_schema = next(t['function'] for t in body['tools'] if t['function']['name'] == 'final_answer')
+        assert final_schema['parameters']['properties']['answer']['type'] == 'string'
+        assert final_schema['parameters']['required'] == ['answer']
+        assert final_schema['parameters']['additionalProperties'] is False
+    else:
+        assert 'final_answer' not in names
     if profile == 'manager_agent':
         dispatch = next(t['function'] for t in body['tools'] if t['function']['name'] == 'dispatching_parallel_agent')
         assert set(dispatch['parameters']['properties']) == {'child_id', 'task'}
@@ -212,7 +219,7 @@ def test_session_wrapper_omitted_search_arguments_use_real_defaults_offline(monk
     from backend.agent.agent_runner import _make_session_aware_wrapper
     from backend.tools import web_tools
     observed = []
-    def offline_search(query, timeout, config, *, max_results):
+    def offline_search(query, timeout, config, *, max_results, check_abort=None):
         observed.append((query, timeout, max_results))
         return [{'title': str(i), 'url': 'https://example.test/' + str(i), 'description': ''}
                 for i in range(max_results or 1)]

@@ -1,8 +1,7 @@
 """Ordinary Chat session metadata registered in the shared Session Hub runtime.
 
-The store keeps raw initialization prefixes and provider-accepted local-memory
-user tails separately from Chat turn/display metadata. Only these explicitly
-owned model snapshots construct input; the display journal remains transport-only.
+The store keeps admitted user receipts, raw initialization prefixes and
+provider-accepted local memory separately from the display journal.
 """
 
 from __future__ import annotations
@@ -13,10 +12,12 @@ import time
 import uuid
 import re
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Optional
 
 from backend.agent.session_hub import AgentSessionHub
+from backend.turn_context import ReceiptClock, render_turn_context
+from backend.vision.contracts import fingerprint_request_payload
 from backend.session_hub_runtime import (
     SessionHubEntry,
     SessionHubRuntime,
@@ -49,6 +50,44 @@ def append_chat_memory_suffix(content: Any, suffix: str) -> Any:
             return result
     result.append({"type": "text", "text": suffix})
     return result
+
+
+def model_user_content(content: Any, memory_suffix: str, turn_block: str) -> Any:
+    """Render current and historical user messages in exactly the same order."""
+    result = append_chat_memory_suffix(content, memory_suffix)
+    if not turn_block:
+        return result
+    if isinstance(result, str):
+        return f"{result}\n\n{turn_block}" if result else turn_block
+    result.append({"type": "text", "text": turn_block})
+    return result
+
+
+def _history_identity(content: Any) -> Any:
+    """Keep the original part order for omission validation without pinning image data."""
+    if isinstance(content, str):
+        return content
+    return [
+        {"type": part["type"], "digest": fingerprint_request_payload(part)}
+        if part.get("type") in {"image", "image_url"} else deepcopy(part)
+        for part in content
+    ]
+
+
+def _replay_content(identity: Any, content: Any) -> Any:
+    """Undo the empty text part added by Chat Hub recovery for image-only turns."""
+    if (isinstance(identity, list) and isinstance(content, list) and identity
+            and all(part.get("type") in {"image", "image_url"} or _placeholder_count(part) is not None
+                    for part in identity)):
+        return [part for part in content if part != {"type": "text", "text": ""}]
+    return content
+
+
+@dataclass(frozen=True, slots=True)
+class _UserTurn:
+    identity: Any
+    turn_block: str
+    memory_suffix: str = ""
 
 
 def _placeholder_count(part):
@@ -132,15 +171,26 @@ class ChatSessionRecord:
     deletion_turn_index: int | None = field(default=None, repr=False)
     turn_index: int = 0
     deletion_started: bool = False
-    # Canonical accepted model tails only; the Hub/display journal never feeds
-    # this map. Session-qualified references disambiguate repeated user text.
-    _local_memory_turns: dict[int, tuple[Any, str]] = field(default_factory=dict, repr=False)
+    _receipt_clock: ReceiptClock = field(default_factory=ReceiptClock, repr=False)
+    _user_turns: dict[int, _UserTurn] = field(default_factory=dict, repr=False)
     _retired_memory_turns: set[int] = field(default_factory=set, repr=False)
     _local_memory_compactions: dict[str, tuple[str, frozenset[int], frozenset[str]]] = field(default_factory=dict, repr=False)
 
     _chat_bootstrap_prefixes: dict[str, list[Any]] = field(default_factory=dict, repr=False)
     _retired_chat_bootstrap_refs: set[str] = field(default_factory=set, repr=False)
     _active_memory_bootstrap_refs: set[str] = field(default_factory=set, repr=False)
+
+    def admit_user_receipt(self, *, request_id, turn_index, raw_content, received_at, prompts):
+        """A retained user turn keeps its timestamp even after Stop during retrieval."""
+        with self._asset_lock:
+            if self.request_id != request_id or self.turn_index != turn_index or self.deletion_started:
+                return None
+            if turn_index not in self._user_turns:
+                stamp = self._receipt_clock.register(received_at)
+                self._user_turns[turn_index] = _UserTurn(
+                    _history_identity(raw_content), render_turn_context(prompts, stamp, remind=False)
+                )
+            return self._user_turns[turn_index].turn_block
 
     def admit_chat_bootstrap(self, *, request_id, turn_index, prefixes):
         # Raw initialization state follows the visible admitted logical request.
@@ -239,7 +289,7 @@ class ChatSessionRecord:
         updates = {}
         seen = set()
         with self._asset_lock:
-            snapshots = deepcopy(self._local_memory_turns)
+            snapshots = dict(self._user_turns)
             retired = set(self._retired_memory_turns)
             boundaries = dict(self._local_memory_compactions)
         retiring = set()
@@ -249,6 +299,7 @@ class ChatSessionRecord:
             if boundary is not None and message.content == boundary[0]:
                 retiring.update(boundary[1])
         clear_turn = bool(clear_historical_memories and current_user_is_new)
+        required = {turn for turn, source in snapshots.items() if source.memory_suffix}
         for index, message in enumerate(resolved):
             if getattr(message, "role", None) != "user" or (current_user_is_new and index == len(resolved) - 1):
                 continue
@@ -258,47 +309,48 @@ class ChatSessionRecord:
             ref = metadata.get("chat_turn_ref")
             content = message.content
             if ref is None:
-                if any(content == raw for raw, _suffix in snapshots.values()):
-                    raise ValueError("chat_canonical_history_ref_required")
+                if required:
+                    identity = _history_identity(content)
+                    if any(snapshots[turn].identity == identity for turn in required):
+                        raise ValueError("chat_canonical_history_ref_required")
                 continue
             match = re.fullmatch(r"chat:(.*):([1-9]\d*):user", ref) if isinstance(ref, str) else None
             if match is None or match.group(1) != self.session_id:
-                if not snapshots:
-                    continue
                 raise ValueError("foreign_chat_turn_ref")
             turn = int(match.group(2))
             if turn in seen:
                 raise ValueError("duplicate_chat_turn_ref")
             seen.add(turn)
-            if turn in retired:
+            if turn in retired or turn in retiring:
                 raise ValueError("retired_chat_turn_ref")
             if turn not in snapshots:
+                if turn > self.turn_index:
+                    raise ValueError("unknown_chat_turn_ref")
                 continue
-            raw, suffix = snapshots[turn]
-            if content != raw:
-                if content == append_chat_memory_suffix(raw, suffix):
-                    if clear_turn:
-                        message.content = deepcopy(raw)
-                        updates[turn] = None
-                    continue
-                projected = _image_omission_projection(raw, content, allow_image_omission)
+            source = snapshots[turn]
+            content = _replay_content(source.identity, content)
+            if _history_identity(content) != source.identity:
+                projected = _image_omission_projection(source.identity, content, allow_image_omission)
                 if projected is None:
                     raise ValueError("chat_canonical_history_mismatch")
                 content = projected
-                if not clear_turn:
-                    updates[turn] = (deepcopy(content), suffix)
-            if clear_turn:
-                message.content = content
-                updates[turn] = None
-            else:
-                message.content = append_chat_memory_suffix(content, suffix)
-        if set(snapshots) - seen - retiring:
+                source = replace(source, identity=_history_identity(content))
+            if clear_turn and source.memory_suffix:
+                source = replace(source, memory_suffix="")
+            if source != snapshots[turn]:
+                updates[turn] = source
+            message.content = model_user_content(content, source.memory_suffix, source.turn_block)
+        # A receipt alone never requires a wider window than the caller submitted.
+        if required - seen - retiring:
             raise ValueError("chat_canonical_history_ref_required")
         return resolved, updates, frozenset(retiring)
 
-    def commit_local_memory_turn(self, *, request_id, turn_index, raw_content, suffix, updates, retiring=frozenset(), bootstrap_updates=None, retiring_bootstrap=frozenset(), memory_bootstrap_anchor=None):
+    def commit_local_memory_turn(
+        self, *, request_id, turn_index, suffix, updates, retiring=frozenset(),
+        bootstrap_updates=None, retiring_bootstrap=frozenset(), memory_bootstrap_anchor=None,
+    ):
         with self._asset_lock:
-            if self.request_id != request_id or self.turn_index != turn_index:
+            if self.request_id != request_id or self.turn_index != turn_index or self.deletion_started:
                 return False
             self._active_memory_bootstrap_refs.difference_update(retiring_bootstrap)
             self._retired_chat_bootstrap_refs.update(retiring_bootstrap)
@@ -311,16 +363,14 @@ class ChatSessionRecord:
                 self._active_memory_bootstrap_refs.add(memory_bootstrap_anchor)
             self._retired_memory_turns.update(retiring)
             for turn in retiring:
-                self._local_memory_turns.pop(turn, None)
+                self._user_turns.pop(turn, None)
             cleared_count = 0
             for turn, value in updates.items():
                 if turn in retiring:
                     continue
-                if value is None:
-                    if self._local_memory_turns.pop(turn, None) is not None:
-                        cleared_count += 1
-                else:
-                    self._local_memory_turns[turn] = deepcopy(value)
+                if self._user_turns[turn].memory_suffix and not value.memory_suffix:
+                    cleared_count += 1
+                self._user_turns[turn] = value
             if cleared_count:
                 logger.info(
                     "[prefix-boundary] reason=%s session_id=%s omitted_turns=%s",
@@ -328,21 +378,30 @@ class ChatSessionRecord:
                     self.session_id,
                     cleared_count,
                 )
-            if suffix:
-                self._local_memory_turns[turn_index] = (deepcopy(raw_content), suffix)
+            if suffix and turn_index in self._user_turns:
+                self._user_turns[turn_index] = replace(self._user_turns[turn_index], memory_suffix=suffix)
             return True
 
     def local_memory_source_turns(self):
         with self._asset_lock:
-            return frozenset(self._local_memory_turns)
+            return frozenset(turn for turn, source in self._user_turns.items() if source.memory_suffix)
 
-    def local_memory_source_snapshot(self):
+    def compact_source_snapshot(self, messages):
+        """Only retire turns in this compact source, excluding the pending new send."""
+        refs = set()
+        for message in messages:
+            metadata = getattr(message, "metadata", None) or {}
+            if message.role == "user" and not (metadata.get("pre_compact") or metadata.get("compact_summary")):
+                ref = metadata.get("chat_turn_ref")
+                if isinstance(ref, str):
+                    refs.add(ref)
         with self._asset_lock:
-            return deepcopy(self._local_memory_turns)
+            return {turn: source for turn, source in self._user_turns.items()
+                    if f"chat:{self.session_id}:{turn}:user" in refs}
 
     def register_local_memory_compaction(self, summary_id, summary_text, source_snapshot, bootstrap_snapshot=None):
         with self._asset_lock:
-            if any(self._local_memory_turns.get(turn) != value for turn, value in source_snapshot.items()):
+            if any(self._user_turns.get(turn) != value for turn, value in source_snapshot.items()):
                 return False
             bootstrap_snapshot = bootstrap_snapshot or {}
             if any(self._chat_bootstrap_prefixes.get(anchor) != value for anchor, value in bootstrap_snapshot.items()):
@@ -592,7 +651,8 @@ class ChatSessionRecord:
 
     def release_resources(self) -> None:
         with self._asset_lock:
-            self._local_memory_turns.clear()
+            self._user_turns.clear()
+            self._receipt_clock = ReceiptClock()
             self._retired_memory_turns.clear()
             self._local_memory_compactions.clear()
             self._chat_bootstrap_prefixes.clear()

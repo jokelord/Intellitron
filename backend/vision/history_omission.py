@@ -663,6 +663,8 @@ def stage_agent_history_image_omission(
             replacement.canonical_routing_tail = True
         if hasattr(step, "_local_memory_cleared_task"):
             replacement._local_memory_cleared_task = getattr(step, "_local_memory_cleared_task")
+        if hasattr(step, "_turn_context_block"):
+            replacement._turn_context_block = step._turn_context_block
         projected_steps[index] = replacement
         replacements.append(
             _TaskImageReplacement(

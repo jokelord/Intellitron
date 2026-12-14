@@ -127,6 +127,7 @@ def test_command_config_expands_trusted_home_roots_before_policy_validation(
         ("python_executable", "python", "python_executable"),
         ("nvm_dir", "relative/nvm", "nvm_dir"),
         ("playwright_profile_dir", "relative/profile", "playwright_profile_dir"),
+        ("playwright_executable_path", "relative/browser", "playwright_executable_path"),
         ("environment_allowlist", "LANG", "environment_allowlist"),
         ("environment_allowlist", ["OPENAI_API_KEY"], "environment_allowlist"),
         ("environment_allowlist", ["SSH_AUTH_SOCK"], "environment_allowlist"),

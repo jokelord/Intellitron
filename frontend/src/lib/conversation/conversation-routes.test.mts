@@ -5,6 +5,23 @@ import test from 'node:test';
 import {routeHarness} from './conversation-route-test-helpers.mts';
 const turn=()=>new Promise<void>(resolve=>setImmediate(resolve));
 for(const pageMode of ['text','vision'] as const)for(const agentMode of [false,true]){
+  test(`${pageMode} ${agentMode?'Agent':'Chat'} preserves user-written time markers on repeat sends and copies only the answer`,async t=>{
+    const h = routeHarness(t, pageMode, agentMode);
+    await h.settle();
+    const raw = 'Clock example\n\n[Turn context]\nCurrent local time: 2026-06-11\n[/Turn context]';
+    await h.submit(raw);
+    const copies: string[] = [];
+    Object.assign(navigator, { clipboard: { writeText: async (text:string) => { copies.push(text); } } });
+    h.renderer.click(h.renderer.findOne((node:any) => node.props['aria-label'] === '复制回答'));
+    await h.settle();
+    assert.deepEqual(copies, ['Visible answer 1']);
+    await h.submit(raw);
+    for (const {body} of h.calls) {
+      assert.equal(agentMode ? body.message : body.messages.at(-1).content, raw);
+    }
+    assert.notEqual(h.calls[0].body.request_id, h.calls[1].body.request_id);
+    assert.equal(h.text().split('Current local time: 2026-06-11').length - 1, 2);
+  });
   test(`${pageMode} route ${agentMode?'Agent':'Chat'} submits through actual client and projects one answer`,async(t)=>{
     const h=routeHarness(t,pageMode,agentMode);await h.settle();
     await h.submit('First request');
@@ -20,6 +37,14 @@ for(const pageMode of ['text','vision'] as const)for(const agentMode of [false,t
     else{assert.deepEqual(first.body.messages,[{role:'system',content:'Route system'},{role:'user',content:'First request'}]);assert.equal(first.body.temperature,0);}
     await h.submit('Second request');assert.equal(h.calls.length,2);assert.equal(h.calls[1].body.session_id,first.body.session_id);assert.notEqual(h.calls[1].body.request_id,first.body.request_id);
     if(agentMode)assert.equal('tool_configuration'in h.calls[1].body,false);
+    else {
+      const second = h.calls[1].body;
+      assert.equal(second.enable_local_memory, false);
+      assert.equal(second.messages[1].metadata.chat_turn_ref, `chat:${first.body.session_id}:1:user`);
+      assert.deepEqual(second.messages.map((m:any) => m.content),
+        ['Route system', 'First request', 'Visible answer 1', 'Second request']);
+      assert.equal(second.messages.at(-1).metadata, undefined);
+    }
     assert.equal(h.text().split('Visible answer 2').length-1,1,h.text());assert.equal(h.mediaCalls(),0);
     const bookmark=JSON.parse(h.storage.get(`llm-session-hub-bookmark:${pageMode}`)!);
     assert.equal(bookmark.pageMode,pageMode);assert.equal(bookmark.interactionMode,agentMode?'agent':'chat');assert.equal(bookmark.sessionId,first.body.session_id);
@@ -257,6 +282,14 @@ for(const pageMode of ['text','vision'] as const)for(const agentMode of [false,t
     else assert.equal(stop.body.request_id,h.recoveredRequestId);
     assert.equal(h.recoverySignal()?.aborted,true);
     h.holdResponses();await h.submit('New after recovery stop');
+    if (!agentMode) {
+      const resumed = h.calls.find(call => call.path === '/v1/chat/completions')!.body;
+      assert.deepEqual(resumed.messages.filter((m:any) => m.role === 'user').map((m:any) => [m.content, m.metadata?.chat_turn_ref]), [
+        ['Recovered task 1', `chat:${h.recoveredSessionId}:1:user`],
+        ['Recovered task 2', `chat:${h.recoveredSessionId}:2:user`],
+        ['New after recovery stop', undefined],
+      ]);
+    }
     h.finishRecovery('Stale recovered tail');await h.settle();
     assert.doesNotMatch(h.text(),/Stale recovered tail/);
     assert.equal(h.renderer.findAll((node:any)=>node.type==='button'&&node.props.title==='停止').length,1);

@@ -573,3 +573,76 @@ def test_crawl4ai_blocks_subresource_302_redirect_to_private_or_disallowed_targe
             await runtime.close()
 
     asyncio.run(run())
+
+
+def test_cancel_during_dns_never_starts_browser_after_ack(browser_layer, monkeypatch):
+    import threading
+    from backend.tools import web_tools
+    from backend.tools.fetch_worker_runtime import CrawlRuntime
+
+    entered, release = threading.Event(), threading.Event()
+
+    def resolve(url, **kwargs):
+        entered.set()
+        assert release.wait(3)
+        return url
+
+    monkeypatch.setattr(web_tools, '_validate_fetch_target_network', resolve)
+
+    async def run():
+        runtime = CrawlRuntime()
+        task = asyncio.create_task(runtime.fetch(payload('https://dns.example')))
+        try:
+            await until(entered.is_set)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 1)
+            release.set()
+            await until(lambda: not runtime.batches)
+            assert not browser_layer.started
+            assert not browser_layer.contexts
+        finally:
+            release.set()
+            await runtime.close()
+    asyncio.run(run())
+
+
+def test_stop_during_context_close_waits_without_retiring_worker(browser_layer, monkeypatch):
+    import os
+    from backend.tools.fetch_worker_runtime import CrawlRuntime
+
+    exits = []
+    monkeypatch.setattr(os, '_exit', exits.append)
+    browser_layer.hold = True
+
+    async def run():
+        runtime = CrawlRuntime()
+        target = asyncio.create_task(runtime.fetch(payload('https://closing.example')))
+        release, entered = asyncio.Event(), asyncio.Event()
+        try:
+            await until(lambda: browser_layer.started)
+            context = browser_layer.contexts[0]
+            original_close = context.close
+
+            async def close():
+                entered.set()
+                await release.wait()
+                await original_close()
+
+            context.close = close
+            browser_layer.hold = False
+            await asyncio.wait_for(entered.wait(), 1)
+            target.cancel()
+            await asyncio.sleep(.03)
+            assert not exits
+            assert not target.done()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(target, 1)
+            assert context.closed
+            assert not exits
+        finally:
+            release.set()
+            await runtime.close()
+            await asyncio.gather(target, return_exceptions=True)
+    asyncio.run(run())

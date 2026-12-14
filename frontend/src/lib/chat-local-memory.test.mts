@@ -107,7 +107,7 @@ test('both pages wire actual Chat POST snapshots, shared exact-user projection, 
     let wire: any, preference: any;
     await runChatConversationTransport({
       turn: { ...turnMessages, pageMode, requestId: 'memory-test', controller: new AbortController(), interactionMode: 'chat', sessionId: 'chat-session', historyMessages: [], userContent: turnMessages.userMessage.content, agentText: 'raw question', preserveFullHistory: false, hasUserText: true },
-      settings: DEFAULT_SETTINGS, maxContextLength: 100000, runtimeContext: null, setMessages: update => {messages = update(messages);}, newlyCompactMarkedRef: {current: new Set()},
+      settings: DEFAULT_SETTINGS, maxContextLength: 100000, setMessages: update => {messages = update(messages);}, newlyCompactMarkedRef: {current: new Set()},
       localMemoryRequestsRef: {current: new Map()}, chatHistoryRequestsRef: {current: new Map()}, localMemoryEnabled: true, isCurrent: () => true, onDone() {}, onError(error) {throw error;},
       client: { chatStream: async (body, options, _chunk, _done, _error, _controller, timeline) => {
         wire = body; preference = options.enable_local_memory;

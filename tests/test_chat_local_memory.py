@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import io
+from datetime import datetime
 from copy import deepcopy
 from types import SimpleNamespace
 from uuid import uuid4
@@ -25,6 +26,18 @@ from backend.session_hub_runtime import SessionHubRuntime
 RAW = "Use my deployment format."
 SUFFIX = '\n\n[reference]\n{"text":"version, flags, checks"}'
 QUOTED = "version, flags, checks"
+
+
+def memory_text(message):
+    """Check the receipt separately so existing memory assertions stay exact."""
+    if message.role != "user":
+        return message.content
+    text, separator, stamp = message.content.rpartition(
+        "\n\n[Turn context]\nThe server received this user message at "
+    )
+    assert separator and stamp.endswith(".\n[/Turn context]")
+    assert datetime.fromisoformat(stamp.removesuffix(".\n[/Turn context]")).utcoffset() is not None
+    return text
 
 
 class Memory:
@@ -87,7 +100,7 @@ def test_chat_injects_once_keeps_raw_bubble_and_frozen_historical_ref(stream):
     with patch("backend.api.chat.get_llm_service", return_value=service), TestClient(app) as client:
         response = client.post("/v1/chat/completions", json=first)
         assert response.status_code == 200, response.text
-        assert service.calls[0]["messages"][-1].content == RAW + SUFFIX
+        assert memory_text(service.calls[0]["messages"][-1]) == RAW + SUFFIX
         assert service.calls[0]["messages"][0].content == "Stable system."
         assert len(memory.calls) == 1
         record = app.state.chat_session_store.get(sid)
@@ -105,8 +118,8 @@ def test_chat_injects_once_keeps_raw_bubble_and_frozen_historical_ref(stream):
             {"role": "user", "content": RAW, "metadata": {"chat_turn_ref": f"chat:{sid}:1:user"}},
             {"role": "assistant", "content": "Answer."}, {"role": "user", "content": RAW}])
         assert client.post("/v1/chat/completions", json=second).status_code == 200
-        assert service.calls[-1]["messages"][1].content == RAW + SUFFIX
-        assert service.calls[-1]["messages"][-1].content == RAW
+        assert service.calls[-1]["messages"][1].content == service.calls[0]["messages"][-1].content
+        assert memory_text(service.calls[-1]["messages"][-1]) == RAW
         replay = client.get(f"/v1/session/{sid}/events")
         assert replay.status_code == 200
         assert replay.text.count('"kind": "local_memory_retrieved"') == 1
@@ -177,7 +190,7 @@ def test_compact_uses_accepted_memory_and_commits_exact_replacement_boundary(str
             "messages": [{"role": "system", "content": "Stable system."}, historical,
                          {"role": "assistant", "content": "Answer."}]})
         assert compact.status_code == 200, compact.text
-        assert captured[0].body_messages[1].content == RAW + SUFFIX
+        assert captured[0].body_messages[1].content == service.calls[0]["messages"][-1].content
         missing = wire(sid, stream, False, [{"role": "user", "content": "Unrelated new question."}])
         assert client.post("/v1/chat/completions", json=missing).status_code == 409
         compacted = wire(sid, stream, False, [
@@ -213,7 +226,7 @@ def test_valid_empty_chat_stream_keeps_accepted_tail(frames):
             {"role": "user", "content": RAW, "metadata": {"chat_turn_ref": f"chat:{sid}:1:user"}},
             {"role": "assistant", "content": ""}, {"role": "user", "content": "Next."}])
         assert client.post("/v1/chat/completions", json=following).status_code == 200
-        assert service.calls[-1]["messages"][0].content == RAW + SUFFIX
+        assert service.calls[-1]["messages"][0].content == service.calls[0]["messages"][-1].content
 
 
 def image_url():
@@ -241,7 +254,20 @@ def test_chat_multimodal_preserves_parts_resizes_before_model_and_keeps_image_on
             [{"role": "user", "content": [parts[0]]}])
         assert client.post("/v1/chat/completions", json=only_image).status_code == 200
         assert service.calls[-1]["messages"][-1].content[0]["type"] == "image_url"
-        assert len(service.calls[-1]["messages"][-1].content) == 1
+        assert len(service.calls[-1]["messages"][-1].content) == 2
+        assert service.calls[-1]["messages"][-1].content[-1]["text"].startswith("[Turn context]\n")
+        assert sent[-1]["text"].startswith("[Turn context]\n")
+        image_only_input = service.calls[-1]["messages"][-1]
+        image_sid = only_image["session_id"]
+        # Hub recovery supplies an empty text part for an image-only user bubble.
+        replay = wire(image_sid, stream, False, [
+            {"role": "user", "content": [parts[0], {"type": "text", "text": ""}],
+             "metadata": {"chat_turn_ref": f"chat:{image_sid}:1:user"}},
+            {"role": "assistant", "content": "Answer."},
+            {"role": "user", "content": "Again."},
+        ])
+        assert client.post("/v1/chat/completions", json=replay).status_code == 200
+        assert service.calls[-1]["messages"][0] == image_only_input
 
 
 @pytest.mark.asyncio
@@ -322,7 +348,9 @@ def test_unidentifiable_historical_window_skips_enrichment_without_rewriting_leg
     with patch("backend.api.chat.get_llm_service", return_value=service), TestClient(app) as client:
         assert client.post("/v1/chat/completions", json=wire(sid, True, True, history)).status_code == 200
         assert not memory.calls
-        assert [message.content for message in service.calls[0]["messages"]] == [item["content"] for item in history]
+        sent = service.calls[0]["messages"]
+        assert [message.content for message in sent[:-1]] == [item["content"] for item in history[:-1]]
+        assert memory_text(sent[-1]) == RAW
 
 
 @pytest.mark.parametrize("role", ["user", "assistant"])
@@ -337,7 +365,7 @@ def test_first_chat_bootstrap_history_can_retrieve_with_opaque_window_anchor(rol
         response = client.post("/v1/chat/completions", json=request)
         assert response.status_code == 200
         assert service.calls[0]["messages"][0].content == "Imported raw history."
-        assert service.calls[0]["messages"][-1].content == RAW + SUFFIX
+        assert memory_text(service.calls[0]["messages"][-1]) == RAW + SUFFIX
         assert len(memory.calls) == 1
         assert anchor in response.text
 
@@ -370,6 +398,9 @@ def test_chat_budget_uses_actual_configured_template_and_output_reserve(tmp_path
         _use_real_tokenizer=True, _tokenizer=tokenizer))
     fits = _context_validator(service, [Message(role="user", content="x")], None, 5, False)
     assert fits("x") is True
+    with_receipt = _context_validator(service, [Message(role="user", content="x")], None, 5, False,
+                                      turn_block="[Turn context]\nA long receipt here.\n[/Turn context]")
+    assert with_receipt("x") is False
     assert fits("x " * 10) is False
     template.write_text(tokenizer.chat_template, encoding="utf-8")
     assert _context_validator(service, [Message(role="user", content="x")], None, 5, False)("x " * 10) is False
@@ -437,7 +468,7 @@ def test_sessionless_stream_displays_memory_only_after_provider_acceptance(outco
     payload = wire(None)
 
     async def provider(**kwargs):
-        assert kwargs["messages"][-1].content == RAW + SUFFIX
+        assert memory_text(kwargs["messages"][-1]) == RAW + SUFFIX
         if outcome == "rejected":
             yield {"transport_error": "HTTP 400", "content": "Provider error."}
         elif outcome == "aborted":
@@ -486,7 +517,7 @@ def test_registered_bootstrap_prefix_survives_hub_replay_without_display_rows(st
         response = client.post("/v1/chat/completions", json=next_request)
         assert response.status_code == 200, response.text
         assert service.calls[-1]["messages"][:len(expected_prefix)] == expected_prefix
-        assert service.calls[-1]["messages"][-1].content == "Next."
+        assert memory_text(service.calls[-1]["messages"][-1]) == "Next."
         forged = deepcopy(next_request)
         forged["request_id"] = str(uuid4())
         forged["messages"][0]["metadata"] = {"chat_turn_ref": "chat:foreign:1:user"}
@@ -515,7 +546,7 @@ def test_bootstrap_replay_compact_uses_exact_prefix_then_retires_it():
             "messages": source, "chat_history_start_ref": anchor})
         assert compact.status_code == 200, compact.text
         assert [message.content for message in captured[0].cache_first_body_messages] == [
-            "Pinned system.", "Imported raw.", "Imported response.", RAW + SUFFIX, "Answer."]
+            "Pinned system.", "Imported raw.", "Imported response.", service.calls[0]["messages"][-1].content, "Answer."]
         missing = wire(sid, True, False, source + [{"role": "user", "content": "Next."}])
         assert client.post("/v1/chat/completions", json=missing).status_code == 409
         replaced = wire(sid, True, False, [{"role": "system", "content": "Summary.",
@@ -570,7 +601,7 @@ def test_auto_compact_retires_bootstrap_projection_before_new_tail_commit():
         after_compact = service.calls[-1]["messages"]
         assert [message.role for message in after_compact] == ["system", "user", "user"]
         assert after_compact[0].content == "Pinned system."
-        assert after_compact[-1].content == "New question." + SUFFIX
+        assert memory_text(after_compact[-1]) == "New question." + SUFFIX
         assert f'chat:{sid}:2:user' in response.text
         summary = {"role": "system", "content": "Summary.",
             "metadata": {"compact_summary": True, "summary_id": "bootstrap-auto-summary"}}
@@ -610,7 +641,7 @@ def test_auto_compact_registration_failure_rolls_back_summary_before_streaming_n
         assert '"kind": "compact_completed"' not in response.text
         assert '"kind": "compact_failed"' in response.text
         assert summary_id in response.text
-        assert [message.content for message in service.calls[-1]["messages"]] == [
+        assert [memory_text(message) for message in service.calls[-1]["messages"]] == [
             "Stable system.", RAW + SUFFIX, "Answer.", "Next." + SUFFIX,
         ]
         assert record.local_memory_source_turns() == frozenset({1, 2})
@@ -654,7 +685,8 @@ def test_admitted_bootstrap_is_replayable_without_committing_failed_or_empty_mem
         response = client.post("/v1/chat/completions", json={**wire(sid, True, False, replayed),
             "chat_history_start_ref": anchor})
         assert response.status_code == 200, response.text
-        assert [message.content for message in service.calls[-1]["messages"]][:2] == ["Imported.", RAW]
+        assert service.calls[-1]["messages"][0].content == "Imported."
+        assert memory_text(service.calls[-1]["messages"][1]) == RAW
         assert not record.local_memory_source_turns()
 
 
@@ -698,7 +730,7 @@ def test_chat_clear_historical_memories_clears_prior_turn_and_keeps_followups_an
             {"role": "user", "content": "Turn one."},
         ])
         assert client.post("/v1/chat/completions", json=t1).status_code == 200
-        assert service.calls[-1]["messages"][-1].content == "Turn one." + suffixes["Turn one."]
+        assert memory_text(service.calls[-1]["messages"][-1]) == "Turn one." + suffixes["Turn one."]
 
         t2 = {
             **wire(sid, stream, True, [
@@ -710,7 +742,7 @@ def test_chat_clear_historical_memories_clears_prior_turn_and_keeps_followups_an
             "chat_history_start_ref": anchor,
         }
         assert client.post("/v1/chat/completions", json=t2).status_code == 200
-        assert [m.content for m in service.calls[-1]["messages"]] == [
+        assert [memory_text(m) for m in service.calls[-1]["messages"]] == [
             "Stable system.",
             "Turn one.",
             "Answer.",
@@ -718,6 +750,9 @@ def test_chat_clear_historical_memories_clears_prior_turn_and_keeps_followups_an
         ]
         record = app.state.chat_session_store.get(sid)
         assert record.local_memory_source_turns() == frozenset({2})
+        assert service.calls[1]["messages"][1].content == service.calls[0]["messages"][-1].content.replace(
+            suffixes["Turn one."], ""
+        )
         replay = client.get(f"/v1/session/{sid}/events")
         assert replay.status_code == 200
         assert replay.text.count('"kind": "local_memory_retrieved"') == 2
@@ -736,7 +771,7 @@ def test_chat_clear_historical_memories_clears_prior_turn_and_keeps_followups_an
         }
         res_t3 = client.post("/v1/chat/completions", json=t3)
         assert res_t3.status_code == 200, res_t3.text
-        assert [m.content for m in service.calls[-1]["messages"]] == [
+        assert [memory_text(m) for m in service.calls[-1]["messages"]] == [
             "Stable system.",
             "Turn one.",
             "Answer.",
@@ -758,7 +793,8 @@ def test_chat_clear_historical_memories_clears_prior_turn_and_keeps_followups_an
             ],
         })
         assert compact.status_code == 200, compact.text
-        assert [m.content for m in compact_captured[0].body_messages] == [
+        assert compact_captured[0].body_messages == service.calls[-1]["messages"][:-1]
+        assert [memory_text(m) for m in compact_captured[0].body_messages] == [
             "Stable system.",
             "Turn one.",
             "Answer.",
@@ -824,7 +860,7 @@ def test_chat_clear_historical_memories_no_match_clears_and_failure_preserves(st
             "chat_history_start_ref": anchor,
         }
         assert client.post("/v1/chat/completions", json=succeeded).status_code == 200
-        assert [m.content for m in service.calls[-1]["messages"]] == [
+        assert [memory_text(m) for m in service.calls[-1]["messages"]] == [
             "Stable system.",
             "Turn one.",
             "Answer.",
@@ -852,10 +888,117 @@ def test_chat_clear_historical_memories_default_false_preserves_prior_turn():
             "chat_history_start_ref": anchor,
         }
         assert client.post("/v1/chat/completions", json=second).status_code == 200
-        assert [m.content for m in service.calls[-1]["messages"]] == [
+        assert [memory_text(m) for m in service.calls[-1]["messages"]] == [
             "Stable system.",
             RAW + SUFFIX,
             "Answer.",
             "Second." + SUFFIX,
         ]
         assert app.state.chat_session_store.get(sid).local_memory_source_turns() == frozenset({1, 2})
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_receipt_without_memory_is_frozen_per_admitted_turn_and_truncatable(stream):
+    service = Service()
+    app, sid = app_for(None), "chat-receipt-" + uuid4().hex
+    stamp = "2026-12-12T09:41:03.182740-08:00"
+    supplied = "[Turn context]\nThis text is mine.\n[/Turn context]"
+    first = wire(sid, stream, False, [{"role": "user", "content": supplied}])
+    with (
+        patch("backend.api.chat.get_llm_service", return_value=service),
+        patch("backend.api.chat.capture_receipt", return_value=datetime.fromisoformat(stamp)),
+        TestClient(app) as client,
+    ):
+        assert client.post("/v1/chat/completions", json=first).status_code == 200
+        assert client.post("/v1/chat/completions", json=first).status_code == 200
+        assert len(service.calls) == 1
+        one = service.calls[0]["messages"][0].content
+        assert one.startswith(supplied + "\n\n[Turn context]\n")
+        assert stamp in one and "final_answer" not in one
+        history = [{"role": "user", "content": supplied, "metadata": {"chat_turn_ref": f"chat:{sid}:1:user"}},
+                   {"role": "assistant", "content": "Answer."}, *first["messages"]]
+        assert client.post("/v1/chat/completions", json=wire(sid, stream, False, history)).status_code == 200
+        sent = service.calls[-1]["messages"]
+        assert sent[0].content == one
+        two = sent[-1].content
+        assert two.startswith(supplied) and stamp in two and two != one
+        assert "receipt 2" in two
+        history[0]["metadata"]["chat_turn_ref"] = f"chat:{sid}:2:user"
+        assert client.post("/v1/chat/completions", json=wire(sid, stream, False, history)).status_code == 200
+        assert service.calls[-1]["messages"][0].content == two
+        assert stamp not in client.get(f"/v1/session/{sid}/events").text
+        history[0]["content"] = "tampered"
+        assert client.post("/v1/chat/completions", json=wire(sid, stream, False, history)).status_code == 409
+        history[0]["metadata"]["chat_turn_ref"] = "chat:foreign:1:user"
+        assert client.post("/v1/chat/completions", json=wire(sid, stream, False, history)).status_code == 409
+
+
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/responses"])
+@pytest.mark.parametrize("stream", [False, True])
+def test_stateless_chat_only_stamps_real_new_user_message(path, stream):
+    service = Service()
+    history = [{"role": "user", "content": "old"}, {"role": "assistant", "content": "answer"}]
+    with patch("backend.api.chat.get_llm_service", return_value=service), TestClient(app_for(None)) as client:
+        for role in ("user", "assistant", "tool"):
+            payload = wire(None, stream, False, history + [{"role": role, "content": "latest"}])
+            response = client.post(path, json=payload)
+            assert response.status_code == 200, response.text
+            sent = service.calls[-1]["messages"]
+            assert sent[0].content == "old"
+            if role == "user":
+                assert sent[-1].content.startswith("latest\n\n[Turn context]\n")
+            else:
+                assert sent[-1].content == "latest"
+            assert "[Turn context]" not in response.text
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_receipt_precedes_model_initialization_and_stays_out_of_retrieval(stream, monkeypatch):
+    memory, service = Memory(), Service()
+    service.is_ready = False
+    original = datetime.fromisoformat("2026-12-12T01:02:03.456789-08:00")
+    later = datetime.fromisoformat("2026-12-12T01:12:03.456789-08:00")
+    monkeypatch.setattr("backend.api.chat.capture_receipt", lambda: original)
+
+    def initialize():
+        monkeypatch.setattr("backend.api.chat.capture_receipt", lambda: later)
+        return True
+
+    service.initialize = initialize
+    with patch("backend.api.chat.get_llm_service", return_value=service), TestClient(app_for(memory)) as client:
+        payload = wire("chat-initialization-" + uuid4().hex, stream)
+        assert client.post("/v1/chat/completions", json=payload).status_code == 200
+        sent = service.calls[-1]["messages"][-1]
+        assert memory.calls[0][0] == RAW
+        assert memory_text(sent) == RAW + SUFFIX
+        assert original.isoformat() in sent.content
+
+
+def test_chat_compact_retires_only_referenced_receipts_without_local_memory():
+    service = Service()
+    app, sid = app_for(None), "chat-receipt-compact-" + uuid4().hex
+    captured = []
+
+    class Compact:
+        async def run_compact(self, request):
+            captured.append(request)
+            yield CompactEvent.completed("compact-2", "Summary.")
+
+    app.state.compact_orchestrator = Compact()
+    with patch("backend.api.chat.get_llm_service", return_value=service), TestClient(app) as client:
+        for _ in range(2):
+            assert client.post("/v1/chat/completions", json=wire(sid, False, False)).status_code == 200
+        historical = {"role": "user", "content": RAW, "metadata": {"chat_turn_ref": f"chat:{sid}:2:user"}}
+        compact = client.post("/v1/compact/run", json={"mode": "chat", "session_id": sid,
+            "messages": [historical, {"role": "assistant", "content": "Answer."}]})
+        assert compact.status_code == 200, compact.text
+        assert captured[0].body_messages[0] == service.calls[1]["messages"][-1]
+        summary = {"role": "system", "content": "Summary.", "metadata": {
+            "compact_summary": True, "summary_id": "compact-2"}}
+        current = {"role": "user", "content": "Next."}
+        assert client.post("/v1/chat/completions", json=wire(sid, False, False, [summary, current])).status_code == 200
+        assert "[Turn context]" not in service.calls[-1]["messages"][0].content
+        assert client.post("/v1/chat/completions", json=wire(sid, False, False, [historical, current])).status_code == 409
+        historical["metadata"]["chat_turn_ref"] = f"chat:{sid}:1:user"
+        assert client.post("/v1/chat/completions", json=wire(sid, False, False, [historical, current])).status_code == 200
+        assert service.calls[-1]["messages"][0] == service.calls[0]["messages"][-1]

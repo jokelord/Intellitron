@@ -2,6 +2,7 @@
 
 import json
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -49,6 +50,36 @@ class ExecutionPlan:
                 for stage in self.stages
             ]
         }
+
+
+@dataclass
+class OrchestrationProgress:
+    """Track terminal statuses for a single model turn on the agent thread."""
+
+    total_tools: int
+    orchestration_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    started_at: float = field(default_factory=time.monotonic)
+    statuses: dict[str, str] = field(default_factory=dict)
+
+    def event(self, event_type: str, **fields) -> dict:
+        return {
+            "_orchestration_event": True,
+            "type": event_type,
+            "orchestration_id": self.orchestration_id,
+            **fields,
+        }
+
+    def done_if_settled(self) -> list[dict]:
+        statuses = list(self.statuses.values())
+        if len(statuses) != self.total_tools or "running" in statuses:
+            return []
+        return [self.event(
+            "orchestration_done",
+            total_tools=self.total_tools,
+            duration_ms=(time.monotonic() - self.started_at) * 1000,
+            **{status: statuses.count(status) for status in
+               ("completed", "failed", "timeout", "skipped", "aborted")},
+        )]
 
 
 @dataclass

@@ -71,6 +71,7 @@ const ORCH_STATUS_ICON: Record<string, string> = {
   failed: '❌',
   skipped: '⏭️',
   timeout: '⏰',
+  aborted: '⏹️',
 };
 
 const ORCH_STATUS_COLORS: Record<string, string> = {
@@ -84,13 +85,16 @@ const ORCH_STATUS_COLORS: Record<string, string> = {
 
 function OrchestrationToolCard({
   tool,
+  turnComplete,
   bubbleCharacterLimit,
 }: {
   tool: OrchestrationTool;
+  turnComplete: boolean;
   bubbleCharacterLimit: number;
 }) {
   const [expanded, setExpanded] = useState(false);
-  const icon = ORCH_STATUS_ICON[tool.status] || '❓';
+  const missingOutcome = turnComplete && (tool.status === 'running' || tool.status === 'pending');
+  const icon = missingOutcome ? '❔' : ORCH_STATUS_ICON[tool.status] || '❓';
   const displayName = getAgentToolDisplayName(tool.name, tool.args, tool.result_preview);
   const args = tool.args ?? {};
   const argEntries = Object.entries(args);
@@ -108,7 +112,8 @@ function OrchestrationToolCard({
         {hasDetails && (expanded
           ? <ChevronDown className="w-3 h-3 flex-shrink-0 text-gray-400" />
           : <ChevronRight className="w-3 h-3 flex-shrink-0 text-gray-400" />)}
-        <span>{icon}</span>
+        <span title={missingOutcome ? '未收到最终状态' : tool.status}>{icon}</span>
+        {missingOutcome && <span className="text-xs text-gray-500">未收到最终状态</span>}
         <span className="font-mono text-xs text-gray-700 dark:text-gray-200 truncate" title={displayName === tool.name ? tool.name : `${tool.name} → ${displayName}`}>{displayName}</span>
         {tool.duration_ms != null && (
           <span className="text-xs text-gray-400 dark:text-gray-500 ml-auto flex-shrink-0">{(tool.duration_ms / 1000).toFixed(1)}s</span>
@@ -163,7 +168,8 @@ function OrchestrationToolCard({
   );
 }
 
-function OrchestrationView({ stages, summary, bubbleCharacterLimit, titleTemplate }: {
+function OrchestrationView({ stages, summary, turnComplete, bubbleCharacterLimit, titleTemplate }: {
+  turnComplete: boolean;
   stages: OrchestrationStage[];
   summary?: OrchestrationSummary;
   bubbleCharacterLimit: number;
@@ -177,6 +183,7 @@ function OrchestrationView({ stages, summary, bubbleCharacterLimit, titleTemplat
   const failedTools = ordinaryTools.filter((tool) => tool.status === 'failed').length;
   const timeoutTools = ordinaryTools.filter((tool) => tool.status === 'timeout').length;
   const skippedTools = ordinaryTools.filter((tool) => tool.status === 'skipped').length;
+  const abortedTools = ordinaryTools.filter((tool) => tool.status === 'aborted').length;
   const elapsedMs = summary?.duration_ms;
   const elapsed = typeof elapsedMs === 'number' && Number.isFinite(elapsedMs) && elapsedMs >= 0
     ? `${(elapsedMs / 1000).toFixed(1)}s`
@@ -191,6 +198,7 @@ function OrchestrationView({ stages, summary, bubbleCharacterLimit, titleTemplat
     `完成: ${completedTools}`,
     ...(failedTools > 0 ? [`失败: ${failedTools}`] : []),
     ...(timeoutTools > 0 ? [`超时: ${timeoutTools}`] : []),
+    ...(abortedTools > 0 ? [`中止: ${abortedTools}`] : []),
     ...(skippedTools > 0 ? [`跳过: ${skippedTools}`] : []),
   ];
 
@@ -225,6 +233,7 @@ function OrchestrationView({ stages, summary, bubbleCharacterLimit, titleTemplat
               <OrchestrationToolCard
                 key={tool.call_id}
                 tool={tool}
+                turnComplete={turnComplete}
                 bubbleCharacterLimit={bubbleCharacterLimit}
               />
             ))}
@@ -297,6 +306,7 @@ function StepCard({
   index,
   isLatestStep,
   isLatestActiveStep,
+  turnComplete,
   bubbleCharacterLimit,
   titles,
 }: {
@@ -304,6 +314,7 @@ function StepCard({
   index: number;
   isLatestStep: boolean;
   isLatestActiveStep: boolean;
+  turnComplete: boolean;
   bubbleCharacterLimit: number;
   titles: WebUIComponentTitles;
 }) {
@@ -318,6 +329,7 @@ function StepCard({
       <OrchestrationView
         stages={step.stages}
         summary={step.orchestration_summary}
+        turnComplete={turnComplete}
         bubbleCharacterLimit={bubbleCharacterLimit}
         titleTemplate={titles.orchestration}
       />
@@ -415,6 +427,7 @@ type AgentStepDisplayProps = {
   bubbleCharacterLimit?: number;
   webUIConfig?: WebUIConfig;
   turnComplete?: boolean;
+  hasFinalAnswer?: boolean;
   autoFoldOnTurnComplete?: boolean;
   defaultCollapsed?: boolean;
 };
@@ -423,7 +436,7 @@ type AgentStepDisplayProps = {
  * Agent 步骤展示组件
  *
  * 以可折叠的卡片列表展示 Agent 执行过程中的思考、工具调用和观察结果。
- * defaultCollapsed 控制推理开始时的默认状态；完成后可按配置自动折叠。
+ * defaultCollapsed 控制推理开始时的默认状态；完成后仅当产生最终答案时才按配置自动折叠。
  * 用户手动展开或收起后，手动状态优先。
  */
 export default function AgentStepDisplay({
@@ -432,10 +445,11 @@ export default function AgentStepDisplay({
   bubbleCharacterLimit = 20_000,
   webUIConfig,
   turnComplete = false,
+  hasFinalAnswer = true,
   autoFoldOnTurnComplete = false,
   defaultCollapsed = false,
 }: AgentStepDisplayProps) {
-  const shouldAutoFold = autoFoldOnTurnComplete && turnComplete;
+  const shouldAutoFold = autoFoldOnTurnComplete && turnComplete && hasFinalAnswer;
   const [collapsed, setCollapsed] = useState(defaultCollapsed || shouldAutoFold);
   const [manualOverride, setManualOverride] = useState(false);
 
@@ -474,6 +488,7 @@ export default function AgentStepDisplay({
                 index={i}
                 isLatestStep={i === steps.length - 1}
                 isLatestActiveStep={i === steps.length - 1 && !turnComplete}
+                turnComplete={turnComplete}
                 bubbleCharacterLimit={bubbleCharacterLimit}
                 titles={titles}
               />

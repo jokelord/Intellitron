@@ -69,12 +69,15 @@ class SileroVadAdapter:
                 else:
                     self._silence_samples = 0
 
+            end_offset = pcm.size - self._pending.size
             observations.append(
                 VadObservation(
                     probability=probability,
                     speech_started=speech_started,
                     speech_ended=speech_ended,
                     is_speech=self._is_speech,
+                    start_offset=end_offset - chunk_size,
+                    end_offset=end_offset,
                 )
             )
         return observations
@@ -105,17 +108,24 @@ def _load_silero_model(model_path: str) -> Any:
         raise ValueError("Silero model_path must use package://")
     package_path = model_path.removeprefix("package://")
     package, separator, resource_path = package_path.partition("/")
-    if not separator or not package or not resource_path:
+    if (
+        not separator
+        or package != "silero_vad"
+        or "\\" in resource_path
+        or any(part in {"", ".", ".."} for part in resource_path.split("/"))
+        or not resource_path.endswith(".onnx")
+    ):
         raise ValueError("invalid package:// Silero model path")
 
     try:
         resource = importlib.resources.files(package).joinpath(resource_path)
         if not resource.is_file():
             raise RuntimeError(f"Silero model resource does not exist: {model_path}")
-        from silero_vad import load_silero_vad
+        from silero_vad.utils_vad import OnnxWrapper
     except (ImportError, ModuleNotFoundError) as exc:
         raise RuntimeError(
             "silero-vad is required when ASR VAD is initialized"
         ) from exc
 
-    return load_silero_vad(onnx=True)
+    with importlib.resources.as_file(resource) as path:
+        return OnnxWrapper(str(path), force_onnx_cpu=True)

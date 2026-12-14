@@ -2,6 +2,7 @@
 Web search and fetch tools.
 """
 
+import asyncio
 import ipaddress
 import json
 import hashlib
@@ -10,18 +11,21 @@ import re
 import signal
 import shutil
 import socket
-import ssl
 import subprocess
 import tempfile
 import threading
 import time
 import urllib.parse
 import urllib.request
+import weakref
+from contextlib import contextmanager
+from contextvars import ContextVar
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, List, Optional, Sequence
 
+import httpx
 from smolagents import tool
 
 from backend.config import get_config
@@ -281,6 +285,39 @@ def _validate_and_pin_fetch_target(
     if cached is not None and cached[0] == url:
         return validated_url, cached[1]
     return validated_url, ()
+
+
+# Only DNS and address validation run here. A blocking OS resolver may finish
+# after its caller leaves, but cannot open a connection or start a fetch.
+_dns_pool = ThreadPoolExecutor(thread_name_prefix="web-dns")
+
+
+def _resolve_before_deadline(
+    url: str, allow_private: bool, proxy: Optional[str], deadline: float,
+    check_abort: Optional[Callable],
+) -> tuple[str, ...]:
+    def remaining():
+        if check_abort and check_abort():
+            raise AbortError("Fetch aborted by user")
+        budget = deadline - time.monotonic()
+        if budget <= 0:
+            raise TimeoutError("Fetch DNS deadline exceeded")
+        return budget
+
+    remaining()
+    future = _dns_pool.submit(
+        _validate_and_pin_fetch_target, url,
+        allow_private_network=allow_private, proxy=proxy,
+    )
+    try:
+        while not future.done():
+            wait([future], timeout=min(.05, remaining()))
+        remaining()
+        return future.result()[1]
+    finally:
+        future.cancel()
+
+
 _BROWSER_PROFILES = {
     "desktop": {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
@@ -475,21 +512,6 @@ def _build_searxng_search_request(
     return request
 
 
-def _build_searxng_opener(verify_tls: bool):
-    """Build a direct urllib opener for the local SearXNG service."""
-    # SearXNG owns the upstream-engine proxy inside its container. Explicitly
-    # disable urllib environment proxies for the backend-to-SearXNG hop so a
-    # host proxy cannot accidentally proxy the local service request.
-    proxy_handler = urllib.request.ProxyHandler({})
-    ssl_context = None
-    if not verify_tls:
-        ssl_context = ssl.create_default_context()
-        ssl_context.check_hostname = False
-        ssl_context.verify_mode = ssl.CERT_NONE
-    https_handler = urllib.request.HTTPSHandler(context=ssl_context)
-    return urllib.request.build_opener(proxy_handler, https_handler)
-
-
 def _extract_searxng_results(payload: dict) -> list[dict[str, str]]:
     """Extract usable result records from a SearXNG payload."""
     raw_results = payload.get("results")
@@ -515,91 +537,136 @@ def _normalize_searxng_result_url(url: str) -> str:
     normalized = (url or "").strip()
     if not normalized:
         return ""
-    parsed = urllib.parse.urlsplit(normalized)
+    try:
+        _validate_fetch_url(normalized)
+        parsed = urllib.parse.urlsplit(normalized)
+    except ValueError:
+        # A malformed result must not discard earlier, usable pages.
+        return ""
     path = parsed.path.rstrip("/") or "/"
     return urllib.parse.urlunsplit(
         (parsed.scheme, parsed.netloc, path, parsed.query, "")
     )
 
 
-def _fetch_searxng_page(
-    query: str,
-    timeout: int,
-    cfg: dict,
-    opener,
-    pageno: int,
+async def _fetch_searxng_page(
+    query: str, timeout: float, cfg: dict, client: httpx.AsyncClient, pageno: int,
 ) -> list[dict[str, str]]:
     request = _build_searxng_search_request(query, cfg, pageno=pageno)
-
     try:
-        with opener.open(request, timeout=timeout) as response:
-            status_code = getattr(response, "status", None) or response.getcode()
-            if status_code != 200:
-                raise RuntimeError(f"Search failed: SearXNG returned HTTP {status_code}.")
-            body = response.read().decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"Search failed: SearXNG returned HTTP {exc.code}.") from exc
-    except socket.timeout as exc:
+        response = await client.get(
+            request.full_url, headers=dict(request.header_items()), timeout=timeout
+        )
+    except httpx.TimeoutException as exc:
         raise RuntimeError("Search failed: SearXNG request timed out.") from exc
-    except TimeoutError as exc:
-        raise RuntimeError("Search failed: SearXNG request timed out.") from exc
-    except urllib.error.URLError as exc:
-        if isinstance(exc.reason, socket.timeout):
-            raise RuntimeError("Search failed: SearXNG request timed out.") from exc
+    except httpx.HTTPError as exc:
         raise RuntimeError("Search failed: SearXNG instance is unreachable.") from exc
-
+    if response.status_code != 200:
+        raise RuntimeError(f"Search failed: SearXNG returned HTTP {response.status_code}.")
     try:
-        payload = json.loads(body)
-    except json.JSONDecodeError as exc:
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise ValueError("expected JSON object")
+    except ValueError as exc:
         raise RuntimeError("Search failed: SearXNG returned invalid JSON.") from exc
-
     return _extract_searxng_results(payload)
+
+
+async def _search_pages(
+    query: str, page_limit: float, cfg: dict, max_results: int, deadline: float,
+    check_abort: Optional[Callable], on_result: Optional[Callable],
+) -> list[dict[str, str]]:
+    def check_stop():
+        if check_abort and check_abort():
+            raise AbortError("Search aborted by user")
+
+    seen = set()
+    results = []
+    # Backend -> SearXNG is always direct. Only SearXNG proxies engine traffic.
+    async with httpx.AsyncClient(
+        trust_env=False, verify=bool(cfg.get("searxng_verify_tls", True)),
+        follow_redirects=True,
+    ) as client:
+        for page in range(1, max(1, int(cfg.get("searxng_max_pages") or 1)) + 1):
+            check_stop()
+            now = time.monotonic()
+            page_deadline = min(deadline, now + page_limit)
+            if now >= page_deadline:
+                if results:
+                    break
+                raise RuntimeError("Search failed: SearXNG request timed out.")
+            task = asyncio.create_task(
+                _fetch_searxng_page(query, min(page_limit, deadline - now), cfg, client, page)
+            )
+            try:
+                # The HTTP client's read timeout alone does not bound a stream
+                # of intermittent bytes. Stop closes the in-flight request too.
+                while not task.done():
+                    check_stop()
+                    remaining = page_deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise RuntimeError("Search failed: SearXNG request timed out.")
+                    await asyncio.wait({task}, timeout=min(.05, remaining))
+                check_stop()
+                if time.monotonic() >= page_deadline:
+                    raise RuntimeError("Search failed: SearXNG request timed out.")
+                items = task.result()
+            except AbortError:
+                raise
+            except Exception:
+                if not results:
+                    raise
+                break
+            finally:
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+            previous_count = len(results)
+            for item in items:
+                check_stop()
+                if time.monotonic() >= deadline:
+                    return results
+                key = _normalize_searxng_result_url(item.get("url", ""))
+                if not key or key in seen:
+                    continue
+                seen.add(key)
+                results.append(item)
+                if on_result is not None:
+                    on_result(item)
+                if len(results) >= max_results:
+                    return results
+            if len(results) == previous_count:
+                break
+    return results
 
 
 def _search_with_searxng(
     query: str,
-    timeout: int,
+    timeout: float,
     cfg: dict,
     max_results: int,
+    *,
+    check_abort: Optional[Callable] = None,
+    on_result: Optional[Callable] = None,
+    deadline: Optional[float] = None,
 ) -> list[dict[str, str]]:
-    """Execute a JSON search against the configured SearXNG instance."""
-    opener = _build_searxng_opener(
-        verify_tls=bool(cfg.get("searxng_verify_tls", True)),
-    )
+    """Share one deadline across all pages and optionally stream unique hits."""
+    if deadline is None:
+        deadline = time.monotonic() + timeout
 
-    max_pages = max(1, int(cfg.get("searxng_max_pages") or 1))
-    target_results = max(1, int(max_results or 1))
-    seen_urls: set[str] = set()
-    results: list[dict[str, str]] = []
+    def run():
+        return asyncio.run(_search_pages(
+            query, timeout, cfg, max_results, deadline, check_abort, on_result
+        ))
 
-    for pageno in range(1, max_pages + 1):
-        try:
-            page_results = _fetch_searxng_page(query, timeout, cfg, opener, pageno)
-        except Exception:
-            if pageno == 1:
-                raise
-            break
-
-        if not page_results:
-            break
-
-        new_results_count = 0
-        for item in page_results:
-            normalized_url = _normalize_searxng_result_url(item.get("url", ""))
-            if not normalized_url or normalized_url in seen_urls:
-                continue
-            seen_urls.add(normalized_url)
-            results.append(item)
-            new_results_count += 1
-            if len(results) >= target_results:
-                return results[:target_results]
-
-        if new_results_count == 0:
-            break
-
-    if not results:
-        raise LookupError("No search results found. SearXNG returned no usable results.")
-    return results[:target_results]
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return run()
+    # A synchronous tool can also be invoked from an existing event loop.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(run).result()
 
 
 def _html_unescape(text: str) -> str:
@@ -662,8 +729,47 @@ def _build_profile_attempts(primary_impersonate: Optional[str]) -> list[tuple[st
     return attempts
 
 
-def _build_cookie_jar_path(url: str) -> str:
-    """Build a stable cookie-jar path per host."""
+class WebCookieStore:
+    """Temporary, per-context curl cookies. Only created on the first fetch."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._directory = None
+
+    def directory(self) -> str:
+        with self._lock:
+            if self._directory is None:
+                self._directory = tempfile.TemporaryDirectory(prefix="agent-web-cookies-")
+            return self._directory.name
+
+    def clear(self):
+        with self._lock:
+            if self._directory is not None:
+                self._directory.cleanup()
+                self._directory = None
+
+
+_cookie_store = ContextVar("web_cookie_store", default=None)
+
+
+@contextmanager
+def use_web_cookies(session, session_id):
+    """Only a matching backend-bound context may reuse cookies."""
+    store = getattr(session, "web_cookies", None)
+    if not isinstance(store, WebCookieStore) or session.session_id != session_id:
+        store = None
+    token = _cookie_store.set(store)
+    try:
+        yield
+    finally:
+        _cookie_store.reset(token)
+
+
+def _build_cookie_jar_path(url: str) -> Optional[str]:
+    """Unbound calls only use the ephemeral per-attempt cookie jar."""
+    store = _cookie_store.get()
+    if store is None:
+        return None
     parsed = urllib.parse.urlparse(url)
     hostname = parsed.hostname or "default"
     default_port = {"http": 80, "https": 443}.get(parsed.scheme.lower())
@@ -671,16 +777,12 @@ def _build_cookie_jar_path(url: str) -> str:
     host_identity = (
         hostname if port is None or port == default_port else f"{hostname}:{port}"
     )
-    safe_host = re.sub(r"[^A-Za-z0-9._-]", "_", host_identity)
-    digest = hashlib.sha1(host_identity.encode("utf-8")).hexdigest()[:12]
-    cookie_dir = os.path.join("/tmp/opencode", "web_fetch_cookies")
-    os.makedirs(cookie_dir, mode=0o700, exist_ok=True)
-    os.chmod(cookie_dir, 0o700)
-    return os.path.join(cookie_dir, f"{safe_host}-{digest}.cookies")
+    digest = hashlib.sha256(host_identity.encode("utf-8")).hexdigest()
+    return os.path.join(store.directory(), f"{digest}.cookies")
 
 
 _cookie_jar_locks_guard = threading.Lock()
-_cookie_jar_locks: dict[str, threading.Lock] = {}
+_cookie_jar_locks = weakref.WeakValueDictionary()
 
 
 def _get_cookie_jar_lock(path: str) -> threading.Lock:
@@ -723,7 +825,7 @@ class _CurlAttemptWorkspace:
         stable_cookie_path: Optional[str],
         attempt_name: str,
     ) -> "_CurlAttemptWorkspace":
-        root = tempfile.mkdtemp(prefix=f"curl-{attempt_name}-", dir="/tmp/opencode")
+        root = tempfile.mkdtemp(prefix=f"curl-{attempt_name}-")
         try:
             os.chmod(root, 0o700)
             workspace = cls(
@@ -934,11 +1036,7 @@ def _build_curl_fetch_args(
     curl_args.extend(
         [
             "-w",
-            (
-                f"\n{_FETCH_META_MARKER}"
-                '{"status_code":%{http_code},"final_url":"%{url_effective}","content_type":"%{content_type}"}'
-                "\n"
-            ),
+            f"\n{_FETCH_META_MARKER}%{{json}}\n",
             "--",
             url,
         ]
@@ -1079,25 +1177,23 @@ def _parse_curl_fetch_output(
     body: Optional[str] = None,
 ) -> dict:
     """Parse curl body + write-out metadata payload."""
-    meta = {
-        "status_code": 0,
-        "final_url": requested_url,
-        "content_type": "",
-        "body": body if body is not None else stdout,
+    captured, marker, raw = stdout.partition(_FETCH_META_MARKER)
+    if not marker:
+        raise RuntimeError("Missing curl response metadata")
+    try:
+        # curl's JSON writer escapes arbitrary header values and URLs.
+        meta = json.loads(raw)
+        status = int(meta["http_code"])
+        if not 100 <= status <= 599:
+            raise ValueError("invalid HTTP status")
+    except (ValueError, TypeError, KeyError) as exc:
+        raise RuntimeError("Invalid curl response metadata") from exc
+    return {
+        "status_code": status,
+        "final_url": meta.get("url_effective") or requested_url,
+        "content_type": meta.get("content_type") or "",
+        "body": captured.rstrip() if body is None else body,
     }
-    if _FETCH_META_MARKER in stdout:
-        _, raw_meta = stdout.rsplit(_FETCH_META_MARKER, 1)
-        try:
-            parsed_meta = json.loads(raw_meta.strip())
-        except Exception:
-            parsed_meta = {}
-        meta.update(parsed_meta)
-    if body is None and _FETCH_META_MARKER in stdout:
-        captured_body, _ = stdout.rsplit(_FETCH_META_MARKER, 1)
-        meta["body"] = captured_body.rstrip()
-    if not meta.get("final_url"):
-        meta["final_url"] = requested_url
-    return meta
 
 
 def _fetch_with_curl(
@@ -1114,6 +1210,7 @@ def _fetch_with_curl(
     cookie_write_path: Optional[str] = None,
     max_response_bytes: int = _DEFAULT_CURL_MAX_RESPONSE_BYTES,
     allow_private_network: Optional[bool] = None,
+    initial_resolve: Optional[tuple[str, ...]] = None,
 ) -> dict:
     """Fetch a webpage via curl subprocess, validating every redirect hop for SSRF."""
     resolved_allow_private = (
@@ -1122,9 +1219,11 @@ def _fetch_with_curl(
         else bool(allow_private_network)
     )
     deadline = time.monotonic() + float(timeout)
-    _, resolve_entries = _validate_and_pin_fetch_target(
-        url, allow_private_network=resolved_allow_private, proxy=proxy
-    )
+    resolve_entries = initial_resolve
+    if resolve_entries is None:
+        resolve_entries = _resolve_before_deadline(
+            url, resolved_allow_private, proxy, deadline, check_abort
+        )
 
     workspace = None
     if not header_path or not body_path or not stderr_path:
@@ -1187,10 +1286,8 @@ def _fetch_with_curl(
                     if hop >= _MAX_FETCH_REDIRECTS:
                         raise RuntimeError("too many redirects")
                     next_url = urllib.parse.urljoin(current_url, location)
-                    _, resolve_entries = _validate_and_pin_fetch_target(
-                        next_url,
-                        allow_private_network=resolved_allow_private,
-                        proxy=proxy,
+                    resolve_entries = _resolve_before_deadline(
+                        next_url, resolved_allow_private, proxy, deadline, check_abort
                     )
                     current_url = next_url
                     continue
@@ -1199,7 +1296,7 @@ def _fetch_with_curl(
                 body = Path(body_path).read_bytes().decode("utf-8", errors="replace")
             except (FileNotFoundError, OSError):
                 body = ""
-            response = _parse_curl_fetch_output(stdout, current_url, body=body)
+            response = dict(meta_only, body=body)
             break
 
         if not response or not response.get("body"):
@@ -1231,6 +1328,7 @@ def _fetch_with_curl_hedged(
     headers: dict[str, str],
     cookie_jar_path: Optional[str],
     check_abort: Optional[Callable] = None,
+    initial_resolve: Optional[tuple[str, ...]] = None,
 ) -> dict:
     """Run at most two header-aware curl attempts within one total budget."""
     total_timeout = float(timeout)
@@ -1250,10 +1348,12 @@ def _fetch_with_curl_hedged(
     max_response_bytes = max(1, max_response_bytes)
 
     allow_private_network = _is_private_network_fetch_allowed(cfg)
-    _validate_fetch_target_network(url, allow_private_network=allow_private_network)
-
     started_at = time.monotonic()
     deadline = started_at + total_timeout
+    if initial_resolve is None:
+        initial_resolve = _resolve_before_deadline(
+            url, allow_private_network, proxy, deadline, check_abort
+        )
     workspaces = _create_curl_hedge_workspaces(cookie_jar_path)
 
     cancel_events = [threading.Event(), threading.Event()]
@@ -1288,6 +1388,7 @@ def _fetch_with_curl_hedged(
             cookie_write_path=workspace.cookie_path,
             max_response_bytes=max_response_bytes,
             allow_private_network=allow_private_network,
+            initial_resolve=initial_resolve,
         )
 
     def select_winner(index: int) -> None:
@@ -1473,7 +1574,7 @@ def _fetch_with_curl_cffi(
         if allow_private_network is None
         else bool(allow_private_network)
     )
-    _validate_fetch_target_network(url, allow_private_network=resolved_allow_private)
+    # The worker validates and pins each hop before opening its connection.
     resolved_max_bytes = int(
         max_response_bytes or _DEFAULT_CURL_CFFI_MAX_RESPONSE_BYTES
     )
@@ -1496,7 +1597,6 @@ def _fetch_with_curl_cffi(
 def _fetch_with_curl_cffi_hedged(url, timeout, proxy, cfg, profile_attempts, check_abort=None):
     """Hedge isolated requests, cancel the loser and await acknowledged cleanup."""
     allow_private_network = _is_private_network_fetch_allowed(cfg)
-    _validate_fetch_target_network(url, allow_private_network=allow_private_network)
     deadline = time.monotonic() + float(timeout)
     delay = float(cfg.get('fetch_curl_cffi_hedge_delay_seconds') or float(timeout)/2)
     profiles = (profile_attempts or [('desktop', 'chrome')])[:2]
@@ -1941,21 +2041,28 @@ def _fetch_webpage_content(
     """Internal fetch path that raises structured exceptions for callers."""
     _validate_fetch_url(url)
     timeout = 30 if timeout is None else timeout
-    if timeout <= 0: raise TimeoutError("Fetch deadline exceeded")
+    if timeout <= 0:
+        raise TimeoutError("Fetch deadline exceeded")
     deadline = time.monotonic() + float(timeout)
+
     def remaining():
+        if check_abort and check_abort():
+            raise AbortError("Fetch aborted by user")
         value = deadline - time.monotonic()
-        if value <= 0: raise TimeoutError("Fetch deadline exceeded")
+        if value <= 0:
+            raise TimeoutError("Fetch deadline exceeded")
         return value
+
     cfg = dict(_get_fetch_config())
     allow_private_network = _is_private_network_fetch_allowed(cfg)
     cfg["allow_private_network_fetch"] = allow_private_network
-    _validate_fetch_target_network(url, allow_private_network=allow_private_network)
     fetch_proxy = _normalise_fetch_proxy(cfg.get("fetch_proxy"))
+    initial_resolve = _resolve_before_deadline(
+        url, allow_private_network, fetch_proxy, deadline, check_abort
+    )
     cfg["fetch_proxy"] = fetch_proxy
     primary_transport = _resolve_fetch_transport(cfg.get("fetch_transport")) or "curl"
     fallback_transport = _resolve_fetch_transport(cfg.get("fetch_fallback_transport"))
-    cookie_jar_path = _build_cookie_jar_path(url)
     retry_count = max(0, int(cfg.get("fetch_retry_count") or 0))
     retry_backoff = float(cfg.get("fetch_retry_backoff_seconds") or 0.0)
     min_text_chars = max(0, int(cfg.get("fetch_min_text_chars") or 0))
@@ -1975,134 +2082,104 @@ def _fetch_webpage_content(
     profile_attempts = _build_profile_attempts(cfg.get("fetch_impersonate"))
 
     last_error: Optional[Exception] = None
-    for transport_index, transport in enumerate(transports):
-        transport_profiles = (
-            [("desktop", "")] if transport == "curl_cffi" else [("desktop", "")]
-        )
-        transport_timeout = _resolve_transport_timeout_seconds(transport, cfg, remaining())
-        transport_retry_count = _resolve_transport_retry_count(
-            transport, cfg, retry_count
-        )
-        should_fallback_transport = False
-        for profile_name, impersonate in transport_profiles:
-            profile_blocked = False
-            headers = dict(_BROWSER_PROFILES[profile_name])
-            for attempt in range(transport_retry_count + 1):
-                if check_abort and check_abort():
-                    raise AbortError("Fetch aborted by user")
+    for transport in transports:
+        transport_retry_count = _resolve_transport_retry_count(transport, cfg, retry_count)
+        for attempt in range(transport_retry_count + 1):
+            try:
+                transport_timeout = _resolve_transport_timeout_seconds(transport, cfg, remaining())
+                cookie_jar_path = None
+                if transport == "crawl4ai":
+                    response = _fetch_with_crawl4ai(
+                        url=url,
+                        timeout=transport_timeout,
+                        cfg=cfg,
+                        check_abort=check_abort,
+                    )
+                elif transport == "curl_cffi":
+                    response = _fetch_with_curl_cffi_hedged(
+                        url=url,
+                        timeout=transport_timeout,
+                        proxy=fetch_proxy,
+                        cfg=cfg,
+                        profile_attempts=profile_attempts,
+                        check_abort=check_abort,
+                    )
+                elif transport == "curl":
+                    cookie_jar_path = _build_cookie_jar_path(url)
+                    response = _fetch_with_curl_hedged(
+                        url=url,
+                        timeout=transport_timeout,
+                        proxy=fetch_proxy,
+                        cfg=cfg,
+                        headers=dict(_BROWSER_PROFILES["desktop"]),
+                        cookie_jar_path=cookie_jar_path,
+                        initial_resolve=initial_resolve,
+                        check_abort=check_abort,
+                    )
+                else:
+                    raise RuntimeError(f"unsupported fetch transport: {transport}")
 
+                curl_workspace = response.pop("_curl_hedge_workspace", None)
+                curl_cookie_candidate = response.pop("_curl_cookie_candidate", None)
+                response.pop("_curl_completed_at", None)
                 try:
-                    transport_timeout = _resolve_transport_timeout_seconds(transport, cfg, remaining())
-                    if transport == "crawl4ai":
-                        response = _fetch_with_crawl4ai(
-                            url=url,
-                            timeout=transport_timeout,
-                            cfg=cfg,
-                            check_abort=check_abort,
-                        )
-                    elif transport == "curl_cffi":
-                        response = _fetch_with_curl_cffi_hedged(
-                            url=url,
-                            timeout=transport_timeout,
-                            proxy=fetch_proxy,
-                            cfg=cfg,
-                            profile_attempts=profile_attempts,
-                            check_abort=check_abort,
-                        )
-                    elif transport == "curl":
-                        response = _fetch_with_curl_hedged(
-                            url=url,
-                            timeout=transport_timeout,
-                            proxy=fetch_proxy,
-                            cfg=cfg,
-                            headers=headers,
-                            cookie_jar_path=cookie_jar_path,
-                            check_abort=check_abort,
-                        )
-                    else:
-                        raise RuntimeError(f"unsupported fetch transport: {transport}")
+                    status = int(response.get("status_code") or 0)
+                    if not 200 <= status < 300:
+                        raise RuntimeError(f"HTTP {status} returned for {url}")
+                    blocked = _looks_like_block_page(
+                        status,
+                        response.get("content_type", ""),
+                        response.get("body", ""),
+                        block_markers,
+                    )
 
-                    curl_workspace = response.pop("_curl_hedge_workspace", None)
-                    curl_cookie_candidate = response.pop("_curl_cookie_candidate", None)
-                    response.pop("_curl_completed_at", None)
-                    try:
-                        blocked = _looks_like_block_page(
-                            int(response.get("status_code") or 0),
-                            response.get("content_type", ""),
-                            response.get("body", ""),
-                            block_markers,
-                        )
-
-                        if blocked:
-                            last_error = RuntimeError("blocked or challenge page")
-                            if transport == "curl_cffi":
-                                profile_blocked = True
-                                break
-                            if transport_index < len(transports) - 1:
-                                should_fallback_transport = True
-                                break
-                            break
-                        extracted_text = _extract_response_text(
-                            response.get("body", ""),
-                            response.get("content_type", ""),
-                            min_text_chars,
-                            enable_readability_fallback,
-                            timeout=remaining(), check_abort=check_abort,
-                        )
-
-                        if not extracted_text:
-                            raise RuntimeError("empty extracted content")
-                        if _looks_like_low_quality_text(
-                            extracted_text,
-                            quality_min_text_chars,
-                            quality_min_text_lines,
-                        ):
-                            raise RuntimeError("low quality extracted content")
-
-                        extracted_text = _truncate_extracted_text(extracted_text)
-                        final_url = response.get("final_url") or url
-                        if (
-                            curl_workspace is not None
-                            and curl_cookie_candidate
-                            and cookie_jar_path
-                        ):
-                            _publish_curl_cookie_candidate(
-                                curl_cookie_candidate,
-                                cookie_jar_path,
-                            )
-                        return _format_fetch_output(final_url, extracted_text)
-                    finally:
-                        if curl_workspace is not None:
-                            curl_workspace.cleanup()
-                except AbortError:
-                    raise
-                except FetchSecurityError:
-                    raise
-                except TimeoutError as exc:
-                    last_error = exc
-                    if attempt >= transport_retry_count:
+                    if blocked:
+                        last_error = RuntimeError("blocked or challenge page")
                         break
-                    if retry_backoff > 0:
-                        _sleep_with_abort(
-                            min(retry_backoff * (2**attempt), remaining()),
-                            check_abort=check_abort,
-                        )
-                except Exception as exc:
-                    last_error = exc
-                    if attempt >= transport_retry_count:
-                        break
-                    if retry_backoff > 0:
-                        _sleep_with_abort(
-                            min(retry_backoff * (2**attempt), remaining()),
-                            check_abort=check_abort,
-                        )
+                    extracted_text = _extract_response_text(
+                        response.get("body", ""),
+                        response.get("content_type", ""),
+                        min_text_chars,
+                        enable_readability_fallback,
+                        timeout=remaining(), check_abort=check_abort,
+                    )
 
-            if should_fallback_transport:
-                break
-            if transport == "curl_cffi" and profile_blocked:
-                continue
-        if should_fallback_transport:
-            continue
+                    if not extracted_text:
+                        raise RuntimeError("empty extracted content")
+                    if _looks_like_low_quality_text(
+                        extracted_text,
+                        quality_min_text_chars,
+                        quality_min_text_lines,
+                    ):
+                        raise RuntimeError("low quality extracted content")
+
+                    remaining()  # Never publish cookies after Stop or expiry.
+                    extracted_text = _truncate_extracted_text(extracted_text)
+                    final_url = response.get("final_url") or url
+                    if (
+                        curl_workspace is not None
+                        and curl_cookie_candidate
+                        and cookie_jar_path
+                    ):
+                        _publish_curl_cookie_candidate(
+                            curl_cookie_candidate,
+                            cookie_jar_path,
+                        )
+                    return _format_fetch_output(final_url, extracted_text)
+                finally:
+                    if curl_workspace is not None:
+                        curl_workspace.cleanup()
+            except (AbortError, FetchSecurityError):
+                raise
+            except Exception as exc:
+                last_error = exc
+                if attempt >= transport_retry_count:
+                    break
+                if retry_backoff > 0:
+                    _sleep_with_abort(
+                        min(retry_backoff * (2**attempt), remaining()),
+                        check_abort=check_abort,
+                    )
 
     if last_error is None:
         raise RuntimeError("empty response")
@@ -2141,17 +2218,19 @@ def web_search(
     if check_abort and check_abort():
         return "搜索已被用户中止"
 
+    if not query or not query.strip():
+        return "错误: 搜索查询不能为空"
+    if isinstance(max_results, bool) or not isinstance(max_results, int) or max_results <= 0:
+        return "错误: max_results 必须为正整数"
+
     try:
         results = _search_with_searxng(
-            query,
-            int(resolved_timeout),
-            cfg,
-            max_results=max_results,
-        )[:max_results]
+            query, resolved_timeout, cfg, max_results=max_results, check_abort=check_abort,
+        )
+        if not results:
+            return "No search results found. SearXNG returned no usable results."
     except AbortError:
         return "搜索已被用户中止"
-    except LookupError as exc:
-        return str(exc)
     except Exception as exc:
         return str(exc)
 

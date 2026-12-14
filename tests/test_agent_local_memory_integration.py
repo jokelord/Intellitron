@@ -3,6 +3,7 @@ import asyncio
 import json
 import sys
 from copy import deepcopy
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 from unittest.mock import patch
@@ -283,15 +284,17 @@ async def test_prospective_task_budget_matches_actual_model_task_envelope(tmp_pa
     tokenizer.apply_chat_template = record
     monkeypatch.setattr(TokenCounter, "get", lambda **_: SimpleNamespace(
         _use_real_tokenizer=True, _tokenizer=tokenizer))
-    validator = runner._local_memory_context_validator(session, None, False)
+    when = datetime.fromisoformat("2026-12-12T07:08:09.123456+05:30")
+    validator = runner._local_memory_context_validator(session, None, False, turn_stamp=when.isoformat())
     fits = validator("x")
     assert not session.agent.memory.steps
-    await runner.run_sync(session.session_id, "x", enable_local_memory=False)
+    await runner.run_sync(session.session_id, "x", enable_local_memory=False, received_at=when)
     actual = [message_to_template(message) for message in service.chat.call_args.kwargs["messages"]]
-    assert actual[-1]["content"] == [{"type": "text", "text": "New task:\nx"}]
+    assert actual[-1]["content"][0]["text"].startswith("New task:\nx\n\n[Turn context]")
+    assert when.isoformat() in actual[-1]["content"][0]["text"]
     assert seen[0] == actual
     # Bare x plus five reserved output tokens fits, but the actual TaskStep
-    # envelope brings the request to nine tokens and must reject enrichment.
+    # envelope and the turn context exceed the budget.
     assert fits is False
 
 
@@ -308,7 +311,6 @@ async def test_routed_memory_budget_certifies_target_prefix_before_freezing(monk
     if not Path(cfg.model.model_path, "tokenizer_config.json").is_file():
         pytest.skip("configured local inference tokenizer artifact is unavailable")
     tokenizer = AutoTokenizer.from_pretrained(cfg.model.model_path, local_files_only=True, trust_remote_code=False)
-    monkeypatch.setattr("backend.agent.agent_runner._build_runtime_time_context", lambda: "Fixed test clock")
     monkeypatch.setattr(TokenCounter, "get", lambda **_: SimpleNamespace(
         _use_real_tokenizer=True, _tokenizer=tokenizer))
     enriched = RAW + "\n\n[reference]\n" + "记忆：部署记录顺序固定为版本、启动参数、验证结果。" * 100
@@ -359,7 +361,7 @@ async def test_routed_memory_budget_certifies_target_prefix_before_freezing(monk
     pristine.config.agent.coordinator_1_routing_max_tokens = 128
     pristine.config.sglang.max_context_length = limit
     session = pristine.get_or_create_session(str(uuid4()), None)
-    before = (session.agent, session.active_agent, session.runtime_context, session.capability,
+    before = (session.agent, session.active_agent, session.receipt_clock, session.capability,
               session.event_hub, list(session.agent.memory.steps), dict(session.behavior_records))
     all_tool_bindings = [dict(vars(tool)) for tool in ALL_TOOLS]
     live_tool_bindings = [dict(vars(tool)) for tool in session.agent.tools.values()]
@@ -378,7 +380,7 @@ async def test_routed_memory_budget_certifies_target_prefix_before_freezing(monk
     # in a detached target shape, rather than estimated from router metadata.
     assert any(body[0] == messages[0] and tools == target["tools"]
                for body, tools in budget_requests)
-    assert before == (session.agent, session.active_agent, session.runtime_context, session.capability,
+    assert before == (session.agent, session.active_agent, session.receipt_clock, session.capability,
                       session.event_hub, list(session.agent.memory.steps), dict(session.behavior_records))
     assert [dict(vars(tool)) for tool in ALL_TOOLS] == all_tool_bindings
     assert [dict(vars(tool)) for tool in session.agent.tools.values()] == live_tool_bindings
@@ -515,6 +517,9 @@ async def test_handoff_reuses_same_prepared_snapshot(stream, protocol):
     tasks = [s.task for s in session.agent.memory.steps if isinstance(s, TaskStep)]
     assert tasks and all(ENRICHED in task for task in tasks)
     assert len(requests) == 2
+    assert "[Turn context]" not in _messages_text(requests[0]["messages"][-1:])
+    assert _messages_text(requests[1]["messages"][-1:]).count("[Turn context]") == 1
+    assert _messages_text(requests[1]["messages"][-1:]).count("final_answer") == 1
     assert len([event for event in session.timeline_events
         if event.get("kind") == "local_memory_retrieved"]) == 1
 
@@ -972,9 +977,11 @@ async def test_clear_historical_memories_survives_vision_placeholder_replacement
     commit_agent_history_image_omission(session, staged)
     replaced = next(step for step in session.agent.memory.steps if isinstance(step, TaskStep))
     assert getattr(replaced, "_local_memory_cleared_task", None) == RAW
+    assert replaced._turn_context_block == first_task._turn_context_block
 
     await runner.run_sync(sid, "Next turn.", enable_local_memory=True)
     tasks = [step for step in session.agent.memory.steps if isinstance(step, TaskStep)]
     assert tasks[0].task == RAW
     assert getattr(tasks[0], "historical_image_placeholder", "")
     assert tasks[1].task == ENRICHED
+    assert first_task._turn_context_block in _messages_text(service.chat.call_args.kwargs["messages"])

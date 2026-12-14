@@ -99,27 +99,29 @@ def test_openai_proxy_provider_accepts_tools_and_request_id():
 
 @pytest.mark.parametrize("provider_class", [SGLangProvider, VLLMProvider, OpenAICompatibleProxyProvider])
 @pytest.mark.parametrize("preserve_prompt_shape", [False, True])
-def test_service_centralizes_runtime_context_for_all_providers(
+def test_service_preserves_user_turn_context_for_all_providers(
     provider_class, preserve_prompt_shape
 ):
     config = get_config()
     provider = provider_class(config)
     service = LLMService(config=config)
     service._provider = provider
-    messages = [Message(role="system", content="SYSTEM"), Message(role="user", content="hello")]
+    user = "hello\n\n[Turn context]\nReceived at T1.\n[/Turn context]"
+    messages = [Message(role="system", content="SYSTEM"), Message(role="user", content=user)]
 
     with patch.object(provider, "is_loaded", return_value=True), patch.object(
         provider, "_sync_generate", return_value=MagicMock()
     ) as sync_generate:
         service.chat(
             messages,
-            runtime_context="RUNTIME",
             preserve_prompt_shape=preserve_prompt_shape,
         )
 
     request_messages = sync_generate.call_args.args[0]["messages"]
-    expected = "SYSTEM" if preserve_prompt_shape else "SYSTEM\n\nRUNTIME"
-    assert request_messages[0]["content"] == expected
+    assert request_messages == [
+        {"role": "system", "content": "SYSTEM"},
+        {"role": "user", "content": user},
+    ]
     assert messages[0].content == "SYSTEM"
 
 
@@ -379,14 +381,13 @@ def test_service_preserve_prompt_shape_skips_image_preparation(monkeypatch):
 @pytest.mark.parametrize(
     "provider_class", [SGLangProvider, VLLMProvider, OpenAICompatibleProxyProvider]
 )
-def test_providers_never_inject_runtime_context(provider_class):
+def test_providers_preserve_system_content(provider_class):
     config = get_config()
     provider = provider_class(config)
 
     with patch.object(provider, "_sync_generate", return_value=MagicMock()) as sync_generate:
         provider.generate(
             messages=[Message(role="system", content="BASE")],
-            runtime_context="RUNTIME",
             preserve_prompt_shape=True,
             stream=False,
         )
@@ -398,7 +399,6 @@ def test_providers_never_inject_runtime_context(provider_class):
     with patch.object(provider, "_sync_generate", return_value=MagicMock()) as sync_generate:
         provider.generate(
             messages=[Message(role="system", content="BASE")],
-            runtime_context="RUNTIME",
             preserve_prompt_shape=False,
             stream=False,
         )

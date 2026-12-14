@@ -2,8 +2,6 @@
 Prefix Cache Stability v2 — 回归与不变量测试
 
 本文件覆盖 v2 SPEC 提出的核心不变量：
-  - 同一 session 内 `_build_runtime_context_for_profile` 必须 session-pinned，
-    不能覆盖已冻结的 runtime_context。
   - 同一 session 同一 profile 两次构造 agent，其 system_prompt 字节级稳定。
   - `_activate_profile_agent` 不再向 `state["context_pack"]` 写入。
   - `_activate_secondary_handoff` 不再维护 `working_memory`。
@@ -45,65 +43,18 @@ def _make_runner(llm_service: MagicMock | None = None) -> AgentRunner:
 
 
 # ──────────────────────────────────────────────────────────────
-# T-6: runtime_context session-pinned
+# Receipt time belongs to user turns only
 # ──────────────────────────────────────────────────────────────
 
 
-def test_runtime_context_is_session_pinned_and_not_overwritten():
-    """同 session 第二次调用 _build_runtime_context_for_profile 必须返回同一字符串。"""
+def test_rebuilding_profile_preserves_clock_free_system_prompt():
     runner = _make_runner()
-
-    session = AgentSession(
-        session_id="pinned-runtime-context-session",
-        agent=MagicMock(),
-        mode="tool_calling",
-    )
-    assert session.runtime_context is None
-
-    first_value = runner._build_runtime_context_for_profile(
-        "basic_agent", session=session
-    )
-    assert first_value is not None
-    assert session.runtime_context == first_value
-
-    second_value = runner._build_runtime_context_for_profile(
-        "basic_agent", session=session
-    )
-    assert second_value == first_value
-    assert session.runtime_context == first_value
-
-
-def test_runtime_context_never_overrides_existing_value():
-    """即使用户已写入自定义 runtime_context，也绝不被覆盖。"""
-    runner = _make_runner()
-
-    session = AgentSession(
-        session_id="pinned-runtime-override-session",
-        agent=MagicMock(),
-        mode="tool_calling",
-    )
-    session.runtime_context = "Current local time: pinned-value"
-    result = runner._build_runtime_context_for_profile(
-        "basic_agent", session=session
-    )
-    assert result == "Current local time: pinned-value"
-    assert session.runtime_context == "Current local time: pinned-value"
-
-
-def test_coordinator_1_never_receives_runtime_context():
-    """coordinator_1 是纯路由 profile，按 SPEC §5.2 不应注入 runtime time。"""
-    runner = _make_runner()
-
-    session = AgentSession(
-        session_id="coordinator-1-no-runtime-session",
-        agent=MagicMock(),
-        mode="tool_calling",
-    )
-    result = runner._build_runtime_context_for_profile(
-        "coordinator_1", session=session
-    )
-    assert result is None
-    assert session.runtime_context is None
+    session = runner.get_or_create_session(None)
+    first = runner._build_profile_agent("basic_agent", session=session)
+    second = runner._build_profile_agent("basic_agent", session=session)
+    assert first.system_prompt == second.system_prompt
+    assert "Current local time:" not in first.system_prompt
+    assert "[Turn context]" not in first.system_prompt
 
 
 # ──────────────────────────────────────────────────────────────

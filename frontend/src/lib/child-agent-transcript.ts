@@ -1,3 +1,4 @@
+import { mergeOrchestrationProgress } from './orchestration-progress.ts';
 import { createClientStepId, type AgentStep, type ChildAgentStreamEvent } from './api.ts';
 
 export type ChildTranscriptStatus = 'connecting' | 'running' | 'completed' | 'failed' | 'aborted' | 'timeout' | 'disconnected';
@@ -64,6 +65,7 @@ export function childAgentStreamEventToStep(event: ChildAgentStreamEvent): Agent
     return {
       id: stringValue(event.step_id) ?? createClientStepId('orchestration'),
       step_type: 'orchestration',
+      ...(typeof event.orchestration_id === 'string' && { orchestration_id: event.orchestration_id }),
       orchestration_type: 'plan',
       stages: Array.isArray(event.stages) ? event.stages as AgentStep['stages'] : undefined,
     };
@@ -73,6 +75,7 @@ export function childAgentStreamEventToStep(event: ChildAgentStreamEvent): Agent
     return {
       id: stringValue(event.step_id) ?? createClientStepId('orchestration'),
       step_type: 'orchestration',
+      ...(typeof event.orchestration_id === 'string' && { orchestration_id: event.orchestration_id }),
       orchestration_type: 'update',
       orchestration_update: {
         call_id: stringValue(event.call_id) ?? '',
@@ -88,6 +91,7 @@ export function childAgentStreamEventToStep(event: ChildAgentStreamEvent): Agent
     return {
       id: stringValue(event.step_id) ?? createClientStepId('orchestration'),
       step_type: 'orchestration',
+      ...(typeof event.orchestration_id === 'string' && { orchestration_id: event.orchestration_id }),
       orchestration_type: 'done',
       orchestration_summary: {
         total: numberValue(event.total_tools) ?? numberValue(event.total) ?? 0,
@@ -95,6 +99,7 @@ export function childAgentStreamEventToStep(event: ChildAgentStreamEvent): Agent
         failed: numberValue(event.failed) ?? 0,
         skipped: numberValue(event.skipped) ?? 0,
         timeout: numberValue(event.timeout) ?? 0,
+        ...(typeof event.aborted === 'number' && { aborted: event.aborted }),
         duration_ms: numberValue(event.duration_ms) ?? 0,
       },
     };
@@ -310,41 +315,5 @@ export function mergeChildTranscriptStep(steps: AgentStep[], step: AgentStep): A
     return [...steps, step];
   }
 
-  if (step.orchestration_type === 'update' && step.orchestration_update) {
-    for (let index = steps.length - 1; index >= 0; index -= 1) {
-      const candidate = steps[index];
-      if (candidate.step_type === 'orchestration' && candidate.orchestration_type === 'plan' && candidate.stages) {
-        const updatedStages = candidate.stages.map((stage) => ({
-          ...stage,
-          tools: stage.tools.map((tool) => (
-            tool.call_id === step.orchestration_update!.call_id
-              ? { ...tool, ...step.orchestration_update!, status: step.orchestration_update!.status }
-              : tool
-          )),
-        }));
-        return [
-          ...steps.slice(0, index),
-          { ...candidate, stages: updatedStages },
-          ...steps.slice(index + 1),
-        ];
-      }
-    }
-    return steps;
-  }
-
-  if (step.orchestration_type === 'done' && step.orchestration_summary) {
-    for (let index = steps.length - 1; index >= 0; index -= 1) {
-      const candidate = steps[index];
-      if (candidate.step_type === 'orchestration' && candidate.orchestration_type === 'plan') {
-        return [
-          ...steps.slice(0, index),
-          { ...candidate, orchestration_summary: step.orchestration_summary },
-          ...steps.slice(index + 1),
-        ];
-      }
-    }
-    return steps;
-  }
-
-  return steps;
+  return mergeOrchestrationProgress(steps, step);
 }

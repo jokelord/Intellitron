@@ -155,6 +155,18 @@ def _curl_hedge_fetch_config():
     }
 
 
+@pytest.fixture
+def cookie_store():
+    from backend.tools.web_tools import use_web_cookies, WebCookieStore
+
+    session = types.SimpleNamespace(session_id="test", web_cookies=WebCookieStore())
+    try:
+        with use_web_cookies(session, session.session_id):
+            yield
+    finally:
+        session.web_cookies.clear()
+
+
 class TestWebFetchRobustness:
     @pytest.mark.parametrize("transport, mock_name", [
         ("curl", "_fetch_with_curl_hedged"),
@@ -633,7 +645,7 @@ class TestWebFetchRobustness:
         assert proc.terminate_calls == 1
         assert proc.wait_calls == 1
 
-    def test_cookie_jar_path_normalizes_equivalent_host_identity(self):
+    def test_cookie_jar_path_normalizes_equivalent_host_identity(self, cookie_store):
         from backend.tools.web_tools import _build_cookie_jar_path
 
         paths = {
@@ -643,7 +655,7 @@ class TestWebFetchRobustness:
             _build_cookie_jar_path("http://example.com:80/article"),
         }
 
-        assert len(paths) == 1
+        assert len(paths) == 1 and None not in paths
 
     def test_curl_large_body_does_not_block_on_stdout_pipe(self, tmp_path):
         from backend.tools.web_tools import _fetch_with_curl
@@ -1585,6 +1597,7 @@ class TestWebFetchRobustness:
                     {},
                     str(tmp_path / "cookies.txt"),
                     check_abort=MagicMock(return_value=True),
+                    initial_resolve=(),  # exercise cancellation after DNS
                 )
 
         assert executor.shutdown_calls == 1
@@ -1695,6 +1708,7 @@ class TestWebFetchRobustness:
                 {"fetch_curl_hedge_delay_seconds": 0.8},
                 {},
                 str(tmp_path / "cookies.txt"),
+                initial_resolve=(),  # simulated clock covers the race only
             )
 
         try:
@@ -2011,6 +2025,7 @@ class TestWebFetchRobustness:
         mock_get_fetch_config,
         mock_curl_hedged,
         mock_publish,
+        cookie_store,
     ):
         from backend.tools.web_tools import _build_cookie_jar_path, _fetch_webpage_content
 
@@ -2596,7 +2611,7 @@ class TestWebFetchRobustness:
 
         captured_search = {}
 
-        def fake_search(query, timeout, cfg, max_results=80):
+        def fake_search(query, timeout, cfg, max_results=80, check_abort=None):
             captured_search["timeout"] = timeout
             return [{"title": "T", "url": "https://example.com", "description": ""}]
 
@@ -2695,7 +2710,7 @@ class TestWebFetchRobustness:
             Path(args[out_idx]).write_text("pinned body", encoding="utf-8")
             stdout = (
                 f"\n{web_tools._FETCH_META_MARKER}"
-                '{"status_code":200,"final_url":"https://pinned.example.org/doc","content_type":"text/plain"}\n'
+                '{"http_code":200,"url_effective":"https://pinned.example.org/doc","content_type":"text/plain"}\n'
             )
             return stdout, "", 0
 

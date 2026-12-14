@@ -78,8 +78,8 @@ function harness(t: TestContext, init: Record<string, unknown> = {}, localBacken
     // job; here we mirror messages/settings exactly as the page composition does.
     state.messagesRef.current = state.messages;
     state.settingsRef.current = state.settings;
-    const voice = useConversationVoice({state, send, busy: options.busy, pendingAcceptance: options.pendingAcceptance, cycleRunning: options.cycleRunning});
-    const commands = useConversationCommands({state, pageMode: options.pageMode, busy: options.busy, cycleStatus: options.cycleStatus, send, voiceController: voice.voiceController, buildRuntimeTimeContext: () => 'Runtime pinned', client: {runCompact: async (body: any, event: any) => {compactRequests.push(body); await compactResponder(body, event);}}});
+    const voice = useConversationVoice({state, send, sendVoice: options.sendVoice, busy: options.busy, pendingAcceptance: options.pendingAcceptance, cycleRunning: options.cycleRunning});
+    const commands = useConversationCommands({state, pageMode: options.pageMode, busy: options.busy, cycleStatus: options.cycleStatus, send, voiceController: voice.voiceController, client: {runCompact: async (body: any, event: any) => {compactRequests.push(body); await compactResponder(body, event);}}});
     current = {state, ...voice, ...commands};
     return null;
   }
@@ -105,6 +105,132 @@ test('mounted local voice opens the authenticated configured backend port withou
 
 // Visibility is a reactive retry signal, while terminal/admission own resume.
 // Hiding a page must never suspend its existing user-activated capture graph.
+test('candidate rejection during live capture never resets the worklet', async t => {
+  const h = harness(t);
+  const socket = await h.start();
+  const worklet = h.worklets[0];
+  const messages = worklet.messages.length;
+  h.act(() => socket.event({type: 'utterance_error', code: 'candidate_timeout', message: 'candidate_timeout'}));
+  assert.equal(h.current.voiceController.state.phase, 'listening');
+  assert.equal(worklet.messages.length, messages);
+});
+
+test('keyboard cancels an outstanding permission request and disposes its late stream', async t => {
+  const h = harness(t);
+  const acquire = navigator.mediaDevices.getUserMedia;
+  let grant!: () => void;
+  const permission = new Promise<void>(resolve => {grant = resolve;});
+  navigator.mediaDevices.getUserMedia = async () => {await permission; return acquire();};
+  h.act(() => h.current.state.setVoiceConfig(h.config));
+  const activation = h.current.handleVoiceModeChange('voice');
+  await tick();
+  h.renderer.flush();
+  const cancellation = h.current.handleVoiceModeChange('keyboard');
+  grant();
+  await Promise.all([activation, cancellation]);
+  h.renderer.flush();
+  assert.equal(h.current.state.inputMode, 'keyboard');
+  assert.equal(h.current.voiceController.state.phase, 'keyboard');
+  assert.equal(h.tracks[0].stopped, true);
+  assert.equal(h.contexts.length, 0);
+  assert.equal(h.sockets.length, 0);
+});
+
+test('switching away from already inserted dictation keeps edits and releases replay once', async t => {
+  const h = harness(t);
+  const socket = await h.start('dictation', false);
+  h.act(() => h.current.state.setInput('draft '));
+  h.act(() => {
+    socket.event({type:'transcribing'});
+    socket.event({type:'replay_audio', utterance_id:'dictated', mime_type:'audio/wav', byte_length:8});
+    socket.event(new ArrayBuffer(8));
+    socket.event({type:'transcript', text:'new words', replay_utterance_id:'dictated'});
+  });
+  assert.equal(h.current.state.input, 'draft new words');
+  h.act(() => h.current.state.setInput('edited draft new words'));
+  await h.current.handleVoiceModeChange('keyboard');
+  h.renderer.flush();
+  assert.equal(h.current.state.input, 'edited draft new words');
+  assert.equal(h.current.state.pendingKeyboardVoiceReplayRef.current, null);
+  assert.equal(h.revoked.length, 1);
+});
+
+for (const reason of ['socket failure', 'Clear']) test(`dictation stops magic send after ${reason}`, async t => {
+  const h = harness(t);
+  const socket = await h.start('dictation');
+  h.act(() => h.current.state.setDictationMagicSendSettings({rules:[{text:'SEND', enabled:true}], pollIntervalMs:500}));
+  if (reason === 'Clear') {
+    const {clearConversation} = require('./conversation-actions.ts');
+    h.act(() => clearConversation({state:h.current.state, voice:h.current.voiceController, pageMode:'text',
+      resetDraft() {}, cancelPendingCycleStart() {}}));
+  } else h.act(() => socket.onerror());
+  await tick();
+  h.renderer.flush();
+  h.act(() => h.current.state.setInput('unsent SEND'));
+  for (const poll of h.intervals.values()) poll();
+  await tick();
+  assert.deepEqual(h.sends, []);
+  assert.equal(h.current.state.input, 'unsent SEND');
+  if (reason === 'Clear') assert.equal(h.current.state.inputMode, 'keyboard');
+});
+
+test('late Vision acceptance consumes only its original transcript, even if the next text is identical', async t => {
+  const {waitForVoiceAdmission} = require('./use-conversation-send.ts');
+  const commits: Array<() => void> = [];
+  const h = harness(t, {sendVoice: (_text: string, _replay: unknown, onAccepted: () => void) =>
+    waitForVoiceAdmission(async (commit: () => void) => {commits.push(commit);}, onAccepted)});
+  const socket = await h.start();
+  const receive = async () => {
+    h.act(() => {
+      socket.event({type:'transcribing'});
+      socket.event({type:'transcript', text:'repeat'});
+      socket.event({type:'state_changed', state:'buffering'});
+    });
+    await tick();
+    h.renderer.flush();
+    assert.equal(h.current.voiceController.state.pendingTranscript, 'repeat');
+  };
+  await receive();
+  h.options.busy = true;
+  h.refresh();
+  h.act(() => commits[0]());
+  assert.equal(h.current.voiceController.state.phase, 'paused_for_response');
+  assert.equal(h.current.voiceController.state.pendingTranscript, '');
+  h.options.busy = false;
+  h.refresh();
+  assert.equal(h.current.voiceController.state.phase, 'listening');
+  await receive();
+  h.act(() => commits[0]());
+  assert.equal(h.current.voiceController.state.pendingTranscript, 'repeat');
+  await h.current.handleVoiceModeChange('keyboard');
+  h.renderer.flush();
+  h.act(() => commits[1]());
+  assert.equal(h.current.voiceController.state.phase, 'keyboard');
+  assert.equal(h.current.state.input, 'repeat');
+});
+
+test('Clear releases rejected voice replay once and blocks stale acceptance', async t => {
+  const {clearConversation} = require('./conversation-actions.ts');
+  const h = harness(t, {sendVoice: async () => false});
+  const socket = await h.start();
+  h.act(() => {
+    socket.event({type:'transcribing'});
+    socket.event({type:'replay_audio', utterance_id:'unused', mime_type:'audio/wav', byte_length:8});
+    socket.event(new ArrayBuffer(8));
+    socket.event({type:'transcript', text:'retry me', replay_utterance_id:'unused'});
+  });
+  await tick();
+  h.renderer.flush();
+  const url = h.current.voiceController.state.pendingReplay.url;
+  assert.deepEqual(h.revoked, []);
+  h.act(() => clearConversation({state:h.current.state, voice:h.current.voiceController, pageMode:'text',
+    resetDraft() {}, cancelPendingCycleStart() {}}));
+  await tick();
+  h.renderer.flush();
+  assert.deepEqual(h.revoked, [url]);
+  assert.equal(h.current.voiceController.state.pendingReplay, null);
+});
+
 test('background terminal resumes retained voice while admission still gates capture', async (t) => {
   const h = harness(t);
   const socket = await h.start();
@@ -197,13 +323,13 @@ test('templates and keyboard commands reuse send and controlled slash state', as
   h.act(() => h.current.handleKeyDown(event('Enter', {ctrlKey: true}))); await tick(); assert.deepEqual(h.sends.at(-1), []);
 });
 
-test('manual compact uses paired Agent identity and exact Chat history body with pinned runtime', async (t) => {
+test('manual compact uses paired Agent identity and exact Chat history body', async (t) => {
   const h = harness(t);
-  h.act(() => {h.current.state.setMessages(history()); h.current.state.setSettings((s: any) => ({...s, systemPrompt: 'System'})); h.current.state.setRuntimeContextConfig({enable_runtime_time_context: true}); h.current.state.setRuntimeTimeContext('Pinned runtime'); h.current.state.setChatSessionId('chat-context');});
+  h.act(() => {h.current.state.setMessages(history()); h.current.state.setSettings((s: any) => ({...s, systemPrompt: 'System'})); h.current.state.setChatSessionId('chat-context');});
   const command = h.current.filteredSlashCommands[0];
   await h.current.handleSelectSlashCommand(command, '<Keep active task>'); h.renderer.flush();
   assert.equal(h.compactRequests[0].mode, 'chat'); assert.equal(h.compactRequests[0].session_id, 'chat-context');
-  assert.deepEqual(h.compactRequests[0].messages.map((m: any) => [m.role,m.content]), [['system','System\n\nPinned runtime'],['user','User request'],['assistant','Assistant answer']]);
+  assert.deepEqual(h.compactRequests[0].messages.map((m: any) => [m.role,m.content]), [['system','System'],['user','User request'],['assistant','Assistant answer']]);
   assert.equal(h.compactRequests[0].custom_instructions, 'Keep active task');
   h.act(() => {h.current.state.setSettings((s: any) => ({...s, agentMode: true})); h.current.state.setAgentSessionId('unpaired-identity');});
   await h.current.handleSelectSlashCommand(command); assert.equal(h.compactRequests.length, 1);

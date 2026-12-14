@@ -9,6 +9,8 @@ from dataclasses import replace
 
 from smolagents.memory import ActionStep
 
+from backend.agent.async_tool_manager import AsyncToolResultStep
+
 PLACEHOLDER = '[Tool feedback omitted by configuration; this placeholder is not a summary.]'
 BOUNDARY_REASON = 'tool_feedback_historical_text_omission'
 
@@ -19,6 +21,10 @@ def projected_observations(step):
 
 def projected_tool_results(step):
     return getattr(step, '_tool_feedback_canonical_results', getattr(step, 'canonical_tool_results', None))
+
+
+def projected_async_result_content(step) -> str:
+    return getattr(step, '_tool_feedback_content', step.content)
 
 
 def _omit_content(content, threshold):
@@ -58,6 +64,14 @@ def commit_historical_tool_feedback(session, settings) -> int:
     replacements = []
     count = 0
     for step in session.agent.memory.steps:
+        if isinstance(step, AsyncToolResultStep):
+            if step.status != 'completed':
+                continue
+            content = projected_async_result_content(step)
+            if isinstance(content, str) and content != PLACEHOLDER and len(content) > threshold:
+                replacements.append((step, '_tool_feedback_content', PLACEHOLDER))
+                count += 1
+            continue
         if not isinstance(step, ActionStep) or not step.tool_calls or step.error is not None:
             continue
         records = projected_tool_results(step) if native else None

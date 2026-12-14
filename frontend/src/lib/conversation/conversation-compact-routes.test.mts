@@ -15,6 +15,12 @@ for (const pageMode of ['text','vision'] as const) {
       await h.submitKeyboard('/compact');
       const request = h.calls.find(call => call.path === '/v1/compact/run');
       assert.ok(request);
+      assert.deepEqual(request.body.messages[0], {role:'system',content:'Route system'});
+      if (!agentMode) {
+        assert.equal(h.calls[0].body.enable_local_memory, false);
+        assert.equal(request.body.messages[1].metadata.chat_turn_ref, `chat:${h.calls[0].body.session_id}:1:user`);
+        assert.equal(request.body.messages[1].content, 'Original task');
+      }
       h.emitCompact(0,started('compact-first'));
       await h.settle();
 

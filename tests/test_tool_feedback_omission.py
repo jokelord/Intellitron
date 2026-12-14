@@ -27,7 +27,20 @@ class Transport:
 
     def chat(self, **kwargs):
         self.requests.append(kwargs)
-        return iter([{'content': 'Done.'}]) if kwargs['stream'] else GenerationResult(text='Done.')
+        tools = kwargs.get('tools') or []
+        msgs = kwargs.get('messages') or []
+        last_text = text_content(msgs[-1:]) if msgs else ''
+        is_answer_now = 'Answer Now' in last_text
+        has_native_final = any(
+            isinstance(t, dict) and t.get('function', {}).get('name') == 'final_answer'
+            for t in tools
+        )
+        reply = (
+            '<tool_call>\n<function=final_answer>\n<parameter=answer>\nDone.\n</parameter>\n</function>\n</tool_call>'
+            if has_native_final and not is_answer_now
+            else 'Done.'
+        )
+        return iter([{'content': reply}]) if kwargs['stream'] else GenerationResult(text=reply)
 
     def get_stream_usage(self, *args, **kwargs):
         return None

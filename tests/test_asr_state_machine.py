@@ -175,6 +175,40 @@ class FakeSileroModel:
         self.reset_count += 1
 
 
+def test_configured_onnx_resource_is_the_one_loaded_on_cpu(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from backend.asr import vad
+
+    resource = tmp_path / "custom.onnx"
+    resource.touch()
+    monkeypatch.setattr(vad.importlib.resources, "files", lambda package: tmp_path)
+    monkeypatch.setitem(sys.modules, "silero_vad", SimpleNamespace(load_silero_vad=lambda **kw: None))
+    monkeypatch.setitem(sys.modules, "silero_vad.utils_vad", SimpleNamespace(
+        OnnxWrapper=lambda path, force_onnx_cpu: (path, force_onnx_cpu),
+    ))
+    assert vad._load_silero_model("package://silero_vad/custom.onnx") == (str(resource), True)
+    for path in ("../custom.onnx", "/custom.onnx", "custom.jit"):
+        with np.testing.assert_raises(ValueError):
+            vad._load_silero_model("package://silero_vad/" + path)
+
+
+def test_timeout_consumes_silence_after_confirmation_in_same_capture_frame():
+    from backend.asr.models import IndexedAudioFrame, VadSpan
+    from backend.asr.state_machine import RecordingStateMachine
+
+    machine = RecordingStateMachine(
+        audio_config=audio_config().model_copy(update={"capture_frame_ms": 128}),
+        recording_config=recording_config(pretrigger_ms=0, end_no_voice_ms=96, trim_pad_ms=0, tail_ms=0),
+        trigger_config=trigger_config(), vad_config=vad_config(),
+    )
+    # The padded is_speech flag stays true for the full frame.
+    spans = [VadSpan(i * 512, (i + 1) * 512, 0.9 if i == 0 else 0.1, True) for i in range(4)]
+    frame = IndexedAudioFrame(np.arange(2048, dtype=np.float32), 0, 2048)
+    utterance, = completed(machine.accept(frame, -20, 0.1, True, vad_spans=spans))
+    np.testing.assert_array_equal(utterance.samples, frame.samples[:512])
+
+
 def test_silero_adapter_aggregates_exact_chunks_and_tracks_speech_edges():
     from backend.asr.vad import SileroVadAdapter
 
@@ -312,6 +346,23 @@ def test_no_voice_timeout_trims_verified_silence_but_keeps_pad():
     )
     assert utterance.metadata.silero_end_reason == "no_voice_timeout"
     assert utterance.metadata.duration_ms == kept * 1000.0 / SAMPLE_RATE
+
+
+def test_trim_with_tail_preserves_source_boundary_and_submitted_duration():
+    machine = build_machine(
+        pretrigger_ms=0, min_trigger_ms=20, end_no_voice_ms=20,
+        trim_pad_ms=0, tail_ms=10,
+    )
+    events = []
+    for i in range(3):
+        events.extend(feed_frame(machine, i, dbfs=-20, probability=0.9 if i == 0 else 0.1, speech=i == 0))
+    utterance, = completed(events)
+    np.testing.assert_array_equal(utterance.samples, np.r_[0:320, 640:800])
+    assert utterance.metadata.duration_ms == 30
+    assert utterance.metadata.recorded_samples == 480
+    assert utterance.end_sample_index == 800
+    machine.mark_committed(utterance)
+    assert machine.last_committed_sample_index == 800
 
 
 def test_mid_window_voice_resumes_full_audio_without_trim():

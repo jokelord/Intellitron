@@ -170,6 +170,18 @@ _SECRET_LIKE_EXEC_RE = re.compile(
 )
 _GLOB_CHARS = "*?[]"
 _MAX_GLOB_CHECKS = 10_000
+_DOCUMENT_COMMANDS = frozenset({"pandoc", "pdftoppm"})
+_PANDOC_FORMATS = {"markdown", "markdown_strict", "commonmark", "gfm", "docx", "html", "html5", "plain", "rst"}
+_PANDOC_VALUES = {
+    "-f": _PANDOC_FORMATS, "--from": _PANDOC_FORMATS,
+    "-t": _PANDOC_FORMATS, "--to": _PANDOC_FORMATS,
+    "--track-changes": {"accept", "reject", "all"},
+    "--wrap": {"auto", "none", "preserve"},
+}
+_PDFTOPPM_NUMERIC = {
+    "-f", "-l", "-r", "-rx", "-ry", "-scale-to", "-scale-to-x", "-scale-to-y",
+    "-x", "-y", "-W", "-H", "-sz",
+}
 _SHORT_PATH_OPTIONS = {
     "awk": "fiE",
     "cp": "t",
@@ -262,6 +274,13 @@ _PROTECTED_ENVIRONMENT_OVERRIDES = frozenset(
         "GIT_RECEIVE_PACK",
         "GIT_ASKPASS",
         "SSH_ASKPASS",
+        # These programs can load extra options outside the inspected argv.
+        "TAR_OPTIONS",
+        "UNZIP",
+        "UNZIPOPT",
+        "ZIPINFO",
+        "ZIPINFOOPT",
+        "RIPGREP_CONFIG_PATH",
         "CDPATH",
         "IFS",
         "SHELLOPTS",
@@ -271,6 +290,7 @@ _PROTECTED_ENVIRONMENT_OVERRIDES = frozenset(
 )
 _PROTECTED_ENVIRONMENT_PREFIXES = (
     "AGENT_GUI_",
+    "AGENT_PLAYWRIGHT_",
     "LD_",
     "DYLD_",
     "BASH_FUNC_",
@@ -920,7 +940,11 @@ class CommandPolicy:
                         )
                 idx += 1
 
-        if executable in self.file_executables:
+        # Enabling a converter in a custom allowlist must never skip its
+        # argument checks, even if the file command list was left empty.
+        if executable in self.file_executables or (
+            executable in _DOCUMENT_COMMANDS and self._executable_allowed(argv[0])
+        ):
             return self._check_file_arguments(
                 executable,
                 args,
@@ -982,6 +1006,7 @@ class CommandPolicy:
                     has_inline_program = True
                 if (
                     (executable in {"grep", "rg"} and opt_name == "--regexp")
+                    or (executable == "grep" and opt_name in {"--include", "--exclude", "--exclude-dir"})
                     or (executable == "sed" and opt_name == "--expression")
                     or (executable == "awk" and opt_name == "--source")
                     or (executable == "dpkg-deb" and opt_name == "--showformat")
@@ -1003,6 +1028,7 @@ class CommandPolicy:
                         expect_path_after_skip = True
                 elif (
                     (executable in {"grep", "rg", "sed", "awk"} and opt_name == "--file")
+                    or (executable == "grep" and opt_name == "--exclude-from")
                     or (executable == "jq" and opt_name == "--from-file")
                 ):
                     if separator:
@@ -1248,6 +1274,53 @@ class CommandPolicy:
                     break
         return None
 
+    @staticmethod
+    def _document_paths(executable: str, args: tuple[str, ...]) -> list[str] | None:
+        """Recognize local conversions only. Unknown options may launch other programs
+        or change which arguments are paths, so don't guess their arity.
+        """
+        paths = []
+        remaining = iter(args)
+        for arg in remaining:
+            if not arg.startswith("-") or arg == "-":
+                # Pandoc also accepts URLs and has special lua/server entry points.
+                if executable == "pandoc" and arg in {"lua", "server"}:
+                    return None
+                paths.append(arg)
+                continue
+            if executable == "pdftoppm":
+                if arg in _PDFTOPPM_NUMERIC:
+                    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", next(remaining, "")):
+                        return None
+                elif arg not in {
+                    "-v", "-h", "-help", "--help", "-q", "-progress", "-singlefile",
+                    "-jpeg", "-png", "-gray", "-mono", "-tiff", "-o", "-e",
+                    "-cropbox", "-hide-annotations", "-forcenum",
+                }:
+                    return None
+                continue
+
+            if arg in {"--version", "-v", "--help", "-h", "--sandbox", "--standalone", "-s", "--toc"}:
+                continue
+            if arg.startswith("--"):
+                option, sep, value = arg.partition("=")
+                if not sep:
+                    value = next(remaining, "")
+            else:
+                option, value = arg[:2], arg[2:] or next(remaining, "")
+            if option in {"-o", "--output", "--reference-doc"}:
+                # PDF output implicitly launches a PDF engine even without --pdf-engine.
+                if value.lower().endswith(".pdf"):
+                    return None
+                paths.append(value)
+            elif value not in _PANDOC_VALUES.get(option, ()):
+                return None
+        if executable == "pdftoppm" and len(paths) > 2:
+            return None
+        if any(not path or re.match(r"^[a-zA-Z][\w+.-]*:", path) for path in paths):
+            return None
+        return paths
+
     def _check_file_arguments(
         self,
         executable: str,
@@ -1267,7 +1340,37 @@ class CommandPolicy:
         ):
             return self._deny(mode, "dynamic_command_path", dynamic_reason)
 
-        indexed_candidates = list(self._indexed_file_argument_candidates(executable, args))
+        work_dirs = work_dirs or ((self.work_dir,) if self.work_dir is not None else ())
+        if executable in _DOCUMENT_COMMANDS:
+            # Shell expansion can turn one input into additional options or shift
+            # the output prefix. Resolve only standalone, unquoted ~/ operands.
+            if arg_tokens is not None:
+                if any(token.has_unquoted_glob for token in arg_tokens):
+                    return self._deny(mode, "dynamic_command_path", "use literal document paths")
+                args = tuple(self.expand_shell_tilde_path(tok, self.shell_home) for tok in arg_tokens)
+            operands = self._document_paths(executable, args)
+            if operands is None:
+                return self._deny(
+                    mode, "unsupported_document_arguments",
+                    "use local document paths and built-in formats, e.g. pandoc -t markdown file.docx "
+                    "or pdftoppm -jpeg -r 80 file.pdf page",
+                )
+            if any(path.startswith("~") for path in operands):
+                return self._deny(mode, "dynamic_command_path", "use absolute or relative document paths")
+            if executable == "pdftoppm" and len(operands) == 2:
+                # Poppler appends a page number and extension. Check existing
+                # generated names too, including links to targets outside roots.
+                prefix = operands[1]
+                if self._has_glob_chars(prefix):
+                    return self._deny(mode, "dynamic_command_path", "use a literal page prefix")
+                suffix = ".*" if "-singlefile" in args else "-*.*"
+                decision = self._validate_bounded_glob(prefix + suffix, work_dirs, mode)
+                if decision is not None:
+                    return decision
+            indexed_candidates = list(enumerate(operands))
+            arg_tokens = None
+        else:
+            indexed_candidates = list(self._indexed_file_argument_candidates(executable, args))
         candidate_indices = {arg_index for arg_index, _ in indexed_candidates}
 
         if arg_tokens is not None:
@@ -1275,7 +1378,6 @@ class CommandPolicy:
                 if token.has_unquoted_glob and idx not in candidate_indices:
                     return self._deny(mode, "dynamic_command_path", dynamic_reason)
 
-        work_dirs = work_dirs or ((self.work_dir,) if self.work_dir is not None else ())
         if not work_dirs or not self.file_roots:
             return self._deny(
                 mode,
@@ -1285,6 +1387,17 @@ class CommandPolicy:
         try:
             paths = list(work_dirs)
             for arg_index, raw_argument in indexed_candidates:
+                # Bash leaves quoted or escaped ~/ literal. An option value
+                # extracted from a larger token is not a standalone ~/ word either.
+                if (
+                    mode == "restricted_shell"
+                    and (raw_argument == "~" or raw_argument.startswith("~/"))
+                    and (arg_tokens is None or not arg_tokens[arg_index].has_unquoted_tilde_prefix)
+                ):
+                    return self._deny(
+                        mode, "dynamic_command_path",
+                        "use an absolute path or an unquoted ~/ prefix, e.g. ~/\"my file\"",
+                    )
                 is_unquoted_glob = (
                     mode == "restricted_shell"
                     and arg_tokens is not None
@@ -1656,7 +1769,8 @@ class CommandPolicy:
                             "unsupported_command_substitution",
                             "command and process substitution are not supported",
                         )
-                    if dch == "$":
+                    # A final $ inside double quotes is literal (e.g. grep "name$").
+                    if dch == "$" and not command.startswith('"', i + 1):
                         word_has_dynamic_expansion = True
                     elif dch == "\n":
                         saw_quoted_newline = True
@@ -1672,7 +1786,9 @@ class CommandPolicy:
                         "invalid_shell", "shell quoting is malformed"
                     )
                 continue
-            if not in_word and ch == "~" and i + 1 < n and command[i + 1] == "/":
+            if not in_word and ch == "~" and (
+                i + 1 == n or command[i + 1] in "/ \t\n|&;<>"
+            ):
                 word_has_unquoted_tilde_prefix = True
             in_word = True
             if ch in "${}":

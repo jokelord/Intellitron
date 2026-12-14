@@ -178,7 +178,7 @@ Tools are filtered by Agent profile, configuration, and security rules. `basic_a
 | `glob` / `grep` | Search allowlisted directories by path patterns or content regular expressions |
 | `exec_command` | Execute commands subject to security policy |
 | `check_process` | Query matching running processes |
-| `playwright-browser-skill` | Perform session-isolated browser automation with Playwright in the project's `.sglang` Python environment; invoke the Skill entry point through `exec_command` |
+| `playwright-browser-skill` | Run Playwright through `exec_command` in the project's `.sglang` environment and reuse a configured Chromium profile |
 | `list_skills` / `read_skill` | Discover and read built-in Skill procedures |
 | `web_fetch` | Fetch a specified web page |
 | `search_and_fetch` | Search the web and fetch result bodies concurrently |
@@ -187,6 +187,14 @@ Tools are filtered by Agent profile, configuration, and security rules. `basic_a
 | `dispatching_parallel_agent` | Available only to `manager_agent`; dispatch one `basic_agent` child per call |
 
 Internal controls such as `final_answer` are not user-configurable core tools. Runtime filtering determines which tools actually appear in a profile's prompt and API schema. The legacy `playwright-cli` / `npx playwright-cli` commands are no longer routed through `exec_command`; browser automation must read and use `playwright-browser-skill`.
+
+### Playwright sign-in
+
+In [Agent operations](config/config-agent-operation.yaml), `agent.playwright_profile_dir` points to an existing Chromium user data directory containing `Local State`. Use the parent of `Default`. The current settings pair `~/snap/chromium/common/chromium/` with `playwright_executable_path: /snap/bin/chromium` to retain Snap's browser version and keyring settings. Restart the backend and start a new Agent session after changes.
+
+Sign in once in Chromium and quit it completely before using the Agent. All authorized Agent sessions share the account, one at a time. Use `close-all` to release the directory. If you see `browser_profile_in_use`, quit the browser holding it and leave lock files intact. Sites may require another sign-in after expiry.
+
+Run the Skill's `--probe-runtime` through the Agent to check for `profile=shared` and the configured executable. Standalone terminal launches do not load Agent settings. Set `playwright_profile_dir` to `null` to restore per-session isolation.
 
 ## Configuration files
 

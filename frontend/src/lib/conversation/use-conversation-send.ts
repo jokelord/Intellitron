@@ -7,6 +7,24 @@ import type { ConversationState } from './use-conversation-state.ts';
 export interface ConversationDraft {
   text: string;
   images: string[];
+  replay?: Message['voiceReplay'];
+}
+
+/** A queued or committed turn owns the transcript immediately. Returning
+ * before either point leaves the original text and replay available to retry. */
+export function waitForVoiceAdmission(
+  send: (accept: () => void) => Promise<void>,
+  onAccepted?: () => void,
+): Promise<boolean> {
+  return new Promise((resolve, reject) => {
+    let accepted = false;
+    send(() => {
+      if (accepted) return;
+      accepted = true;
+      onAccepted?.();
+      resolve(true);
+    }).then(() => resolve(false), reject);
+  });
 }
 export function snapshotConversationDraft(text: string, images: readonly string[] = []): ConversationDraft {
   return {
@@ -79,6 +97,12 @@ export function useConversationSend(options: {
   const latest = useRef(options);
   latest.current = options;
   const [messageQueue, setMessageQueue] = useState<ConversationDraft[]>([]);
+  const queuedReplays = useRef(new Set<NonNullable<Message['voiceReplay']>>());
+  const clearMessageQueue = () => {
+    queuedReplays.current.forEach(latest.current.state.releaseVoiceReplayRef.current);
+    queuedReplays.current.clear();
+    setMessageQueue([]);
+  };
   useEffect(() => {
     if (options.busy || messageQueue.length === 0)
       return;
@@ -88,6 +112,7 @@ export function useConversationSend(options: {
       if (current.isBusyNow())
         return;
       setMessageQueue(previous => previous[0] === draft ? previous.slice(1) : previous);
+      if (draft.replay) queuedReplays.current.delete(draft.replay);
       current.state.setInput(draft.text);
       current.restoreImages?.([...draft.images], draft);
       void current.sendQueued(draft);
@@ -99,6 +124,7 @@ export function useConversationSend(options: {
     const queued = deferImperativeAgentSend(current.isBusyNow, () => {
       const draft = snapshotConversationDraft(text, images);
       onQueued?.(draft);
+      if (draft.replay) queuedReplays.current.add(draft.replay);
       setMessageQueue(previous => [...previous, draft]);
       current.state.setInput('');
       current.restoreImages?.([]);
@@ -109,6 +135,7 @@ export function useConversationSend(options: {
   return {
     messageQueue,
     setMessageQueue,
+    clearMessageQueue,
     enqueueIfBusy
   };
 }

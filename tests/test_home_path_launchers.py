@@ -235,6 +235,8 @@ def test_asr_launcher_expands_tilde_config_and_exits_for_typed_disabled_config(
     for name in (
         "3_optional_start_ASR_sglang.sh",
         "_workspace_paths.sh",
+        "_security_preflight.sh",
+        "security_admin.py",
         "asr_preflight.py",
     ):
         (scripts / name).write_bytes((PROJECT_ROOT / "scripts" / name).read_bytes())
@@ -247,6 +249,9 @@ def test_asr_launcher_expands_tilde_config_and_exits_for_typed_disabled_config(
         (project / "backend" / "asr" / name).write_bytes((PROJECT_ROOT / "backend" / "asr" / name).read_bytes())
     (project / "backend" / "asr" / "config.py").write_bytes(
         (PROJECT_ROOT / "backend" / "asr" / "config.py").read_bytes()
+    )
+    (project / "backend" / "security").symlink_to(
+        PROJECT_ROOT / "backend" / "security", target_is_directory=True
     )
     (fake_python_dir / "activate").write_text(":\n", encoding="utf-8")
     argv_log = tmp_path / "asr-python-argv.txt"
@@ -273,6 +278,7 @@ def test_asr_launcher_expands_tilde_config_and_exits_for_typed_disabled_config(
         env={
             **os.environ,
             "HOME": str(home),
+            "LLM_OVERALL_CONFIG": str(config_dir / "config-overall.yaml"),
             "ASR_CONFIG_PATH": "~/asr.yaml",
             "ASR_LOG_DIR": "~/launcher-logs",
             "ASR_TEST_ARGV": str(argv_log),

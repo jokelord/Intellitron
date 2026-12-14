@@ -7,7 +7,7 @@ import {authenticatedFetch} from './access-security.ts';
  */
 
 import { getChatRequestHistoryStartRef } from './local-memory.ts';
-import { buildCompactMetadata, buildMergedSystemContent, projectChatMessagesWithTransportRefs, type Message } from "./message-types.ts";
+import { buildCompactMetadata, configuredSystemPrompt, projectChatMessagesWithTransportRefs, type Message } from "./message-types.ts";
 
 export type CompactClientEvent =
   | {
@@ -104,39 +104,8 @@ export interface BuildCompactRequestBodyArgs {
   chatHistoryStartRef?: string;
   messages: Message[];
   customInstructions?: string | null;
-  /**
-   * System prompt text to prepend as the first message in the wire body.
-   * Mirrors the pattern in `handleSend` (page.tsx:438-454 and
-   * vision/page.tsx:431-447) so the /compact endpoint sees the same
-   * system context the next /v1/chat/completions (or /v1/agent/chat)
-   * call will see. Required by the v2 compact prompt builder
-   * (`backend/compact/prompt_builder.py:98-99`), which raises
-   * ValueError if `body_messages[0].role !== "system"`.
-   *
-   * Empty string or null/undefined → treated as absent. Whitespace-only
-   * is also treated as absent (trim() → empty).
-   */
+  /** Same optional prefix as an ordinary Chat send. */
   systemPrompt?: string | null;
-  /**
-   * Runtime time context string. When both `systemPrompt` and
-   * `runtimeContext` are non-empty (after trim), they are MERGED into a
-   * single system message separated by `"\n\n"` — `systemPrompt` first,
-   * then `runtimeContext` — mirroring the push order in `handleSend`
-   * (page.tsx:438-454, vision/page.tsx:431-447). SGLang rejects requests
-   * with multiple consecutive system messages ("System message must be
-   * at the beginning"), so we cannot send them as two separate system
-   * messages. The backend's `_inject_runtime_context`
-   * (`backend/llm_service.py:80-101`) does the same merge for non-compact
-   * chat paths; the v2 compact builder does NOT inject runtime_context
-   * (per spec §6.1 I3), so the frontend must produce the merged form.
-   *
-   * Pass `buildRuntimeTimeContext()`'s output here when
-   * `runtimeContextConfig.enable_runtime_time_context` is true.
-   *
-   * Empty string or null/undefined → treated as absent. Whitespace-only
-   * is also treated as absent.
-   */
-  runtimeContext?: string | null;
 }
 
 export interface CompactRequestBody {
@@ -165,15 +134,7 @@ export function buildCompactRequestBody(
     };
   }) as CompactRequestBody["messages"];
 
-  // Build the merged system message content. SGLang rejects requests
-  // with multiple consecutive system messages, so we MUST merge
-  // systemPrompt and runtimeContext into a single system message when
-  // both are non-empty (after trim). Order: systemPrompt first, then
-  // runtimeContext, separated by "\n\n" — mirroring the push order in
-  // handleSend (page.tsx:438-454). Whitespace-only inputs are treated
-  // as absent.
-  const systemContent = buildMergedSystemContent(args.systemPrompt, args.runtimeContext);
-
+  const systemContent = configuredSystemPrompt(args.systemPrompt);
   const prependedSystem: CompactRequestBody["messages"] = systemContent
     ? [{ role: "system", content: systemContent }]
     : [];

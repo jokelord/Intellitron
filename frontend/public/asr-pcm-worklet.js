@@ -24,6 +24,7 @@ class AsrPcmCaptureProcessor extends AudioWorkletProcessor {
         this.inFlightFrames = 0;
         this.overflowEmitted = false;
       } else if (message && message.type === "resume") {
+        if (!this.paused) return;
         if (Number.isInteger(message.epoch)) this.captureEpoch = message.epoch;
         this.paused = false;
         this.frameOffset = 0;

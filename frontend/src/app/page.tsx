@@ -13,7 +13,7 @@ import { runChatConversationTransport, runAgentConversationTransport } from '@/l
 import { useConversationVoice } from '@/lib/conversation/use-conversation-voice';
 import { useConversationCommands } from '@/lib/conversation/use-conversation-commands';
 import { clearConversation, confirmConversationSettings, finalizeConversationStop, stopOrdinaryConversation } from '@/lib/conversation/conversation-actions';
-import { useConversationSend, createConversationTurnMessages } from '@/lib/conversation/use-conversation-send';
+import { useConversationSend, createConversationTurnMessages, waitForVoiceAdmission } from '@/lib/conversation/use-conversation-send';
 import { rejectConversationToolAdmission } from '@/lib/conversation/conversation-tool-admission';
 import React, { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo, useReducer } from 'react';
 import { flushSync } from 'react-dom';
@@ -159,7 +159,7 @@ import {
  * 对话消息接口（包含UI状态）
  */
 import {
-  Message, AgentRunState, ChatSettings, RuntimeContextConfig,
+  Message, AgentRunState, ChatSettings,
   DEFAULT_SETTINGS, generateId, buildAgentContextMessages, buildChatWireMessages,
   decideChatSettingsPersist, getManagerDispatchesAfterOrchestrationStep,
 } from "../lib/message-types";
@@ -195,7 +195,7 @@ export default function Home() {
   // 状态管理
   const conversationState = useConversationState();
   const {isManualCompacting, manualCompactRef} = conversationState;
-  const { messages, setMessages, input, setInput, isLoading, setIsLoading, stoppedMessageId, setStoppedMessageId, stoppedTrackedMessageIds, setStoppedTrackedMessageIds, showSettings, setShowSettings, settingsTab, setSettingsTab, settings, setSettings, settingsRef, localMemoryRequestsRef, chatHistoryRequestsRef, pendingSettings, setPendingSettings, connectionStatus, setConnectionStatus, modelName, setModelName, maxContextLength, setMaxContextLength, serverDefaults, setServerDefaults, runtimeContextConfig, setRuntimeContextConfig, webUIConfig, setWebUIConfig, yamlMessageTemplates, setYamlMessageTemplates, messageTemplates, setMessageTemplates, messageTemplateImmediateSend, setMessageTemplateImmediateSend, messageTemplateStorageError, setMessageTemplateStorageError, voiceConfig, setVoiceConfig, dictationMagicSendSettings, setDictationMagicSendSettings, showDictationMagicSendSettings, setShowDictationMagicSendSettings, inputMode, setInputMode, inputModeRef, selectedSkinId, setSelectedSkinId, pendingSkinId, setPendingSkinId, runtimeTimeContext, setRuntimeTimeContext, agentSessionId, setAgentSessionId, agentToolState, dispatchAgentToolState, agentToolCatalog, setAgentToolCatalog, agentToolNotice, setAgentToolNotice, unknownAgentToolNoticeShownRef, chatSessionId, setChatSessionId, recoveryCandidate, setRecoveryCandidate, attachedRecoverySessionId, setAttachedRecoverySessionId, recoveryError, setRecoveryError, stopError, setStopError, compactError, setCompactError, activeInteractionModeRef, recoveryCoordinatorRef, bookmarkTransactionsRef, liveChatAttachmentsRef, liveAgentAttachmentsRef, currentRequestId, setCurrentRequestId, currentRequestIdRef, agentEntryAgentName, setAgentEntryAgentName, showInputActions, setShowInputActions, lightboxSrc, setLightboxSrc, slashMenu, setSlashMenu, collapsedCompact, setCollapsedCompact, newlyCompactMarkedRef, inputRef, abortControllerRef, hasLoadedSettingsRef, isHydratedRef, skippedInitialSettingsPersistRef, manuallyToggledReasoningIdsRef, pendingKeyboardVoiceReplayRef, releaseVoiceReplayRef, voiceModeTransitionRef, stopWasClickedRef, isLoadingRef, activeAgentRunRef, messagesRef } = conversationState;
+  const { messages, setMessages, input, setInput, isLoading, setIsLoading, stoppedMessageId, setStoppedMessageId, stoppedTrackedMessageIds, setStoppedTrackedMessageIds, showSettings, setShowSettings, settingsTab, setSettingsTab, settings, setSettings, settingsRef, localMemoryRequestsRef, chatHistoryRequestsRef, pendingSettings, setPendingSettings, connectionStatus, setConnectionStatus, modelName, setModelName, maxContextLength, setMaxContextLength, serverDefaults, setServerDefaults, webUIConfig, setWebUIConfig, yamlMessageTemplates, setYamlMessageTemplates, messageTemplates, setMessageTemplates, messageTemplateImmediateSend, setMessageTemplateImmediateSend, messageTemplateStorageError, setMessageTemplateStorageError, voiceConfig, setVoiceConfig, dictationMagicSendSettings, setDictationMagicSendSettings, showDictationMagicSendSettings, setShowDictationMagicSendSettings, inputMode, setInputMode, inputModeRef, selectedSkinId, setSelectedSkinId, pendingSkinId, setPendingSkinId, agentSessionId, setAgentSessionId, agentToolState, dispatchAgentToolState, agentToolCatalog, setAgentToolCatalog, agentToolNotice, setAgentToolNotice, unknownAgentToolNoticeShownRef, chatSessionId, setChatSessionId, recoveryCandidate, setRecoveryCandidate, attachedRecoverySessionId, setAttachedRecoverySessionId, recoveryError, setRecoveryError, stopError, setStopError, compactError, setCompactError, activeInteractionModeRef, recoveryCoordinatorRef, bookmarkTransactionsRef, liveChatAttachmentsRef, liveAgentAttachmentsRef, currentRequestId, setCurrentRequestId, currentRequestIdRef, agentEntryAgentName, setAgentEntryAgentName, showInputActions, setShowInputActions, lightboxSrc, setLightboxSrc, slashMenu, setSlashMenu, collapsedCompact, setCollapsedCompact, newlyCompactMarkedRef, inputRef, abortControllerRef, hasLoadedSettingsRef, isHydratedRef, skippedInitialSettingsPersistRef, manuallyToggledReasoningIdsRef, pendingKeyboardVoiceReplayRef, releaseVoiceReplayRef, voiceModeTransitionRef, stopWasClickedRef, isLoadingRef, activeAgentRunRef, messagesRef } = conversationState;
 
 
   const [isAnswerNowLoading, setIsAnswerNowLoading] = useState(false);
@@ -282,18 +282,6 @@ export default function Home() {
     setMessages((prev: Message[]) => finalizeStreamingAssistantMessage(prev));
   }, []);
 
-  const buildRuntimeTimeContext = useCallback(() => {
-    return `Current local time: ${new Date().toLocaleString('en-US', {
-      weekday: 'long',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    })}`;
-  }, []);
-
   const trackedStoppedMessageIds = new Set(stoppedTrackedMessageIds);
 
   // 客户端挂载后从 localStorage 恢复设置（避免服务端/客户端 hydration 不一致）
@@ -350,11 +338,12 @@ export default function Home() {
    * 发送消息
    */
   const conversationBusy = isLoading || isManualCompacting;
-  const { messageQueue, setMessageQueue, enqueueIfBusy } = useConversationSend({ state: conversationState, busy: conversationBusy, isBusyNow: () => isLoadingRef.current || manualCompactRef.current !== null, sendQueued: draft => handleSend(draft.text), });
+  const { clearMessageQueue, enqueueIfBusy } = useConversationSend({ state: conversationState, busy: conversationBusy, isBusyNow: () => isLoadingRef.current || manualCompactRef.current !== null, sendQueued: draft => handleSend(draft.text, draft.replay), });
   const handleSend = useCallback(async (
     explicitText?: string,
     replay?: Message['voiceReplay'],
     magicSendSourceInput?: string,
+    acceptVoice?: () => void,
   ) => {
     if (manualCompactRef.current) return;
     const trimmedInput = (explicitText ?? input).trim();
@@ -367,7 +356,12 @@ export default function Home() {
     );
 
     // If currently loading, queue the message for later
-    if(enqueueIfBusy(trimmedInput)) return;
+    if(enqueueIfBusy(trimmedInput, [], draft => {
+      if (replay) draft.replay = replay;
+    })) {
+      acceptVoice?.();
+      return;
+    }
     if(pending && effectiveReplay !== pending.replay) {
       releaseVoiceReplayRef.current(pending.replay);
     }
@@ -419,14 +413,7 @@ export default function Home() {
       setIsLoading(true);
       setStoppedMessageId(null);
     });
-
-    let effectiveRuntimeTimeContext: string | null = null;
-    if(runtimeContextConfig.enable_runtime_time_context) {
-      effectiveRuntimeTimeContext = runtimeTimeContext ?? buildRuntimeTimeContext();
-      if(!runtimeTimeContext) {
-        setRuntimeTimeContext(effectiveRuntimeTimeContext);
-      }
-    }
+    acceptVoice?.();
 
     try {
       if(settings.agentMode) {
@@ -579,7 +566,7 @@ turn: { pageMode: 'text', requestId, controller, interactionMode: 'agent', sessi
         };
 
         await runChatConversationTransport({          
-turn: { pageMode: 'text', requestId, controller, interactionMode: 'chat', sessionId: effectiveChatSessionId!, historyMessages: messages, userContent: trimmedInput, agentText: trimmedInput, preserveFullHistory: false, hasUserText: true, userMessage, assistantMessage, agentRun }, settings, maxContextLength, localMemoryRequestsRef, chatHistoryRequestsRef, localMemoryEnabled: settingsRef.current.enableLocalMemory, runtimeContext: effectiveRuntimeTimeContext, setMessages, newlyCompactMarkedRef, isCurrent: () => liveChatAttachmentsRef.current.isCurrent(liveAttachment), onDone: () => {
+turn: { pageMode: 'text', requestId, controller, interactionMode: 'chat', sessionId: effectiveChatSessionId!, historyMessages: messages, userContent: trimmedInput, agentText: trimmedInput, preserveFullHistory: false, hasUserText: true, userMessage, assistantMessage, agentRun }, settings, maxContextLength, localMemoryRequestsRef, chatHistoryRequestsRef, localMemoryEnabled: settingsRef.current.enableLocalMemory, setMessages, newlyCompactMarkedRef, isCurrent: () => liveChatAttachmentsRef.current.isCurrent(liveAttachment), onDone: () => {
             localMemoryRequestsRef.current.delete(requestId);
             chatHistoryRequestsRef.current.delete(requestId);
             if(!liveChatAttachmentsRef.current.detach(liveAttachment, () => undefined)) return;
@@ -655,9 +642,6 @@ turn: { pageMode: 'text', requestId, controller, interactionMode: 'chat', sessio
     agentEntryAgentName,
     agentToolCatalog,
     agentToolState,
-    runtimeContextConfig.enable_runtime_time_context,
-    runtimeTimeContext,
-    buildRuntimeTimeContext,
     agentSessionId,
     chatSessionId,
     maxContextLength,
@@ -670,8 +654,11 @@ turn: { pageMode: 'text', requestId, controller, interactionMode: 'chat', sessio
   }, [handleSend]);
 
   const sendConversationInput = (text?: string, replay?: Message['voiceReplay'], source?: string) => handleSend(text, replay, source);
-  const { voiceController, dictationMagicSendPending, handleVoiceModeChange, insertDictationTextAtCursor } = useConversationVoice({ state: conversationState, send: sendConversationInput, busy: conversationBusy, cycleRunning: cycleStatus === 'running' });
-  const { handleMessageTemplatesChange, handleRestoreMessageTemplates, handleMessageTemplateImmediateSendChange, handleInsertMessageTemplate, handleSendMessageTemplate, filteredSlashCommands, disabledCommandMap, handleSelectSlashCommand, handleSubmit, handleKeyDown, onInputChange } = useConversationCommands({ state: conversationState, pageMode: 'text', busy: conversationBusy, isBusyNow: () => cycleStartGuardRef.current.active, cycleStatus, send: sendConversationInput, voiceController, buildRuntimeTimeContext });
+  const { voiceController, dictationMagicSendPending, handleVoiceModeChange, insertDictationTextAtCursor } = useConversationVoice({
+    state: conversationState, send: sendConversationInput, busy: conversationBusy, cycleRunning: cycleStatus === 'running',
+    sendVoice: (text, replay, onAccepted) => waitForVoiceAdmission(accept => handleSend(text, replay, undefined, accept), onAccepted),
+  });
+  const { handleMessageTemplatesChange, handleRestoreMessageTemplates, handleMessageTemplateImmediateSendChange, handleInsertMessageTemplate, handleSendMessageTemplate, filteredSlashCommands, disabledCommandMap, handleSelectSlashCommand, handleSubmit, handleKeyDown, onInputChange } = useConversationCommands({ state: conversationState, pageMode: 'text', busy: conversationBusy, isBusyNow: () => cycleStartGuardRef.current.active, cycleStatus, send: sendConversationInput, voiceController });
 
   // 听写：把最终转写插入输入框光标处（未聚焦则追加到末尾）
 
@@ -687,7 +674,7 @@ turn: { pageMode: 'text', requestId, controller, interactionMode: 'chat', sessio
   /**
    * 清空对话
    */
-  const handleClear = () => clearConversation({ pageMode: 'text', state: conversationState, voice: voiceController, cancelPendingCycleStart: cancelCycleStart, resetDraft: () => { setMessageQueue([]); }, });
+  const handleClear = () => clearConversation({ pageMode: 'text', state: conversationState, voice: voiceController, cancelPendingCycleStart: cancelCycleStart, resetDraft: () => { clearMessageQueue(); }, });
 
   /**
    * 停止当前聊天（普通模式）

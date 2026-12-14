@@ -155,7 +155,7 @@ class TestSearchAndFetchImpl:
         mock_wait.side_effect = lambda futures, timeout: (set(futures), set())
 
         with patch(
-            "backend.tools.search_and_fetch._fetch_searxng_page",
+            "backend.tools.web_tools._fetch_searxng_page",
             side_effect=[page_1, page_2],
         ), patch(
             "backend.tools.search_and_fetch._get_config",
@@ -211,7 +211,7 @@ class TestSearchAndFetchImpl:
         mock_wait.side_effect = lambda futures, timeout: (set(futures), set())
 
         with patch(
-            "backend.tools.search_and_fetch._fetch_searxng_page",
+            "backend.tools.web_tools._fetch_searxng_page",
             side_effect=[page_1, page_2, page_3],
         ), patch(
             "backend.tools.search_and_fetch._get_config",
@@ -259,7 +259,7 @@ class TestSearchAndFetchImpl:
         mock_wait.side_effect = lambda futures, timeout: (set(futures), set())
 
         with patch(
-            "backend.tools.search_and_fetch._fetch_searxng_page",
+            "backend.tools.web_tools._fetch_searxng_page",
             side_effect=[page_1, page_2],
         ) as mock_fetch_page, patch(
             "backend.tools.search_and_fetch._get_config",
@@ -302,7 +302,7 @@ class TestSearchAndFetchImpl:
         mock_wait.side_effect = lambda futures, timeout: (set(futures), set())
 
         with patch(
-            "backend.tools.search_and_fetch._fetch_searxng_page",
+            "backend.tools.web_tools._fetch_searxng_page",
             side_effect=[page_1],
         ), patch(
             "backend.tools.search_and_fetch._get_config",
@@ -348,7 +348,8 @@ class TestSearchAndFetchImpl:
         mock_executor_cls.return_value = executor
         mock_wait.return_value = (set(), {future})
 
-        result = search_and_fetch_impl("shutdown wait", max_results=1)
+        with patch("backend.tools.search_and_fetch._get_fetch_content_fallback", return_value=None):
+            result = search_and_fetch_impl("shutdown wait", max_results=1)
 
         assert "超时 1 个" in result
         future.cancel.assert_called_once_with()
@@ -777,6 +778,8 @@ class TestSearchAndFetchImpl:
         with patch(
             "backend.tools.search_and_fetch._fetch_single",
             side_effect=fetch_side_effect,
+        ), patch(
+            "backend.tools.search_and_fetch._get_fetch_content_fallback", return_value="searxng_snippet"
         ):
             result = search_and_fetch_impl("deadline partial", max_results=2)
         elapsed = time.perf_counter() - started_at
@@ -786,7 +789,8 @@ class TestSearchAndFetchImpl:
         assert elapsed >= 1.1
         assert elapsed < 1.6
         assert "成功抓取 1 个" in result
-        assert "超时 1 个" in result
+        assert "摘要兜底 1 个" in result
+        assert "timed out" in result
         assert "fast content" in result
         assert "Slow Site" in result
 

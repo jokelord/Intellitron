@@ -56,6 +56,17 @@ class VadObservation:
     speech_started: bool
     speech_ended: bool
     is_speech: bool
+    # Relative to the current accept() input. A chunk may begin in earlier PCM.
+    start_offset: int | None = None
+    end_offset: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class VadSpan:
+    start_sample_index: int
+    end_sample_index: int
+    probability: float
+    is_speech: bool
 
 
 @dataclass(frozen=True, slots=True)

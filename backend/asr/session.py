@@ -17,7 +17,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 
 from backend.asr.audio import apply_gain, encode_wav, rms_dbfs
 from backend.asr.config import AsrConfig
-from backend.asr.models import IndexedAudioFrame, RecordingState, VadObservation
+from backend.asr.models import IndexedAudioFrame, RecordingState, VadObservation, VadSpan
 from backend.asr.state_machine import RecordingStateMachine
 from backend.utils.logger import get_logger
 
@@ -83,7 +83,7 @@ class AsrSession:
         self._latest_vad = VadObservation(0.0, False, False, False)
         self._vad_compute_suspended = False
         self._vad_quiet_samples = 0
-        self._vad_warmup_remaining_samples = 0
+        self._vad_live_start = 0
         self._last_level_sent = 0.0
         self._machine = self._new_machine()
 
@@ -274,7 +274,7 @@ class AsrSession:
         )
         try:
             if resume_pending:
-                self._resume_suspended_vad()
+                self._resume_suspended_vad(start_sample_index)
             observations = (
                 self._vad.accept(gain.samples) if vad_should_run else []
             )
@@ -289,25 +289,22 @@ class AsrSession:
                 }
             )
             return
-        if observations:
-            if self._vad_warmup_remaining_samples > 0:
-                # 预热期内 Silero 概率未校准，仅用于充注模型状态，不参与判定。
-                self._vad_warmup_remaining_samples = max(
-                    0,
-                    self._vad_warmup_remaining_samples - gain.samples.size,
-                )
-            else:
-                self._latest_vad = observations[-1]
-        elif self._vad_warmup_remaining_samples > 0:
-            self._vad_warmup_remaining_samples = max(
-                0,
-                self._vad_warmup_remaining_samples - gain.samples.size,
-            )
         frame = IndexedAudioFrame(
             gain.samples,
             start_sample_index,
             start_sample_index + gain.samples.size,
         )
+        spans = []
+        for observation in observations:
+            # Frame-based providers cover this input. Silero reports precise
+            # block offsets, including time buffered from previous inputs.
+            start = start_sample_index + (observation.start_offset or 0)
+            end = (frame.end_sample_index if observation.end_offset is None
+                   else start_sample_index + observation.end_offset)
+            if start < self._vad_live_start:
+                continue
+            spans.append(VadSpan(start, end, observation.probability, observation.is_speech))
+            self._latest_vad = observation
         if self._config.observability.log_vad_probability:
             logger.info(
                 "asr_vad %s",
@@ -326,6 +323,7 @@ class AsrSession:
             frame_dbfs,
             self._latest_vad.probability,
             self._latest_vad.is_speech,
+            vad_spans=spans,
         )
 
         now = time.monotonic()
@@ -427,16 +425,16 @@ class AsrSession:
         # 长时间 idle 时暂停 Silero 推理以节省 CPU；唤醒线以上的声音会重新拉起。
         self._vad_compute_suspended = True
         self._vad_quiet_samples = 0
-        self._vad_warmup_remaining_samples = 0
+        self._vad_live_start = 0
         self._latest_vad = VadObservation(0.0, False, False, False)
         self._reset_vad_safely()
 
-    def _resume_suspended_vad(self) -> None:
+    def _resume_suspended_vad(self, start_sample_index: int) -> None:
         self._vad_compute_suspended = False
         self._vad_quiet_samples = 0
         self._reset_vad_safely()
         warmup_ms = self._config.vad.compute_warmup_context_ms
-        self._vad_warmup_remaining_samples = self._samples_for_ms(warmup_ms)
+        self._vad_live_start = start_sample_index + self._samples_for_ms(warmup_ms)
         lead_in = self._machine.recent_audio_samples(warmup_ms)
         if lead_in.size:
             # 用 ring 内真实音频充注 LSTM 状态；其概率仅用于预热，外层已屏蔽。
@@ -466,6 +464,9 @@ class AsrSession:
 
     def _reset_audio_state(self) -> None:
         self._reset_vad_safely()
+        self._vad_compute_suspended = False
+        self._vad_quiet_samples = 0
+        self._vad_live_start = 0
         self._latest_vad = VadObservation(0.0, False, False, False)
         self._machine = self._new_machine()
 
@@ -476,9 +477,27 @@ class AsrSession:
         self._active_utterance_started_at = time.monotonic()
         self._transcribing = True
         self._invalidate_frame_queue()
-        await self._send({"type": "transcribing"})
-        wav_bytes = encode_wav(utterance.samples, self._config.audio.sample_rate_hz)
-        await self._save_debug_audio(utterance_id, utterance, wav_bytes)
+        try:
+            await self._send({"type": "transcribing"})
+            wav_bytes = encode_wav(utterance.samples, self._config.audio.sample_rate_hz)
+            await self._save_debug_audio(utterance_id, utterance, wav_bytes)
+        except Exception:
+            # The inference task does not yet own cleanup. Restore admission
+            # and explicitly signal readiness to the paused browser.
+            self._transcribing = False
+            self._log_active_utterance(asr_text_length=0, error_code="asr_failed")
+            self._reset_audio_state()
+            if not self._closed:
+                await self._send(
+                    {"type": "utterance_error", "code": "asr_failed",
+                     "message": "ASR audio preparation failed"},
+                    ignore_errors=True,
+                )
+                await self._send(
+                    {"type": "state_changed", "state": "buffering"},
+                    ignore_errors=True,
+                )
+            return
 
         async def worker() -> None:
             waiting = True

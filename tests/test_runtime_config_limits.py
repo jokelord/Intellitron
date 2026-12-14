@@ -152,26 +152,20 @@ async def test_config_endpoint_exposes_cycle_scheduled_track_defaults(monkeypatc
     assert cycle["default_scheduled_messages"] == []
 
 
-def test_config_endpoint_exposes_runtime_time_context_flag(monkeypatch, access_security):
+def test_config_endpoint_omits_retired_runtime_time_context(monkeypatch, access_security):
     class FakeService:
         active_backend = "sglang"
         is_ready = True
 
     current = ConfigLoader().load(reload=True)
-    replacement = replace(
-        current,
-        runtime_prompts=replace(
-            current.runtime_prompts, enable_runtime_time_context=True
-        ),
-    )
-    monkeypatch.setattr("backend.main.reload_config", lambda: replacement)
+    monkeypatch.setattr("backend.main.reload_config", lambda: current)
     monkeypatch.setattr("backend.main.get_llm_service", lambda: FakeService())
 
     client = access_security.client(app)
     response = client.get("/config")
 
     assert response.status_code == 200
-    assert response.json()["runtime_prompts"]["enable_runtime_time_context"] is True
+    assert "runtime_prompts" not in response.json()
 
 
 def test_config_endpoint_exposes_backend_validated_bubble_character_limit(monkeypatch, access_security):

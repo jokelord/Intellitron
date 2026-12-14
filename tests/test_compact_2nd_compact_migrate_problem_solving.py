@@ -92,7 +92,6 @@ def _make_session_2nd_compact_with_completed_foo():
     runner = AgentRunner(llm_service=stub, config=cfg, compact_orchestrator=object())
     agent = runner._build_profile_agent(
         "coordinator_1",
-        runtime_context="ctx",
         session=None,
     )
     # 1st envelope: contains the "Pending Tasks: refactor foo" + "Current Work: refactor foo"

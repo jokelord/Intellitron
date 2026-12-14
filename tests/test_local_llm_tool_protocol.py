@@ -254,15 +254,40 @@ def test_native_argument_json_rejects_duplicates_and_non_finite_constants(
     assert exc_info.value.code == "invalid_native_arguments_json"
 
 
-def test_hidden_native_final_answer_is_filtered_before_real_tool_validation(model):
+def test_native_final_answer_is_validated_when_exposed_and_rejected_when_hidden_or_mixed(
+    model,
+    read_file_tool,
+):
+    from smolagents.default_tools import FinalAnswerTool
+
+    final_tool = FinalAnswerTool()
     resolved = model._resolve_assistant_control(
         "",
         [_native_call("final_answer", {"answer": "done"})],
-        [],
+        [read_file_tool, final_tool],
     )
-
     assert resolved.source == "native"
-    assert resolved.tool_calls == ()
+    assert [call.function.name for call in resolved.tool_calls] == ["final_answer"]
+    assert resolved.tool_calls[0].function.arguments == {"answer": "done"}
+
+    with pytest.raises(TextToolProtocolError) as hidden_exc:
+        model._resolve_assistant_control(
+            "",
+            [_native_call("final_answer", {"answer": "done"})],
+            [read_file_tool],
+        )
+    assert hidden_exc.value.code == "unknown_tool"
+
+    with pytest.raises(TextToolProtocolError) as mixed_exc:
+        model._resolve_assistant_control(
+            "",
+            [
+                _native_call("read_file", {"file_path": "/tmp/a"}, call_id="call_1"),
+                _native_call("final_answer", {"answer": "done"}, call_id="call_2"),
+            ],
+            [read_file_tool, final_tool],
+        )
+    assert mixed_exc.value.code == "mixed_final_answer"
 
 
 def test_schema_validation_honors_defaults_nullable_and_json_types(model):

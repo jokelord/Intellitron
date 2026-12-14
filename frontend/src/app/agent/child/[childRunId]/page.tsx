@@ -210,7 +210,7 @@ export default function ChildAgentTranscriptPage({ params }: ChildAgentPageProps
             <div>
               <div className="text-sm font-semibold text-slate-200">Final answer stream</div>
               <MarkdownRenderer className="markdown-content mt-3 text-sm leading-relaxed text-slate-100">
-                {turn.content || (turn.status === 'completed' ? 'No final text was emitted.' : 'Waiting for content...')}
+                {turn.content || (turn.status === 'running' ? 'Waiting for content...' : 'No final report was received.')}
               </MarkdownRenderer>
             </div>
 

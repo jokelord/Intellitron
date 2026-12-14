@@ -12,6 +12,7 @@ from backend.agent.mcp_tools import MCPGatewayTool, MCPCallTool, build_mcp_gatew
 import hashlib
 import inspect
 import json
+import math
 import os
 import re
 import stat
@@ -468,15 +469,26 @@ from smolagents.models import (
 )
 from smolagents.monitoring import LogLevel, TokenUsage, Timing
 
+from backend.agent.async_tool_manager import (
+    AsyncToolJob,
+    AsyncToolManager,
+    AsyncToolResultStep,
+    format_async_completed_message,
+    format_async_started_message,
+    format_final_answer_blocked_message,
+    format_timeout_seconds,
+)
 from backend.agent.local_llm_model import LocalLLMModel, AssistantControlResolution
 from backend.config import AppConfig, normalize_agent_mode
 from backend.agent.tool_feedback_omission import (
     BOUNDARY_REASON as TOOL_FEEDBACK_OMISSION_REASON,
     commit_historical_tool_feedback,
+    projected_async_result_content,
     projected_observations,
     projected_tool_results,
 )
 from backend.llm_service import LLMService
+from backend.turn_context import ReceiptClock, capture_receipt, render_turn_context
 from backend.tools.file_ops import (
     edit_file,
     read_file,
@@ -485,8 +497,13 @@ from backend.tools.file_ops import (
 )
 from backend.tools.search_ops import glob_files, grep_search
 from backend.tools.skill_ops import list_skills, read_skill
-from backend.tools.sys_ops import exec_command, check_process
-from backend.tools.web_tools import web_search, web_fetch
+from backend.tools.sys_ops import (
+    _looks_like_vision_desktop_command,
+    check_process,
+    exec_command,
+    preflight_exec_command,
+)
+from backend.tools.web_tools import WebCookieStore, use_web_cookies, web_search, web_fetch
 from backend.tools.search_and_fetch import search_and_fetch_impl
 from backend.tools.wikipedia_search_and_fetch import wikipedia_search_and_fetch_impl
 from backend.utils.logger import get_logger
@@ -668,6 +685,10 @@ def _invoke_capability_bound_tool(
             capability=capability,
         )
 
+    if tool_name == "search_and_fetch":
+        with use_web_cookies(getattr(tool_obj, "_injected_agent_session", None), resolved_session_id):
+            return base_func(**call_kwargs)
+
     if tool_name in _FILE_OPERATION_TOOLS:
         assert isinstance(capability, OperationCapability)
         with use_file_operation_policy(
@@ -784,11 +805,13 @@ def _make_session_aware_wrapper(base_func, tool_name: str):
     # 仅当原始函数支持 timeout 参数时才添加
     if 'timeout' not in args_dict and {_has_timeout}:
         args_dict['timeout'] = 60
-    return original_forward(**args_dict)"""
+    with _use_web_cookies(_get_attr(self, '_injected_agent_session', None), session_id):
+        return original_forward(**args_dict)"""
         forward_ns = {
             "current_session_context": current_session_context,
             "run_abort_manager": run_abort_manager,
             "original_forward": original_forward,
+            "_use_web_cookies": use_web_cookies,
             "_get_attr": getattr,
             "_thread_map": _thread_session_map,
             "_abort_scope_map": _thread_abort_scope_map,
@@ -820,6 +843,8 @@ def _make_session_aware_wrapper(base_func, tool_name: str):
                     inputs["end_line"] = original_inputs["end_line"].copy()
             output_type = base_func.output_type
             forward = forward_method
+            _is_wrapped_web_fetch = tool_name == "web_fetch"
+            _is_wrapped_web_search = tool_name == "web_search"
 
         return WrappedTool()
 
@@ -1027,6 +1052,8 @@ def _create_tool_wrapper(base_func, tool_name: str, *, runtime_config=None):
                 ].copy()
         output_type = tool_json_schema["return"]["type"]
         forward = forward_method
+        _fallback_runtime_config = runtime_config
+        _is_wrapped_exec_command = tool_name == "exec_command"
 
     return WrappedTool()
 
@@ -1140,13 +1167,17 @@ RUNTIME_COORDINATOR_ROUTER_NAMES = COORDINATOR_ROUTER_PROFILE_NAMES | {"coordina
 COORDINATOR_CLI_SUPPRESSED_SOURCES = {"coordinator_1", "coordinator_agent"}
 
 
-def _build_runtime_time_context(now: datetime | None = None) -> str:
-    current = now or datetime.now()
-    return current.strftime("Current local time: %A, %Y-%m-%d %H:%M")
+# Bound only inside the worker running a top-level task. smolagents appends
+# its TaskStep before entering SmartToolCallingAgent._run_stream.
+_task_context_block: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "_task_context_block", default="",
+)
 
 
-def _profile_uses_runtime_time_context(profile_name: str) -> bool:
-    return profile_name in {"coordinator_2", "manager_agent", "basic_agent"}
+def _with_context(task: str, block: str) -> str:
+    if not block:
+        return task
+    return task + "\n\n" + block if task else block
 
 
 # ============================================================
@@ -1165,33 +1196,44 @@ def _native_prompt_execution_conflict(text: str) -> bool:
     )) or re.search(r"<tool_call>\s*\{", text) is not None
 
 
+EXPLICIT_FINAL_ANSWER_PROFILES = frozenset({"manager_agent", "basic_agent"})
+
+
 class SmartToolCallingAgent(ToolCallingAgent):
     """
     增强版 ToolCallingAgent：
 
-    1. 纯文本响应自动视为 final_answer（模型无需显式调用）
-    2. 拦截 final_answer 工具调用，静默处理（不显示 "Calling tool: 'final_answer'"）
-    3. 系统提示中过滤隐藏工具，避免 LLM 直接调用
+    1. 对 manager_agent / basic_agent 暴露 final_answer 工具，要求显式调用 final_answer 才提交最终回复
+    2. 当显式 final_answer 模式下的 Agent 未调用任何工具时，停留在最后一个 agentic step（不自动升级为 final_answer，也不空转重试）
+    3. 系统提示与 API schema 按需过滤隐藏工具（如内部维基子工具，以及路由/直聊 profile 的 final_answer）
     """
 
-    # 不暴露给 LLM 的工具名称集合：系统提示与 API schema 分离控制。
-    _PROMPT_HIDDEN_TOOL_NAMES = {
-        "final_answer",
+    # 始终不暴露给 LLM 的内部工具名称集合。
+    _BASE_HIDDEN_TOOL_NAMES = frozenset({
         "wikipedia_search",
         "wikipedia_fetch",
         "wikipedia_summary",
-    }
-    _SCHEMA_HIDDEN_TOOL_NAMES = {
-        "final_answer",
-        "wikipedia_fetch",
-        "wikipedia_search",
-        "wikipedia_summary",
-    }
+    })
+
+    @property
+    def _PROMPT_HIDDEN_TOOL_NAMES(self) -> frozenset[str]:
+        if getattr(self, "_require_explicit_final_answer", True):
+            return self._BASE_HIDDEN_TOOL_NAMES
+        return self._BASE_HIDDEN_TOOL_NAMES | {"final_answer"}
+
+    @property
+    def _SCHEMA_HIDDEN_TOOL_NAMES(self) -> frozenset[str]:
+        if getattr(self, "_require_explicit_final_answer", True):
+            return self._BASE_HIDDEN_TOOL_NAMES
+        return self._BASE_HIDDEN_TOOL_NAMES | {"final_answer"}
 
     def __init__(self, *args, **kwargs):
         self._tool_protocol = kwargs.pop("tool_protocol", "legacy_text")
         self._native_tool_protocol_prompt = kwargs.pop("native_tool_protocol_prompt", "")
         self._allowed_switch_targets = frozenset(kwargs.pop("allowed_switch_targets", ()))
+        self._require_explicit_final_answer = bool(
+            kwargs.pop("require_explicit_final_answer", True)
+        )
         self._agent_python_executable = kwargs.pop("agent_python_executable", None)
         self._manager_agent_max_parallel_children = kwargs.pop(
             "manager_agent_max_parallel_children", None
@@ -1202,6 +1244,10 @@ class SmartToolCallingAgent(ToolCallingAgent):
         )
         self._tool_prompt_plan = kwargs.pop("tool_prompt_plan", None)
         self._mcp_gateway_instructions = kwargs.pop("mcp_gateway_instructions", DEFAULT_MCP_GATEWAY_INSTRUCTIONS)
+        self._async_tool_enabled = bool(kwargs.pop("async_tool_enabled", True))
+        self._async_tool_timeout_threshold_seconds = float(
+            kwargs.pop("async_tool_timeout_threshold_seconds", 120.0)
+        )
         super().__init__(*args, **kwargs)
         from backend.agent.orchestrator import ToolOrchestrator
 
@@ -1212,6 +1258,254 @@ class SmartToolCallingAgent(ToolCallingAgent):
         # snapshot per step and duplicates terminal output.
         self._cli_live = None
         self._wrap_handoff_as_final_answer = False
+        self._active_async_tool_manager: AsyncToolManager | None = None
+
+    def _is_run_aborted(self) -> bool:
+        if getattr(self, "interrupt_switch", False):
+            return True
+        session = getattr(self, "_agent_session", None)
+        if session is not None:
+            check_aborted = getattr(session, "check_aborted", None)
+            if callable(check_aborted) and check_aborted():
+                return True
+            check_answer_now = getattr(session, "check_answer_now", None)
+            if callable(check_answer_now) and check_answer_now():
+                return True
+            session_id = getattr(session, "session_id", None)
+            if session_id and abort_manager.is_aborted(session_id):
+                return True
+        abort_scope_id = current_session_context.get_abort_scope()
+        if abort_scope_id and run_abort_manager.is_aborted(abort_scope_id):
+            return True
+        async_manager = getattr(self, "_active_async_tool_manager", None)
+        manager_scope_id = (
+            getattr(async_manager, "abort_scope_id", None)
+            if async_manager is not None
+            else None
+        )
+        if manager_scope_id and run_abort_manager.is_aborted(manager_scope_id):
+            return True
+        return False
+
+    def _resolve_async_tool_timeout(
+        self,
+        tool_name: str,
+        tool_obj: Any,
+        arguments: Any,
+    ) -> float | None:
+        if not getattr(self, "_async_tool_enabled", False):
+            return None
+        if not getattr(self, "_require_explicit_final_answer", False):
+            return None
+        if getattr(self, "_active_async_tool_manager", None) is None:
+            return None
+        if tool_obj is None:
+            return None
+        if tool_name in {
+            "final_answer",
+            "dispatching_parallel_agent",
+            "basic_agent",
+            "switch_agent",
+        }:
+            return None
+        if isinstance(tool_obj, MCPGatewayTool):
+            return None
+        tool_inputs = getattr(tool_obj, "inputs", None)
+        if not isinstance(tool_inputs, dict) or "timeout" not in tool_inputs:
+            return None
+        if not isinstance(arguments, dict):
+            return None
+        if tool_name == "exec_command" and _looks_like_vision_desktop_command(
+            arguments.get("command")
+        ):
+            return None
+
+        raw_timeout = arguments.get("timeout")
+        if raw_timeout is None:
+            if tool_name == "exec_command":
+                capability = getattr(tool_obj, "_injected_capability", None)
+                if isinstance(capability, OperationCapability):
+                    raw_timeout = capability.command_runtime_config().exec_timeout
+                else:
+                    fallback_cfg = getattr(tool_obj, "_fallback_runtime_config", None)
+                    raw_timeout = (
+                        getattr(fallback_cfg, "exec_timeout", None)
+                        if fallback_cfg is not None
+                        else None
+                    )
+                    if raw_timeout is None:
+                        raw_timeout = 60
+            else:
+                timeout_spec = tool_inputs.get("timeout")
+                raw_timeout = (
+                    timeout_spec.get("default")
+                    if isinstance(timeout_spec, dict)
+                    else None
+                )
+
+        if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
+            return None
+        try:
+            resolved = float(raw_timeout)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(resolved) or resolved <= 0:
+            return None
+
+        if getattr(tool_obj, "_is_wrapped_web_fetch", False) or getattr(
+            tool_obj, "_is_wrapped_web_search", False
+        ):
+            resolved = max(1.0, min(120.0, resolved))
+
+        threshold = float(
+            getattr(self, "_async_tool_timeout_threshold_seconds", 120.0)
+        )
+        return resolved if resolved >= threshold else None
+
+    def _preflight_async_tool_call(
+        self,
+        tool_name: str,
+        tool_obj: Any,
+        arguments: dict[str, Any],
+    ) -> str | None:
+        del tool_name
+        internal_overrides = {
+            "session_id",
+            "capability",
+            "runtime_config",
+            "check_abort",
+            "request_id",
+            "crop_id",
+            "binding_id",
+        }.intersection(arguments)
+        if internal_overrides:
+            return _capability_denial(
+                CapabilityError(
+                    "internal_argument_override",
+                    "model-supplied internal identity or authority is not allowed",
+                )
+            )
+
+        if getattr(tool_obj, "_is_wrapped_exec_command", False):
+            session_id = (
+                getattr(tool_obj, "_injected_session_id", None)
+                or current_session_context.get()
+                or _thread_session_map.get(threading.current_thread().ident)
+            )
+            abort_scope_id = (
+                getattr(tool_obj, "_injected_abort_scope_id", None)
+                or current_session_context.get_abort_scope()
+                or _thread_abort_scope_map.get(threading.current_thread().ident)
+            )
+            if abort_scope_id and run_abort_manager.is_aborted(abort_scope_id):
+                return "exec_command 已被用户中止"
+            capability = getattr(tool_obj, "_injected_capability", None)
+            try:
+                capability = require_capability(capability, "exec_command")
+                if session_id not in {None, capability.session_id}:
+                    raise CapabilityError(
+                        "capability_session_mismatch",
+                        "bound session identity does not match its capability",
+                    )
+            except CapabilityError as error:
+                return _capability_denial(error)
+            runtime_cfg = (
+                capability.command_runtime_config()
+                if isinstance(capability, OperationCapability)
+                else getattr(tool_obj, "_fallback_runtime_config", None)
+            )
+            return preflight_exec_command(
+                command=arguments.get("command"),
+                timeout=arguments.get("timeout"),
+                check_abort=lambda: bool(
+                    abort_scope_id and run_abort_manager.is_aborted(abort_scope_id)
+                ),
+                session_id=(
+                    capability.session_id
+                    if isinstance(capability, OperationCapability)
+                    else session_id
+                ),
+                runtime_config=runtime_cfg,
+                capability=capability,
+            )
+
+        if getattr(tool_obj, "_is_wrapped_web_fetch", False):
+            from backend.tools.web_tools import (
+                _check_fetch_target_static_ssrf,
+                _is_private_network_fetch_allowed,
+            )
+
+            try:
+                _check_fetch_target_static_ssrf(
+                    arguments.get("url"),
+                    allow_private_network=_is_private_network_fetch_allowed(),
+                )
+            except Exception as exc:
+                return f"Failed to fetch webpage: {str(exc)}"
+
+        return None
+
+    def _start_async_tool_call(self, call, tool_obj, timeout_seconds, turn_dispatch_id):
+        error = self._preflight_async_tool_call(
+            call.function.name, tool_obj, call.function.arguments
+        )
+        if error is not None:
+            return None, error
+        assert self._active_async_tool_manager is not None
+        try:
+            job = self._active_async_tool_manager.submit(
+                call_id=call.id,
+                tool_name=call.function.name,
+                tool_obj=tool_obj,
+                arguments=call.function.arguments,
+                timeout_seconds=timeout_seconds,
+                turn_dispatch_id=turn_dispatch_id,
+            )
+        except Exception as exc:
+            return None, f"Failed to start background tool {call.function.name}: {exc}"
+        return job, format_async_started_message(job)
+
+    def _make_async_result_step(self, job: AsyncToolJob) -> AsyncToolResultStep:
+        return AsyncToolResultStep(
+            job_id=job.job_id,
+            call_id=job.call_id,
+            tool_name=job.tool_name,
+            status=job.status,
+            elapsed_seconds=job.elapsed_seconds,
+            timeout_seconds=job.timeout_seconds,
+            raw_observation=(
+                "" if job.raw_observation is None else str(job.raw_observation)
+            ),
+            content=format_async_completed_message(job),
+            timing=Timing(
+                start_time=job.wall_started_at,
+                end_time=job.wall_completed_at or time.time(),
+            ),
+        )
+
+    def _commit_async_results(self, jobs: list[AsyncToolJob]) -> list:
+        # Commit the whole drain before yielding. A Stop between two deliveries
+        # must retain each terminal result in canonical history.
+        outputs = []
+        for job in jobs:
+            if not job.receipt_recorded:
+                continue
+            result_step = self._make_async_result_step(job)
+            self.memory.steps.append(result_step)
+            progress = job.orchestration
+            if progress is not None:
+                progress.statuses[job.call_id] = job.status
+                outputs.append(progress.event(
+                    "orchestration_update",
+                    call_id=job.call_id,
+                    status=job.status,
+                    result_preview=job.raw_observation,
+                    error=job.error,
+                    duration_ms=job.elapsed_seconds * 1000,
+                ))
+                outputs.extend(progress.done_if_settled())
+            outputs.append(result_step)
+        return outputs
 
     def _run_stream(
         self,
@@ -1219,12 +1513,162 @@ class SmartToolCallingAgent(ToolCallingAgent):
         max_steps: int,
         images=None,
     ):
+        from rich.text import Text
+        from smolagents.agent_types import handle_agent_output_types
+        from smolagents.agents import AgentGenerationError
+        from smolagents.memory import PlanningStep
+        from smolagents.monitoring import YELLOW_HEX
+        from smolagents.utils import AgentError
+
+        # Keep raw tasks intact for bootstrap matching, display and memory
+        # retrieval. The block follows this step through handoff, Stop and
+        # memory clearing, and is discarded with the step on rollback.
+        block = _task_context_block.get()
+        if block and self.memory.steps and isinstance(self.memory.steps[-1], TaskStep):
+            self.memory.steps[-1]._turn_context_block = block
+
         previous = getattr(self, "_wrap_handoff_as_final_answer", False)
+        previous_async_manager = getattr(self, "_active_async_tool_manager", None)
         self._wrap_handoff_as_final_answer = True
+        async_manager: AsyncToolManager | None = None
+        if getattr(self, "_async_tool_enabled", False) and getattr(
+            self, "_require_explicit_final_answer", False
+        ):
+            session_id = (
+                getattr(getattr(self, "_agent_session", None), "session_id", None)
+                or current_session_context.get()
+            )
+            abort_scope_id = current_session_context.get_abort_scope()
+            async_manager = AsyncToolManager(
+                session_id=session_id,
+                abort_scope_id=abort_scope_id,
+            )
+        self._active_async_tool_manager = async_manager
         try:
-            yield from super()._run_stream(task, max_steps, images=images)
+            self.step_number = 1
+            returned_final_answer = False
+            paused_without_tool_call = False
+            final_answer = None
+            action_step = None
+            while (
+                not returned_final_answer
+                and not paused_without_tool_call
+                and self.step_number <= max_steps
+            ):
+                if self.interrupt_switch or (async_manager is not None and self._is_run_aborted()):
+                    raise AgentError("Agent interrupted.", self.logger)
+
+                if self.planning_interval is not None and (
+                    self.step_number == 1
+                    or (self.step_number - 1) % self.planning_interval == 0
+                ):
+                    planning_start_time = time.time()
+                    planning_step = None
+                    for element in self._generate_planning_step(
+                        task,
+                        is_first_step=len(self.memory.steps) == 1,
+                        step=self.step_number,
+                    ):
+                        yield element
+                        planning_step = element
+                    assert isinstance(planning_step, PlanningStep)
+                    planning_step.timing = Timing(
+                        start_time=planning_start_time,
+                        end_time=time.time(),
+                    )
+                    self._finalize_step(planning_step)
+                    self.memory.steps.append(planning_step)
+
+                action_step_start_time = time.time()
+                action_step = ActionStep(
+                    step_number=self.step_number,
+                    timing=Timing(start_time=action_step_start_time),
+                    observations_images=images,
+                )
+                self.logger.log_rule(f"Step {self.step_number}", level=LogLevel.INFO)
+                try:
+                    for output in self._step_stream(action_step):
+                        yield output
+                        if isinstance(output, ActionOutput) and output.is_final_answer:
+                            final_answer = output.output
+                            self.logger.log(
+                                Text(
+                                    f"Final answer: {final_answer}",
+                                    style=f"bold {YELLOW_HEX}",
+                                ),
+                                level=LogLevel.INFO,
+                            )
+                            if self.final_answer_checks:
+                                self._validate_final_answer(final_answer)
+                            returned_final_answer = True
+                            action_step.is_final_answer = True
+                    if getattr(action_step, "_paused_without_tool_call", False):
+                        paused_without_tool_call = True
+                except AgentGenerationError as e:
+                    raise e
+                except AgentError as e:
+                    action_step.error = e
+                finally:
+                    self._finalize_step(action_step)
+                    self.memory.steps.append(action_step)
+                    yield action_step
+                    self.step_number += 1
+
+                if (
+                    async_manager is not None
+                    and not returned_final_answer
+                    and not self._is_run_aborted()
+                ):
+                    completed_jobs = async_manager.drain_completed()
+                    if (
+                        paused_without_tool_call
+                        and not completed_jobs
+                        and self.step_number <= max_steps
+                    ):
+                        completed_jobs = async_manager.wait_for_next_completion(
+                            check_abort=self._is_run_aborted
+                        )
+                    outputs = self._commit_async_results(completed_jobs)
+                    if self._is_run_aborted():
+                        self.interrupt_switch = True
+                        raise AgentError("Agent interrupted.", self.logger)
+                    if completed_jobs:
+                        paused_without_tool_call = False
+                        yield from outputs
+
+            if async_manager is not None:
+                # Budget exhaustion can leave work in flight. Settle it before
+                # closing the stream, without starting another inference.
+                async_manager.cancel_and_join()
+                outputs = self._commit_async_results(async_manager.drain_completed())
+                async_manager = None
+                yield from outputs
+
+            exhausted_without_report = (
+                not returned_final_answer
+                and self.step_number > max_steps
+                and getattr(self, "_require_explicit_final_answer", False)
+            )
+            if paused_without_tool_call or exhausted_without_report:
+                # Satisfy smolagents' non-streaming FinalAnswerStep invariant
+                # while signaling streaming consumers to emit no final content.
+                paused_step = FinalAnswerStep(None)
+                setattr(paused_step, "_paused_without_tool_call", True)
+                yield paused_step
+                return
+
+            if not returned_final_answer and self.step_number == max_steps + 1:
+                final_answer = self._handle_max_steps_reached(task)
+                yield action_step
+            yield FinalAnswerStep(handle_agent_output_types(final_answer))
         finally:
-            self._wrap_handoff_as_final_answer = previous
+            try:
+                if async_manager is not None:
+                    async_manager.cancel_and_join()
+                    self._commit_async_results(async_manager.drain_completed())
+            finally:
+                self._active_async_tool_manager = previous_async_manager
+                self._wrap_handoff_as_final_answer = previous
 
     def _handle_max_steps_reached(self, task: str):
         session = getattr(self, "_agent_session", None)
@@ -1309,6 +1753,10 @@ class SmartToolCallingAgent(ToolCallingAgent):
                     "selected_tool_prompt_modules": getattr(plan, "tool_modules", ()),
                     "selected_combination_prompt_modules": getattr(plan, "combination_modules", ()),
                     "selected_business_tools": selected_tools,
+                    "async_tool_enabled": bool(getattr(self, "_async_tool_enabled", True)),
+                    "async_tool_timeout_threshold_seconds": format_timeout_seconds(
+                        getattr(self, "_async_tool_timeout_threshold_seconds", 120.0)
+                    ),
                 },
             )
         except Exception as exc:
@@ -1349,7 +1797,7 @@ class SmartToolCallingAgent(ToolCallingAgent):
                     "then a physical line starting exactly <<END_TOOL_CALL>>. arguments must be an "
                     "object. Independent calls may share a frame as separate JSON objects. "
                     "Use real newlines, close every frame, and do not wrap real calls in Markdown fences. "
-                    "Read the returned observations before dependent work; answer normally when finished."
+                    "Read the returned observations before dependent work."
                 )
         return system_prompt
 
@@ -1604,9 +2052,11 @@ class SmartToolCallingAgent(ToolCallingAgent):
                     projected_task = task_projection[1]
                 elif task_projections is not None and id(memory_step) in task_projections:
                     projected_task = task_projections[id(memory_step)]
-                if projected_task is not None:
+                block = getattr(memory_step, "_turn_context_block", "")
+                if projected_task is not None or block:
                     memory_step = copy(memory_step)
-                    memory_step.task = projected_task
+                    task = projected_task if projected_task is not None else memory_step.task
+                    memory_step.task = _with_context(task, block)
                 if self.native_tool_protocol and getattr(memory_step, "canonical_routing_tail", False):
                     from backend.llm_service import Message
                     content = [{"type": "image", "image": image} for image in (memory_step.task_images or ())]
@@ -1635,6 +2085,19 @@ class SmartToolCallingAgent(ToolCallingAgent):
                     stripped,
                     observation_projection,
                 )
+            elif isinstance(memory_step, AsyncToolResultStep):
+                text = projected_async_result_content(memory_step)
+                if self.native_tool_protocol:
+                    from backend.llm_service import Message
+
+                    messages.append(Message(role="user", content=text))
+                else:
+                    messages.append(
+                        ChatMessage(
+                            role=MessageRole.TOOL_RESPONSE,
+                            content=[{"type": "text", "text": f"Observation:\n{text}"}],
+                        )
+                    )
             else:
                 messages.extend(memory_step.to_messages(summary_mode=summary_mode))
 
@@ -1781,10 +2244,73 @@ class SmartToolCallingAgent(ToolCallingAgent):
     def process_tool_calls(self, chat_message, memory_step):
         """Execute all accepted calls from one model turn in one parallel stage."""
         from smolagents.memory import ToolCall as MemoryToolCall
-        from backend.agent.orchestrator import ToolResult, execute_tool_call
+        from backend.agent.orchestrator import OrchestrationProgress, ToolResult, execute_tool_call
 
         tool_calls = chat_message.tool_calls or []
         from smolagents.utils import AgentParsingError
+        final_answer_calls = [
+            call for call in tool_calls
+            if getattr(getattr(call, "function", None), "name", None) == "final_answer"
+        ]
+        if final_answer_calls and len(tool_calls) > 1:
+            raise AgentParsingError(
+                "final_answer must be called alone and cannot be mixed with other tool calls. "
+                "Entire turn rejected before execution. No tool was executed.",
+                self.logger,
+            )
+        if len(tool_calls) == 1 and final_answer_calls:
+            from smolagents.agents import ToolOutput
+
+            call = tool_calls[0]
+            memory_call = MemoryToolCall(
+                name=call.function.name,
+                arguments=call.function.arguments,
+                id=call.id,
+            )
+            memory_step.tool_calls = [memory_call]
+            yield memory_call
+            async_manager = getattr(self, "_active_async_tool_manager", None)
+            if async_manager is not None and (
+                async_manager.has_running_jobs()
+                or async_manager.has_undelivered_completions()
+            ):
+                blocked_msg = format_final_answer_blocked_message(
+                    async_manager.running_jobs_snapshot(),
+                    async_manager.pending_completed_count(),
+                )
+                memory_step.observations = blocked_msg
+                memory_step._tool_feedback_contains_unsuccessful_result = True
+                if self.native_tool_protocol:
+                    memory_step.canonical_tool_results = [
+                        CanonicalToolResult(
+                            call.id, "final_answer", blocked_msg, "failed"
+                        )
+                    ]
+                yield ToolOutput(
+                    id=call.id,
+                    output=blocked_msg,
+                    is_final_answer=False,
+                    observation=blocked_msg,
+                    tool_call=memory_call,
+                )
+                return
+            final_answer_output = self.execute_tool_call(
+                "final_answer", call.function.arguments or {}
+            )
+            receipt = "Final answer delivered."
+            memory_step.observations = receipt
+            if self.native_tool_protocol:
+                memory_step.canonical_tool_results = [
+                    CanonicalToolResult(call.id, "final_answer", receipt, "completed")
+                ]
+            yield ToolOutput(
+                id=call.id,
+                output=final_answer_output,
+                is_final_answer=True,
+                observation=receipt,
+                tool_call=memory_call,
+            )
+            return
         mcp_servers = []
         for call in tool_calls:
             gateway = self.tools.get(call.function.name)
@@ -1926,6 +2452,41 @@ class SmartToolCallingAgent(ToolCallingAgent):
         has_vision_desktop = bool(vision_desktop_calls)
         if len(tool_calls) <= 1 and not has_dispatch:
             if not has_vision_desktop:
+                if len(tool_calls) == 1:
+                    call = tool_calls[0]
+                    tool_obj = self.tools.get(call.function.name)
+                    async_timeout = self._resolve_async_tool_timeout(
+                        call.function.name, tool_obj, call.function.arguments
+                    )
+                    if async_timeout is not None:
+                        from smolagents.agents import ToolOutput
+
+                        memory_call = MemoryToolCall(
+                            name=call.function.name,
+                            arguments=call.function.arguments,
+                            id=call.id,
+                        )
+                        memory_step.tool_calls = [memory_call]
+                        yield memory_call
+                        job, receipt = self._start_async_tool_call(
+                            call, tool_obj, async_timeout,
+                            current_tool_call_context.get_turn_dispatch_id(),
+                        )
+                        memory_step.observations = receipt
+                        if self.native_tool_protocol:
+                            memory_step.canonical_tool_results = [CanonicalToolResult(
+                                call.id, call.function.name, receipt,
+                                "completed" if job else "failed",
+                            )]
+                        if job is None:
+                            memory_step._tool_feedback_contains_unsuccessful_result = True
+                        else:
+                            job.receipt_recorded = True
+                        yield ToolOutput(
+                            id=call.id, output=receipt, is_final_answer=False,
+                            observation=receipt, tool_call=memory_call,
+                        )
+                        return
                 if not self.native_tool_protocol:
                     yield from super().process_tool_calls(chat_message, memory_step)
                     return
@@ -2041,30 +2602,59 @@ class SmartToolCallingAgent(ToolCallingAgent):
             )
 
         plan = self.orchestrator.analyze(executable_calls)
-        yield {
-            "_orchestration_event": True,
-            "type": "orchestration_plan",
-            **plan.to_dict(),
-        }
+        progress = OrchestrationProgress(total_tools=len(tool_calls))
+        yield progress.event("orchestration_plan", **plan.to_dict())
 
         buffered_events = []
 
         def _event_callback(event: dict):
-            buffered_events.append(
-                {
-                    "_orchestration_event": True,
-                    **event,
-                }
+            buffered_events.append({
+                "_orchestration_event": True,
+                "orchestration_id": progress.orchestration_id,
+                **event,
+            })
+
+        sync_calls = []
+        async_candidates: list[tuple[Any, float]] = []
+        for call in executable_calls:
+            tool_obj = tools_dict.get(call.function.name)
+            async_timeout = self._resolve_async_tool_timeout(
+                call.function.name, tool_obj, call.function.arguments
+            )
+            if async_timeout is not None:
+                async_candidates.append((call, async_timeout))
+            else:
+                sync_calls.append(call)
+
+        async_results: list[ToolResult] = []
+        launched_jobs: list[AsyncToolJob] = []
+        for call, async_timeout in async_candidates:
+            job, receipt = self._start_async_tool_call(
+                call, tools_dict[call.function.name], async_timeout, turn_dispatch_id,
+            )
+            if job is None:
+                result = ToolResult(call.id, call.function.name, "failed", output=receipt, error=receipt)
+            else:
+                job.orchestration = progress
+                launched_jobs.append(job)
+                result = ToolResult(call.id, call.function.name, "running", output=receipt)
+            async_results.append(result)
+            yield progress.event(
+                "orchestration_update", call_id=call.id, status=result.status,
+                result_preview=receipt, error=result.error,
             )
 
-        execution_started = time.perf_counter()
-        results = self.orchestrator.execute(
-            plan,
-            tools_dict,
-            event_callback=_event_callback,
-            turn_dispatch_id=turn_dispatch_id,
-        )
-        duration_ms = (time.perf_counter() - execution_started) * 1000
+        if sync_calls:
+            sync_plan = self.orchestrator.analyze(sync_calls)
+            results = self.orchestrator.execute(
+                sync_plan,
+                tools_dict,
+                event_callback=_event_callback,
+                turn_dispatch_id=turn_dispatch_id,
+            )
+        else:
+            results = []
+        results.extend(async_results)
         for result in results:
             if isinstance(result.output, ManagerChildDispatchOutcome):
                 result.status = result.output.status
@@ -2085,9 +2675,8 @@ class SmartToolCallingAgent(ToolCallingAgent):
                 event.pop("result_preview", None)
         results.extend(preflight_results)
         for result in preflight_results:
-            buffered_events.append(
+            _event_callback(
                 {
-                    "_orchestration_event": True,
                     "type": "orchestration_update",
                     "call_id": result.call_id,
                     "status": result.status,
@@ -2129,7 +2718,7 @@ class SmartToolCallingAgent(ToolCallingAgent):
                         except Exception as exc:
                             result.status = "failed"
                             result.error = f"computer-use observation attachment rejected: {exc}"
-                if result.status == "completed":
+                if result.status in {"completed", "running"}:
                     normal_parts.append(
                         f"[Tool {tc.function.name}] (call_id={tc.id}):\n{result.output}"
                     )
@@ -2153,7 +2742,7 @@ class SmartToolCallingAgent(ToolCallingAgent):
         # Legacy observations are indivisible. Retain the entire block when it
         # contains failures/skips rather than guessing which text is an error.
         memory_step._tool_feedback_contains_unsuccessful_result = any(
-            result.status != "completed"
+            result.status not in {"completed", "running"}
             or (isinstance(result.output, ManagerChildDispatchOutcome)
                 and result.output.status != "completed")
             for result in results_by_call_id.values()
@@ -2192,6 +2781,8 @@ class SmartToolCallingAgent(ToolCallingAgent):
 
         memory_step.observations = combined_observation
         memory_step.tool_calls = memory_tool_calls
+        for job in launched_jobs:
+            job.receipt_recorded = True
 
         if manager_session is not None and turn_dispatch_id is not None and dispatch_runner is not None:
             status_counts: dict[str, int] = {}
@@ -2209,17 +2800,8 @@ class SmartToolCallingAgent(ToolCallingAgent):
                 status_counts=status_counts,
             )
 
-        # 7. Yield 编排完成事件
-        yield {
-            "_orchestration_event": True,
-            "type": "orchestration_done",
-            "total_tools": len(tool_calls),
-            "completed": sum(1 for r in results if r.status == "completed"),
-            "failed": sum(1 for r in results if r.status == "failed"),
-            "timeout": sum(1 for r in results if r.status == "timeout"),
-            "skipped": sum(1 for r in results if r.status == "skipped"),
-            "duration_ms": duration_ms,
-        }
+        progress.statuses.update((r.call_id, r.status) for r in results)
+        yield from progress.done_if_settled()
 
         # 8. Yield ActionOutput 让上层知道步骤已完成（非 final）
         yield ActionOutput(output=combined_observation, is_final_answer=False)
@@ -2227,9 +2809,10 @@ class SmartToolCallingAgent(ToolCallingAgent):
     def _step_stream(self, memory_step: ActionStep):
         """
         覆盖原始 _step_stream：
-        - 纯文本 → 自动 final_answer
-        - final_answer 工具调用 → 静默拦截，不经过 process_tool_calls
-        - 真实工具调用 → 正常执行（不自动完成，允许多步任务）
+        - 显式 final_answer 模式下：仅当显式调用 final_answer 工具时结束并返回最终答案；
+          未调用任何工具时停留在当前 agentic step（标记 _paused_without_tool_call，不发最终答案）。
+        - 非显式模式（如 coordinator_2）：保留纯文本直出 final_answer。
+        - 普通工具调用 → 正常执行（不自动完成，允许多步任务）。
         """
         from smolagents.memory import ToolCall as MemoryToolCall
 
@@ -2641,6 +3224,8 @@ class SmartToolCallingAgent(ToolCallingAgent):
             return
 
         if resolution.tool_calls:
+            from smolagents.agents import ToolOutput
+
             real_tool_calls = [
                 self._normalize_tool_call(tool_call)
                 for tool_call in resolution.tool_calls
@@ -2654,21 +3239,36 @@ class SmartToolCallingAgent(ToolCallingAgent):
                 if memory_step.model_output_message is not None:
                     memory_step.model_output_message.content = None
             yielded_handoff = False
+            final_answer = None
+            got_final_answer = False
             for output in self.process_tool_calls(chat_message, memory_step):
                 if isinstance(output, SecondaryHandoffRequest) or (
                     isinstance(output, ActionOutput)
                     and isinstance(output.output, SecondaryHandoffRequest)
                 ):
                     yielded_handoff = True
+                if isinstance(output, ToolOutput) and output.is_final_answer:
+                    if len(real_tool_calls) > 1 or got_final_answer:
+                        from smolagents.utils import AgentParsingError
+
+                        raise AgentParsingError(
+                            "final_answer must be called alone and cannot be mixed with other tool calls.",
+                            self.logger,
+                        )
+                    final_answer = output.output
+                    got_final_answer = True
                 yield output
             if yielded_handoff:
+                return
+            if got_final_answer:
+                memory_step.action_output = final_answer
+                yield ActionOutput(output=final_answer, is_final_answer=True)
                 return
             yield ActionOutput(output=None, is_final_answer=False)
             return
 
         if resolution.source == "text":
-            # Hidden defensive controls (for example final_answer) are never
-            # executable and their framed bytes must never become model prose.
+            # Defensive guard: framed control without executable calls never becomes model prose.
             memory_step.model_output = None
             if memory_step.model_output_message is not None:
                 memory_step.model_output_message.content = None
@@ -2676,6 +3276,13 @@ class SmartToolCallingAgent(ToolCallingAgent):
             return
 
         plain_text = chat_message.content or ""
+        if self._require_explicit_final_answer:
+            if self.native_tool_protocol:
+                self._retain_native_output(memory_step, str(tool_parse_content or ""))
+            setattr(memory_step, "_paused_without_tool_call", True)
+            yield ActionOutput(output=None, is_final_answer=False)
+            return
+
         yield ActionOutput(output=plain_text, is_final_answer=True)
         return
 
@@ -2783,6 +3390,7 @@ class AgentSession:
     """Agent 会话"""
 
     session_id: str
+    web_cookies: WebCookieStore = field(default_factory=WebCookieStore, init=False, repr=False, compare=False)
     mcp_cursor_nonce: str = field(default_factory=lambda: uuid.uuid4().hex, init=False, repr=False)
     agent: MultiStepAgent
     mode: str
@@ -2817,7 +3425,7 @@ class AgentSession:
         tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any] | None]]
     ] = field(default_factory=list, repr=False)
     behavior_records: dict[str, Any] = field(default_factory=dict)
-    runtime_context: str | None = None
+    receipt_clock: ReceiptClock = field(default_factory=ReceiptClock, init=False, repr=False)
     last_llm_prompt_snapshot: Any | None = None
     last_compactable_llm_messages: list[Any] | None = None
     last_compactable_llm_tools: list[dict] | None = None
@@ -3054,6 +3662,11 @@ class AgentSession:
 
             for step in current_turn_steps:
                 if isinstance(step, TaskStep):
+                    preserved_steps.append(step)
+                    preserved_current_turn = True
+                    continue
+
+                if isinstance(step, AsyncToolResultStep):
                     preserved_steps.append(step)
                     preserved_current_turn = True
                     continue
@@ -4210,12 +4823,8 @@ class AgentRunner:
             set(),
             release_hub=False,
         )
-        runtime_context = self._build_runtime_context_for_profile(
-            "basic_agent", session=child_session
-        )
         fresh_agent = self._build_profile_agent(
             "basic_agent",
-            runtime_context=runtime_context,
             session=child_session,
         )
         child_session.agent = fresh_agent
@@ -4374,8 +4983,7 @@ class AgentRunner:
                 proposed_inserted = False
                 try:
                     # Keep the shell private until its Agent and model are
-                    # fully constructed.  LocalLLMModel then captures this
-                    # exact shell for both runtime-context configurations.
+                    # fully constructed. LocalLLMModel captures this exact shell.
                     proposed_session = AgentSession(
                         tool_protocol=getattr(manager_session, "tool_protocol", "legacy_text"),
                         max_agent_switches_per_turn=self.config.agent.max_agent_switches_per_turn,
@@ -4393,7 +5001,7 @@ class AgentRunner:
                         is_child_context=True,
                     )
                     proposed_agent = self._build_profile_agent(
-                        "basic_agent", runtime_context=None, session=proposed_session
+                        "basic_agent", session=proposed_session
                     )
                     proposed_session.agent = proposed_agent
                     proposed_session.active_agent = proposed_agent
@@ -4470,9 +5078,13 @@ class AgentRunner:
                     self._run_child_agent_to_final_report(child_run, child_session),
                     timeout=self.config.agent.manager_agent_child_timeout_seconds,
                 )
-                if child_run.status not in CHILD_TERMINAL_STATUSES:
-                    child_run.status = "completed"
                 child_run.final_report = str(report or "")
+                if child_run.status not in CHILD_TERMINAL_STATUSES:
+                    if child_run.final_report.strip():
+                        child_run.status = "completed"
+                    else:
+                        child_run.status = "failed"
+                        child_run.error = "Child agent ended without a final_answer report."
                 if child_run.status == "completed":
                     child_session.has_run = True
             except asyncio.TimeoutError:
@@ -4612,7 +5224,6 @@ class AgentRunner:
         profile_name: str,
         *,
         session: AgentSession | None = None,
-        runtime_context: str | None = None,
         include_legacy_vlm_note: bool = False,
         tool_snapshot: AgentToolConfigurationSnapshot | None = None,
         tool_protocol_override: str | None = None,
@@ -4749,6 +5360,7 @@ class AgentRunner:
             )
             selected_plan = replace(selected_plan, business_tool_protocol=protocol if selected_plan.tool_names else "")
 
+        async_cfg = getattr(self.config.agent, "async_tool_execution", None)
         kwargs = {
             "tools": tools,
             "model": self.model,
@@ -4762,6 +5374,11 @@ class AgentRunner:
             "mcp_gateway_instructions": tool_snapshot.mcp_gateway_instructions,
             "tool_protocol": tool_protocol,
             "native_tool_protocol_prompt": self.config.agent_prompts.native_tool_protocol_prompt,
+            "require_explicit_final_answer": profile_name in EXPLICIT_FINAL_ANSWER_PROFILES,
+            "async_tool_enabled": bool(getattr(async_cfg, "enabled", True)),
+            "async_tool_timeout_threshold_seconds": float(
+                getattr(async_cfg, "timeout_threshold_seconds", 120.0)
+            ),
             "allowed_switch_targets": (
                 {"basic_agent"}
                 if profile_name == "coordinator_2"
@@ -4775,24 +5392,11 @@ class AgentRunner:
                 self.config.agent.manager_agent_max_parallel_children
             )
 
-        if runtime_context is None:
-            runtime_context = self._build_runtime_context_for_profile(
-                profile_name, session=session
-            )
-        if runtime_context is not None:
+        if session is not None:
+            # A child shell must never fall back to the runner-wide model.
             kwargs["model"] = LocalLLMModel(
                 llm_service=self.llm_service,
                 model_id=self.config.model.model_name,
-                runtime_context=runtime_context,
-                session=session,
-            )
-        elif session is not None:
-            # A child shell must never fall back to the runner-wide model, even
-            # when runtime time-context injection is disabled.
-            kwargs["model"] = LocalLLMModel(
-                llm_service=self.llm_service,
-                model_id=self.config.model.model_name,
-                runtime_context=None,
                 session=session,
             )
 
@@ -4819,18 +5423,12 @@ class AgentRunner:
             )
         return built_agent
 
-    def _build_runtime_context_for_profile(
-        self, profile_name: str, *, session: AgentSession | None = None
-    ) -> str | None:
-        if not self.config.runtime_prompts.enable_runtime_time_context:
-            return None
-        if not _profile_uses_runtime_time_context(profile_name):
-            return None
-        if session is not None:
-            if session.runtime_context is None:
-                session.runtime_context = _build_runtime_time_context()
-            return session.runtime_context
-        return _build_runtime_time_context()
+    def _task_context(self, profile: str, stamp: str | None) -> str:
+        if not stamp or profile in RUNTIME_COORDINATOR_ROUTER_NAMES:
+            return ""
+        return render_turn_context(
+            self.config.agent_prompts, stamp, remind=profile in EXPLICIT_FINAL_ANSWER_PROFILES
+        )
 
     def _build_agent(self, mode: str) -> MultiStepAgent:
         """兼容旧运行时入口，暂时保持旧单代理运行时语义。"""
@@ -4866,12 +5464,13 @@ class AgentRunner:
         pil_images: list | None,
         enable_thinking: bool | None = None,
         *, memory_turn: _LocalMemoryTurn | None = None,
+        turn_stamp: str | None = None,
     ) -> AsyncGenerator[str, None]:
         if session.current_agent_name == "coordinator_2":
             return self._coordinator_stream_secondary_handoff(
-                session, message, pil_images, enable_thinking, memory_turn=memory_turn,
+                session, message, pil_images, enable_thinking, turn_stamp=turn_stamp, memory_turn=memory_turn,
             )
-        return self._run_basic_stream(session, message, pil_images, enable_thinking, memory_turn=memory_turn)
+        return self._run_basic_stream(session, message, pil_images, enable_thinking, turn_stamp=turn_stamp, memory_turn=memory_turn)
 
     async def _sync_active_agent(
         self,
@@ -4880,12 +5479,13 @@ class AgentRunner:
         pil_images: list | None,
         enable_thinking: bool | None = None,
         *, memory_turn: _LocalMemoryTurn | None = None,
+        turn_stamp: str | None = None,
     ) -> dict:
         if session.current_agent_name == "coordinator_2":
             return await self._coordinator_sync_secondary_handoff(
-                session, message, pil_images, enable_thinking, memory_turn=memory_turn,
+                session, message, pil_images, enable_thinking, turn_stamp=turn_stamp, memory_turn=memory_turn,
             )
-        return await self._run_basic_sync(session, message, pil_images, enable_thinking, memory_turn=memory_turn)
+        return await self._run_basic_sync(session, message, pil_images, enable_thinking, turn_stamp=turn_stamp, memory_turn=memory_turn)
 
     def _build_coordinator_turn_message(
         self, message: str, profile_name: str | None = None, *, session=None
@@ -5114,6 +5714,7 @@ class AgentRunner:
         pil_images: list | None,
         enable_thinking: bool | None = None,
         *, memory_turn: _LocalMemoryTurn | None = None,
+        turn_stamp: str | None = None,
     ) -> AsyncGenerator[str, None]:
         async def _stream() -> AsyncGenerator[str, None]:
             active_message = message
@@ -5126,7 +5727,7 @@ class AgentRunner:
                 buffered_agent_switched_events: list[str] = []
                 async for event in self._run_basic_stream(
                     session, active_message, pil_images, enable_thinking,
-                    memory_turn=memory_turn if active_message == message else None,
+                    turn_stamp=turn_stamp, memory_turn=memory_turn if active_message == message else None,
                 ):
                     if event.startswith("data: "):
                         try:
@@ -5230,10 +5831,11 @@ class AgentRunner:
         pil_images: list | None,
         enable_thinking: bool | None = None,
         *, memory_turn: _LocalMemoryTurn | None = None,
+        turn_stamp: str | None = None,
     ) -> dict:
         try:
             result = await self._run_basic_sync(
-                session, message, pil_images, enable_thinking, memory_turn=memory_turn,
+                session, message, pil_images, enable_thinking, turn_stamp=turn_stamp, memory_turn=memory_turn,
             )
         except ValueError as exc:
             return {
@@ -5253,7 +5855,7 @@ class AgentRunner:
         try:
             return await self._run_basic_sync(
                 session, handoff_message, pil_images, enable_thinking,
-                memory_turn=memory_turn if handoff_message == message else None,
+                turn_stamp=turn_stamp, memory_turn=memory_turn if handoff_message == message else None,
             )
         except ValueError as exc:
             return {
@@ -5985,7 +6587,6 @@ class AgentRunner:
         next_agent = self._build_profile_agent(
             profile_name,
             session=session,
-            runtime_context=session.runtime_context,
         )
         if hasattr(next_agent, "memory") and hasattr(next_agent.memory, "steps"):
             next_agent.memory.steps = shared_steps
@@ -6002,6 +6603,17 @@ class AgentRunner:
     def _extract_sync_steps(self, agent: MultiStepAgent) -> list[dict]:
         steps: list[dict] = []
         for step in agent.memory.steps:
+            if isinstance(step, AsyncToolResultStep):
+                steps.append(
+                    {
+                        "type": "async_tool_result",
+                        "job_id": step.job_id,
+                        "name": step.tool_name,
+                        "status": step.status,
+                        "observation": step.content,
+                    }
+                )
+                continue
             if isinstance(step, ActionStep):
                 step_info: dict = {"step_number": step.step_number}
                 if step.model_output:
@@ -6011,7 +6623,7 @@ class AgentRunner:
                         {"name": tc.name, "input": self._safe_serialize(tc.arguments)}
                         for tc in step.tool_calls
                     ]
-                if step.observations:
+                if step.observations and not getattr(step, "is_final_answer", False):
                     step_info["observation"] = step.observations
                 steps.append(step_info)
         return steps
@@ -6023,8 +6635,10 @@ class AgentRunner:
         pil_images: list | None,
         enable_thinking: bool | None = None,
         *, memory_turn: _LocalMemoryTurn | None = None,
+        turn_stamp: str | None = None,
     ) -> dict:
         agent = session.agent
+        block = self._task_context(session.current_agent_name, turn_stamp)
         raw_message = memory_turn.raw_content if memory_turn else message
         session_id = session.session_id
         run_scope_id = session.begin_run()
@@ -6033,16 +6647,18 @@ class AgentRunner:
                 from .local_llm_model import _normal_turn_enable_thinking
 
                 reasoning_token = _normal_turn_enable_thinking.set(enable_thinking)
+                block_token = _task_context_block.set(block)
                 memory_token = _local_memory_turn.set(memory_turn)
-                current_session_context.set(session_id, run_scope_id)
-                self._bind_tool_runtime_context(
-                    agent, session_id, run_scope_id, session.capability
-                )
                 try:
+                    current_session_context.set(session_id, run_scope_id)
+                    self._bind_tool_runtime_context(
+                        agent, session_id, run_scope_id, session.capability
+                    )
                     _should_reset = not session.has_run
                     session.has_run = True
                     return agent.run(raw_message, reset=_should_reset, images=pil_images)
                 finally:
+                    _task_context_block.reset(block_token)
                     _local_memory_turn.reset(memory_token)
                     _normal_turn_enable_thinking.reset(reasoning_token)
                     current_session_context.clear()
@@ -6065,8 +6681,10 @@ class AgentRunner:
         pil_images: list | None,
         enable_thinking: bool | None = None,
         *, memory_turn: _LocalMemoryTurn | None = None,
+        turn_stamp: str | None = None,
     ) -> AsyncGenerator[str, None]:
         agent = session.agent
+        block = self._task_context(session.current_agent_name, turn_stamp)
         raw_message = memory_turn.raw_content if memory_turn else message
         session_id = session.session_id
         run_scope_id = session.begin_run()
@@ -6086,6 +6704,7 @@ class AgentRunner:
             )
 
             reasoning_token = _normal_turn_enable_thinking.set(enable_thinking)
+            block_token = _task_context_block.set(block)
             memory_token = _local_memory_turn.set(memory_turn)
 
             _buf_tool_calls: list[dict] = []
@@ -6357,6 +6976,8 @@ class AgentRunner:
 
                         elif isinstance(step_output, SmolToolOutput):
                             _flush_pending_streamed_thought()
+                            if getattr(step_output, "is_final_answer", False):
+                                continue
                             obs = step_output.observation or ""
                             loop.call_soon_threadsafe(
                                 queue.put_nowait,
@@ -6364,6 +6985,19 @@ class AgentRunner:
                                     "type": "agent_step",
                                     "step_type": "observation",
                                     "content": obs,
+                                    "display_slot": "after_body",
+                                },
+                            )
+
+                        elif isinstance(step_output, AsyncToolResultStep):
+                            _flush_pending_streamed_thought()
+                            loop.call_soon_threadsafe(
+                                queue.put_nowait,
+                                {
+                                    "type": "agent_step",
+                                    "step_type": "observation",
+                                    "name": step_output.tool_name,
+                                    "content": step_output.content,
                                     "display_slot": "after_body",
                                 },
                             )
@@ -6408,6 +7042,16 @@ class AgentRunner:
                                 step_output.model_output, str
                             ):
                                 thought = step_output.model_output
+                            elif (
+                                not use_chat_bubble_timeline
+                                and not _thought_already_sent[0]
+                                and isinstance(
+                                    getattr(step_output, "canonical_reasoning_content", None),
+                                    str,
+                                )
+                                and step_output.canonical_reasoning_content
+                            ):
+                                thought = step_output.canonical_reasoning_content
                             if getattr(step_output, "is_final_answer", False) and thought:
                                 final_answer_text = _normalize_final_answer_candidate(
                                     step_output.action_output
@@ -6444,6 +7088,9 @@ class AgentRunner:
 
                         elif isinstance(step_output, FinalAnswerStep):
                             if isinstance(step_output.output, SecondaryHandoffRequest):
+                                continue
+                            if getattr(step_output, "_paused_without_tool_call", False):
+                                _flush_pending_streamed_thought()
                                 continue
                             _flush_pending_streamed_thought()
                             output_str = (
@@ -6533,6 +7180,7 @@ class AgentRunner:
                     current_session_context.clear()
                     abort_manager.cleanup(session_id)
                     session.finish_run(run_scope_id)
+                    _task_context_block.reset(block_token)
                     _local_memory_turn.reset(memory_token)
                     _normal_turn_enable_thinking.reset(reasoning_token)
                     try:
@@ -6949,7 +7597,6 @@ class AgentRunner:
         entry_agent = self._build_profile_agent(
             entry_profile_name,
             session=session,
-            runtime_context=session.runtime_context,
         )
         if hasattr(entry_agent, "memory") and hasattr(entry_agent.memory, "steps"):
             entry_agent.memory.steps = shared_steps
@@ -7245,10 +7892,8 @@ class AgentRunner:
         )
         capability = replace(capability, mcp_server_grants=tool_snapshot.mcp_server_grants)
         entry_profile_name = self.config.agent.entry_agent_name
-        runtime_context = self._build_runtime_context_for_profile(entry_profile_name)
         agent = self._build_profile_agent(
             entry_profile_name,
-            runtime_context=runtime_context,
             session=None,
             tool_snapshot=tool_snapshot,
         )
@@ -7261,19 +7906,17 @@ class AgentRunner:
             tool_configuration_snapshot=tool_snapshot,
             capability=capability,
             current_agent_name=entry_profile_name,
-            runtime_context=runtime_context,
         )
         agent._agent_session = session
         if getattr(agent, "model", None) is self.model:
             agent.model = LocalLLMModel(
                 llm_service=self.llm_service,
                 model_id=self.config.model.model_name,
-                runtime_context=runtime_context,
                 session=session,
             )
         elif isinstance(getattr(agent, "model", None), LocalLLMModel) and agent.model._session is None:
             # Profile construction can create a dedicated model before its
-            # AgentSession exists. Bind it now while preserving runtime context.
+            # AgentSession exists. Bind it now.
             agent.model._session = session
         self._bind_tool_runtime_context(
             agent,
@@ -7654,6 +8297,7 @@ class AgentRunner:
         *,
         release_hub: bool = True,
     ) -> None:
+        session.web_cookies.clear()
         if release_hub:
             session.event_hub.close("session_resources_released")
             session.event_hub.release()
@@ -7697,7 +8341,7 @@ class AgentRunner:
             session.vision_event_image_assets.clear()
             session.vision_event_turn_assets.clear()
         session.behavior_records = {}
-        session.runtime_context = None
+        session.receipt_clock = ReceiptClock()
         session.timeline_events = []
         for loop, queue in list(session.timeline_event_sinks):
             try:
@@ -8039,7 +8683,7 @@ class AgentRunner:
     ) -> bool:
         """Import visible chat turns when a new agent session starts mid-chat.
 
-        The normal agent prompt remains system/runtime + memory.steps. We only
+        The normal agent prompt remains system + memory.steps. We only
         seed/extend memory.steps, skip the chat system prompt, and leave the
         current user turn for agent.run() to append.
         """
@@ -8203,6 +8847,10 @@ class AgentRunner:
         for step in session.agent.memory.steps:
             if isinstance(step, TaskStep):
                 messages.append(Message(role="user", content=step.task or ""))
+            elif isinstance(step, AsyncToolResultStep):
+                messages.append(
+                    Message(role="user", content=projected_async_result_content(step))
+                )
             elif isinstance(step, ActionStep):
                 if getattr(step, "model_output", None):
                     messages.append(Message(role="assistant", content=step.model_output))
@@ -8464,8 +9112,6 @@ class AgentRunner:
         return body + suffix
 
     def _build_cache_first_compact_body_messages(self, session) -> list | None:
-        from ..llm_service import Message
-
         if not self.config.compact.prompt_control_enabled:
             return None
         prompts_cfg = self.config.agent_prompts.compaction
@@ -8488,12 +9134,6 @@ class AgentRunner:
                          if native else _chat_messages_to_backend_messages(chat_messages))
         if not body_messages or body_messages[0].role != "system":
             return None
-        if session.runtime_context:
-            body_messages = list(body_messages)
-            body_messages[0] = Message(
-                role="system",
-                content=f"{body_messages[0].content}\n\n{session.runtime_context}",
-            )
         logger.info(
             f"[compact-cache-first-source] origin=reconstructed_memory "
             f"agent_name={session.current_agent_name} messages={len(body_messages)}"
@@ -8917,17 +9557,18 @@ class AgentRunner:
         enable_thinking,
         *,
         historical_task_projections: dict[int, str] | None = None,
+        turn_stamp: str | None = None,
     ):
         """Freeze an actual prompt/template budget without altering canonical memory.
 
-        The initialized inference tokenizer must count tools, runtime context,
+        The initialized inference tokenizer must count tools, user turn context,
         routing wrappers and generation markers. Missing template/budget data
         fails closed to the untouched user text. Images additionally reserve
         their configured upper bound, rather than the template's image marker.
         """
         from ..compact.tokenizer import TokenCounter, _extract_token_count
         from ..llm_service import (
-            _inject_runtime_context, resolve_backend_context_length,
+            resolve_backend_context_length,
             resolve_effective_max_tokens,
         )
         from .canonical_messages import message_to_template
@@ -8981,6 +9622,11 @@ class AgentRunner:
                 committed_results_only=True,
                 **({"task_projections": historical_task_projections} if historical_task_projections else {})))
             marker = "__local_memory_candidate_" + uuid.uuid4().hex + "__"
+
+            def projected_task(profile):
+                block = self._task_context(profile, turn_stamp)
+                return TaskStep(task=_with_context(marker, block), task_images=pil_images)
+
             if routing:
                 content = [{"type": "image", "image": image} for image in pil_images or ()]
                 content.append({"type": "text", "text": self._build_coordinator_turn_message(
@@ -8990,9 +9636,8 @@ class AgentRunner:
                 # Ordinary agent.run() serializes TaskStep, including its
                 # "New task:" envelope. Budget that same detached step rather
                 # than a bare user message; never append it to live history.
-                messages.extend(TaskStep(task=marker, task_images=pil_images).to_messages())
+                messages.extend(projected_task(session.current_agent_name).to_messages())
             prepared, _ = model._prepare_model_messages(messages)
-            prepared = _inject_runtime_context(prepared, model.runtime_context)
             template_messages = [message_to_template(message) for message in prepared]
             tools = model._request_tools(agent.tools_and_managed_agents
                 if not routing or model.native_tool_protocol else [])
@@ -9037,7 +9682,6 @@ class AgentRunner:
                     agent=SimpleNamespace(memory=SimpleNamespace(steps=[])), mode=session.mode,
                     capability=None, tool_configuration_snapshot=session.tool_configuration_snapshot,
                     tool_protocol=session.tool_protocol, current_agent_name=source,
-                    runtime_context=session.runtime_context,
                     max_agent_switches_per_turn=session.max_agent_switches_per_turn)
                 projected_steps = []
                 for step in agent.memory.steps:
@@ -9061,7 +9705,7 @@ class AgentRunner:
                         # target receives the same fallback task. Model-created
                         # handoff arguments may also contain a new task: reserve
                         # the complete output twice for that possible replay.
-                        projected_steps.append(TaskStep(task=marker, task_images=pil_images))
+                        projected_steps.append(projected_task("coordinator_2"))
                         generated_reserve += 2 * normal_output
                     if native or not is_initial_route:
                         call_name = "switch_agent" if native else "basic_agent"
@@ -9079,7 +9723,6 @@ class AgentRunner:
                     # prevent _bind_tool_runtime_context touching shared tools;
                     # production discovery remains the default builder path.
                     target_agent = self._build_profile_agent(target, session=detached,
-                        runtime_context=detached.runtime_context,
                         _available_tools_override=[copy(tool) for tool in ALL_TOOLS])
                     detached.agent = detached.active_agent = target_agent
                     detached.current_agent_name = target
@@ -9087,9 +9730,8 @@ class AgentRunner:
                 target_model = target_agent.model
                 target_messages = list(target_agent.write_memory_to_messages(
                     computer_use_history_stage=None, consume_tool_images=False, committed_results_only=True))
-                target_messages.extend(TaskStep(task=marker, task_images=pil_images).to_messages())
+                target_messages.extend(projected_task(target).to_messages())
                 target_prepared, _ = target_model._prepare_model_messages(target_messages)
-                target_prepared = _inject_runtime_context(target_prepared, target_model.runtime_context)
                 target_body = [message_to_template(message) for message in target_prepared]
                 target_tools = target_model._request_tools(target_agent.tools_and_managed_agents)
                 if not target_model.native_tool_protocol and target_agent.stream_outputs:
@@ -9101,13 +9743,8 @@ class AgentRunner:
                 target_image_count = sum(1 for message in target_body for part in (
                     message["content"] if isinstance(message["content"], list) else ())
                     if isinstance(part, dict) and part.get("type") in {"image", "image_url"})
-                # A previously uninitialized profile runtime clock can cross a
-                # minute before handoff. Its entire UTF-8 length is an additional
-                # conservative bound; the actual system itself stays untouched.
-                runtime_reserve = (len((target_model.runtime_context or "").encode("utf-8"))
-                    if session.runtime_context is None else 0)
                 prompt_shapes.append((target_body, target_tools, target_kwargs,
-                    target_image_count * (image_bound or 0), generated_reserve + runtime_reserve))
+                    target_image_count * (image_bound or 0), generated_reserve))
         except Exception as exc:
             logger.info("Local memory skipped: context_budget_unavailable (%s: %s)", type(exc).__name__, str(exc)[:120])
             return lambda _candidate: False
@@ -9147,6 +9784,7 @@ class AgentRunner:
         enabled,
         *,
         historical_task_projections: dict[int, str] | None = None,
+        turn_stamp: str | None = None,
     ):
         from ..retrieval.contracts import PreparedUserTurn
         service = getattr(self, "local_memory_service", None)
@@ -9164,6 +9802,7 @@ class AgentRunner:
                 pil_images,
                 enable_thinking,
                 historical_task_projections=historical_task_projections,
+                turn_stamp=turn_stamp,
             ) if enabled else None))
 
     @staticmethod
@@ -9212,6 +9851,7 @@ class AgentRunner:
             [AgentRequestAdmissionStage, frozenset[str]], None
         ] | None = None,
         allow_auto_compact: bool = True,
+        received_at: datetime | None = None,
     ) -> AsyncGenerator[str, None]:
         """
         执行 Agent 并以 SSE 事件流返回步骤和结果。
@@ -9225,6 +9865,7 @@ class AgentRunner:
         - {"type": "error", "error": "..."}
         - {"type": "timeline_event", "event": {...}}  (includes compact_*)
         """
+        received_at = received_at or capture_receipt()
         if admission_stage is not None:
             if session_id is not None and session_id != admission_stage.session_id:
                 raise RuntimeError("Agent admission session mismatch")
@@ -9237,6 +9878,7 @@ class AgentRunner:
             )
         session_id = session.session_id
         try:
+            turn_stamp = None if session.is_child_context else session.receipt_clock.register(received_at)
             self._omit_historical_tool_feedback(session)
             self._bootstrap_session_from_context_messages(
                 session,
@@ -9300,7 +9942,7 @@ class AgentRunner:
             historical_projections = {id(step): text for step, text in historical_clears} or None
             prepared_turn = await self._prepare_local_memory_turn(
                 session, run_scope_id, message, pil_images, enable_thinking, enable_local_memory,
-                historical_task_projections=historical_projections)
+                historical_task_projections=historical_projections, turn_stamp=turn_stamp)
             model_message = prepared_turn.model_user_content
             if session.check_aborted() or run_abort_manager.is_aborted(run_scope_id):
                 yield f"data: {json.dumps({'type': 'aborted', 'session_id': session.session_id})}\n\n"
@@ -9314,7 +9956,7 @@ class AgentRunner:
 
             if not self._entry_uses_coordinator_routing(session):
                 async for event in self._stream_active_agent(
-                    session, model_message, pil_images, enable_thinking, **memory_kwargs,
+                    session, model_message, pil_images, enable_thinking, turn_stamp=turn_stamp, **memory_kwargs,
                 ):
                     if event.startswith("data: "):
                         try:
@@ -9427,7 +10069,7 @@ class AgentRunner:
 
             if route["kind"] == "passthrough":
                 stream = self._stream_active_agent(
-                    session, model_message, pil_images, enable_thinking, **memory_kwargs,
+                    session, model_message, pil_images, enable_thinking, turn_stamp=turn_stamp, **memory_kwargs,
                 )
                 async for event in stream:
                     if event.startswith("data: "):
@@ -9464,7 +10106,7 @@ class AgentRunner:
             yield f"data: {json.dumps(self._make_dispatch_step('completed', 'handoff', dispatch_target_agent=route['target_agent'], dispatch_kind='routing', display_slot='before_body', dispatch_id=f'dispatch-{session.session_id}-routing'), ensure_ascii=False)}\n\n"
 
             stream = self._stream_active_agent(
-                session, model_message, pil_images, enable_thinking, **memory_kwargs,
+                session, model_message, pil_images, enable_thinking, turn_stamp=turn_stamp, **memory_kwargs,
             )
             async for event in stream:
                 if event.startswith("data: "):
@@ -9510,6 +10152,17 @@ class AgentRunner:
     def _emit_memory_steps(self, agent, loop, queue):
         """从 Agent 记忆中提取步骤信息并发送 SSE 事件"""
         for step in agent.memory.steps:
+            if isinstance(step, AsyncToolResultStep):
+                loop.call_soon_threadsafe(
+                    queue.put_nowait,
+                    {
+                        "type": "agent_step",
+                        "step_type": "observation",
+                        "name": step.tool_name,
+                        "content": step.content,
+                    },
+                )
+                continue
             if isinstance(step, ActionStep):
                 # 发送思维过程
                 if step.model_output and isinstance(step.model_output, str):
@@ -9535,8 +10188,8 @@ class AgentRunner:
                             },
                         )
 
-                # 发送观察结果
-                if step.observations:
+                # 发送观察结果（跳过 final_answer 内部回执）
+                if step.observations and not getattr(step, "is_final_answer", False):
                     loop.call_soon_threadsafe(
                         queue.put_nowait,
                         {
@@ -9592,8 +10245,10 @@ class AgentRunner:
         on_run_registered: Callable[
             [AgentRequestAdmissionStage, frozenset[str]], None
         ] | None = None,
+        received_at: datetime | None = None,
     ) -> dict:
         """非流式运行 Agent，返回完整结果"""
+        received_at = received_at or capture_receipt()
         if admission_stage is not None:
             if session_id is not None and session_id != admission_stage.session_id:
                 raise RuntimeError("Agent admission session mismatch")
@@ -9605,6 +10260,7 @@ class AgentRunner:
                 session_id, mode
             )
         try:
+            turn_stamp = None if session.is_child_context else session.receipt_clock.register(received_at)
             self._omit_historical_tool_feedback(session)
             self._bootstrap_session_from_context_messages(
                 session,
@@ -9620,7 +10276,7 @@ class AgentRunner:
             historical_projections = {id(step): text for step, text in historical_clears} or None
             prepared_turn = await self._prepare_local_memory_turn(
                 session, run_scope_id, message, pil_images, enable_thinking, enable_local_memory,
-                historical_task_projections=historical_projections)
+                historical_task_projections=historical_projections, turn_stamp=turn_stamp)
             model_message = prepared_turn.model_user_content
             if session.check_aborted() or run_abort_manager.is_aborted(run_scope_id):
                 return {"session_id": session.session_id, "answer": "", "steps": [], "aborted": True}
@@ -9637,7 +10293,7 @@ class AgentRunner:
 
             if not self._entry_uses_coordinator_routing(session):
                 return complete(await self._sync_active_agent(
-                    session, model_message, pil_images, enable_thinking, **memory_kwargs,
+                    session, model_message, pil_images, enable_thinking, turn_stamp=turn_stamp, **memory_kwargs,
                 ))
 
             route = self._run_coordinator_routing_pass(session, model_message, pil_images, **memory_kwargs)
@@ -9658,7 +10314,7 @@ class AgentRunner:
 
             if route["kind"] == "passthrough":
                 return complete(await self._sync_active_agent(
-                    session, model_message, pil_images, enable_thinking, **memory_kwargs,
+                    session, model_message, pil_images, enable_thinking, turn_stamp=turn_stamp, **memory_kwargs,
                 ))
 
             if route["kind"] == "aborted":
@@ -9688,7 +10344,7 @@ class AgentRunner:
             )
 
             return complete(await self._sync_active_agent(
-                session, model_message, pil_images, enable_thinking, **memory_kwargs,
+                session, model_message, pil_images, enable_thinking, turn_stamp=turn_stamp, **memory_kwargs,
             ))
         finally:
             session.finish_run(run_scope_id)

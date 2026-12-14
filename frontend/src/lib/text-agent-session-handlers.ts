@@ -1,3 +1,4 @@
+import { mergeOrchestrationProgress } from './orchestration-progress.ts';
 import type { AgentStep, TimelineEvent } from './api.ts';
 import { createClientStepId } from './api.ts';
 import { applyCompactProjection } from './compact-projection.ts';
@@ -312,32 +313,8 @@ function addStep(
   environment.setMessages((previous) => updateTrackedAssistantMessage(previous, activeMessageId(run), (message) => {
     const steps = message.agentSteps ?? [];
     const last = steps.length ? steps[steps.length - 1] : null;
-    if (step.step_type === 'orchestration' && step.orchestration_type === 'update' && step.orchestration_update) {
-      for (let index = steps.length - 1; index >= 0; index -= 1) {
-        if (steps[index].step_type === 'orchestration' && steps[index].orchestration_type === 'plan' && steps[index].stages) {
-          return {
-            ...message,
-            agentSteps: [...steps.slice(0, index), {
-              ...steps[index],
-              stages: steps[index].stages!.map((stage) => ({
-                ...stage,
-                tools: stage.tools.map((tool) => tool.call_id === step.orchestration_update!.call_id
-                  ? { ...tool, ...step.orchestration_update!, status: step.orchestration_update!.status }
-                  : tool),
-              })),
-            }, ...steps.slice(index + 1)],
-          };
-        }
-      }
-      return message;
-    }
-    if (step.step_type === 'orchestration' && step.orchestration_type === 'done' && step.orchestration_summary) {
-      for (let index = steps.length - 1; index >= 0; index -= 1) {
-        if (steps[index].step_type === 'orchestration' && steps[index].orchestration_type === 'plan') {
-          return { ...message, agentSteps: [...steps.slice(0, index), { ...steps[index], orchestration_summary: step.orchestration_summary }, ...steps.slice(index + 1)] };
-        }
-      }
-      return message;
+    if (step.step_type === 'orchestration' && step.orchestration_type !== 'plan') {
+      return { ...message, agentSteps: mergeOrchestrationProgress(steps, step) };
     }
     const normalized = last?.step_type === 'dispatch' && last.dispatch_status === 'running'
       ? [...steps.slice(0, -1), { ...last, dispatch_status: 'completed' as const }]

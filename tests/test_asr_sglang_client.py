@@ -133,6 +133,42 @@ async def test_sglang_client_rejects_malformed_or_empty_stream_results(body):
     assert result.error is not None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("reason", "done", "success"), [
+    ("stop", True, True),
+    ("stop", False, False),
+    (None, False, False),
+    (None, True, False),
+    ("length", True, False),
+    ("abort", True, False),
+])
+async def test_sglang_stream_requires_complete_successful_terminal(reason, done, success):
+    from backend.asr.sglang_client import SGLangAsrClient
+
+    def event(text, finish):
+        choice = {"delta": {"content": text}, "finish_reason": finish}
+        return "data: " + json.dumps({"choices": [choice]}) + "\n\n"
+
+    body = event("你", None) + event("好", None)
+    if reason:
+        # SGLang serializes DeltaMessage() with null content on the stop frame.
+        body += event(None, reason)
+    if done:
+        body += "data: [DONE]\n\n"
+    deltas = []
+
+    async def receive(text):
+        deltas.append(text)
+
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, text=body))
+    async with httpx.AsyncClient(transport=transport) as http_client:
+        client = SGLangAsrClient(_transcription_config(streaming=True), http_client=http_client)
+        result = await client.transcribe(b"RIFF", asyncio.Event(), receive)
+    assert deltas == ["你", "好"]
+    assert result.text == ("你好" if success else "")
+    assert (result.error is None) == success
+
+
 def load_asr_config_from_repo():
     from backend.config import PROJECT_ROOT
 

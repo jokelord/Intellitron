@@ -38,7 +38,7 @@ async def _drain(agen):
     return out
 
 
-def test_agent_cache_first_body_uses_active_system_plus_runtime_context():
+def test_agent_cache_first_body_uses_active_system_without_runtime_clock():
     runner = MagicMock()
     runner.config = MagicMock()
     runner.config.compact = CompactConfig(prompt_control_enabled=True, prompt_shape="cache_first_tail_with_fallback")
@@ -52,7 +52,7 @@ def test_agent_cache_first_body_uses_active_system_plus_runtime_context():
     assert body is not None
     assert body[0].role == "system"
     assert "ACTIVE SYSTEM" in body[0].content
-    assert "Current local time: pinned" in body[0].content
+    assert "Current local time:" not in body[0].content
     assert "COMPACT SYSTEM" not in body[0].content
     assert body[1].content == "old task"
 
@@ -96,7 +96,7 @@ def test_agent_cache_first_body_disabled_when_prompt_control_disabled():
     assert runner._build_cache_first_compact_body_messages(_session()) is None
 
 
-def test_agent_cache_first_body_preserves_tool_trace_text_and_runtime_context():
+def test_agent_cache_first_body_preserves_tool_trace_without_stale_clock():
     runner = MagicMock()
     runner.config = MagicMock()
     runner.config.compact = CompactConfig(prompt_control_enabled=True, prompt_shape="cache_first_tail_with_fallback")
@@ -129,7 +129,7 @@ def test_agent_cache_first_body_preserves_tool_trace_text_and_runtime_context():
 
     assert body is not None
     assert body[0].role == "system"
-    assert body[0].content.endswith("Current local time: pinned")
+    assert body[0].content == "ACTIVE SYSTEM"
     assert body[1].role == "assistant"
     assert body[1].content == tool_trace
     assert body[2].role == "user"
@@ -180,7 +180,6 @@ def test_coordinator_2_profile_instructions_do_not_include_compact_control_claus
         inference=SimpleNamespace(tool_protocol="legacy_text"),
         model=SimpleNamespace(model_name="qwen", model_type="text"),
         compact=CompactConfig(prompt_control_enabled=True),
-        runtime_prompts=SimpleNamespace(enable_runtime_time_context=False),
         agent=SimpleNamespace(
             enabled_agent_profiles=["coordinator_2"],
             max_steps=3,

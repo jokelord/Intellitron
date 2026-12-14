@@ -1,14 +1,16 @@
-"""Request-owned ordinary Chat memory preparation; no Hub-derived model state."""
+"""Request-owned Chat preparation. The Hub display journal is never model input."""
 from copy import deepcopy
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 import os
 import stat
 
 from backend.agent.canonical_messages import message_to_template
-from backend.api.chat_session_store import append_chat_memory_suffix, chat_content_text
+from backend.api.chat_session_store import chat_content_text, model_user_content
 from backend.compact.tokenizer import TokenCounter, _extract_token_count
-from backend.config import PROJECT_ROOT
+from backend.config import PROJECT_ROOT, get_config
+from backend.turn_context import ReceiptClock, render_turn_context
 from backend.llm_service import is_request_aborted, resolve_backend_context_length, resolve_effective_max_tokens
 from backend.retrieval.contracts import PreparedUserTurn
 
@@ -17,7 +19,7 @@ class ChatMemoryAborted(Exception):
     pass
 
 
-def _context_validator(service, messages, tools, max_tokens, enable_thinking):
+def _context_validator(service, messages, tools, max_tokens, enable_thinking, turn_block=""):
     """Count the actual provider template, complete schema, image/output reserve."""
     try:
         cfg, backend = service.config, service.active_backend
@@ -70,7 +72,9 @@ def _context_validator(service, messages, tools, max_tokens, enable_thinking):
             if not candidate.startswith(raw):
                 return False
             projected = deepcopy(body)
-            projected[-1]["content"] = append_chat_memory_suffix(projected[-1]["content"], candidate[len(raw):])
+            projected[-1]["content"] = model_user_content(
+                projected[-1]["content"], candidate[len(raw):], turn_block
+            )
             counted = tokenizer.apply_chat_template(projected, tools=schema,
                 tokenize=True, add_generation_prompt=True, return_dict=False, return_tensors=None,
                 **({"chat_template": template} if template is not None else {}), **kwargs)
@@ -86,6 +90,8 @@ class ChatMemoryTurn:
     enabled: bool
     request_id: str
     raw_content: object
+    received_at: datetime | None
+    turn_block: str = ""
     record: object = None
     turn_index: int = 0
     updates: dict = field(default_factory=dict)
@@ -99,6 +105,20 @@ class ChatMemoryTurn:
     retiring_bootstrap: frozenset = frozenset()
 
     def admit_bootstrap(self):
+        """Freeze the receipt and any imported history when the request is admitted."""
+        if self.received_at is not None and not self.turn_block:
+            prompts = get_config().agent_prompts
+            if self.record is None:
+                stamp = ReceiptClock().register(self.received_at)
+                self.turn_block = render_turn_context(prompts, stamp, remind=False)
+            else:
+                block = self.record.admit_user_receipt(
+                    request_id=self.request_id, turn_index=self.turn_index, raw_content=self.raw_content,
+                    received_at=self.received_at, prompts=prompts,
+                )
+                if block is None:
+                    raise ChatMemoryAborted()
+                self.turn_block = block
         if self.record is not None and self.initial_bootstrap_updates:
             self.record.admit_chat_bootstrap(request_id=self.request_id, turn_index=self.turn_index,
                 prefixes=self.initial_bootstrap_updates)
@@ -110,21 +130,22 @@ class ChatMemoryTurn:
         if self.prepared is None:
             if self.enabled and not self.can_retrieve:
                 self.prepared = PreparedUserTurn(raw, raw, "history_anchor_unavailable")
-            elif self.service is None or not messages or messages[-1].role != "user":
+            elif self.received_at is None or self.service is None or not messages or messages[-1].role != "user":
                 self.prepared = PreparedUserTurn(raw, raw, "unavailable")
             else:
                 self.prepared = await self.service.prepare_user_turn(raw, enabled=self.enabled,
                     is_aborted=lambda: is_request_aborted(self.request_id),
-                    context_validator=(_context_validator(llm_service, messages, tools, max_tokens, enable_thinking)
+                    context_validator=(_context_validator(llm_service, messages, tools, max_tokens, enable_thinking, self.turn_block)
                         if self.enabled else None))
         if is_request_aborted(self.request_id):
             raise ChatMemoryAborted()
         if not self.prepared.model_user_content.startswith(raw):
             self.prepared = PreparedUserTurn(raw, raw, "invalid_prepared_prefix")
         final = deepcopy(messages)
-        if final and final[-1].role == "user":
-            final[-1].content = append_chat_memory_suffix(final[-1].content,
-                self.prepared.model_user_content[len(raw):])
+        if self.turn_block and final and final[-1].role == "user":
+            final[-1].content = model_user_content(
+                final[-1].content, self.prepared.model_user_content[len(raw):], self.turn_block
+            )
         return final
 
     def commit(self) -> dict | None:
@@ -134,7 +155,7 @@ class ChatMemoryTurn:
         if self.record is not None:
             raw = chat_content_text(self.raw_content)
             accepted = self.record.commit_local_memory_turn(request_id=self.request_id, turn_index=self.turn_index,
-                raw_content=self.raw_content, suffix=self.prepared.model_user_content[len(raw):],
+                suffix=self.prepared.model_user_content[len(raw):],
                 updates=self.updates, retiring=self.retiring,
                 bootstrap_updates={**(self.initial_bootstrap_updates if self.prepared.memory_texts else {}), **self.bootstrap_updates},
                 retiring_bootstrap=self.retiring_bootstrap,

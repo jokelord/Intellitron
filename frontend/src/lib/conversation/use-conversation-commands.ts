@@ -24,18 +24,17 @@ export interface ConversationCommandsOptions {
   cycleStatus: CycleExecutionStatus;
   send: ConversationSend;
   voiceController: VoiceInputController;
-  buildRuntimeTimeContext(): string;
   client?: Pick<typeof llmClient, 'runCompact'>;
 }
 
 const manualProjectionOptions = {deferHistoryMarking: true};
 
 export function useConversationCommands({state, pageMode, busy, isBusyNow, cycleStatus, send,
-  voiceController, buildRuntimeTimeContext, client = llmClient}: ConversationCommandsOptions) {
+  voiceController, client = llmClient}: ConversationCommandsOptions) {
   const {setMessageTemplates, setMessageTemplateStorageError, yamlMessageTemplates,
     setMessageTemplateImmediateSend, setInput, inputRef, slashMenu, setSlashMenu,
     settings, agentToolState, agentSessionId, setMessages, newlyCompactMarkedRef,
-    messagesRef, runtimeContextConfig, runtimeTimeContext, chatSessionId, input, inputMode,
+    messagesRef, chatSessionId, input, inputMode,
     isLoadingRef, isManualCompacting, setIsManualCompacting, manualCompactRef, setCompactError} = state;
 
   useLayoutEffect(() => {
@@ -172,9 +171,6 @@ export function useConversationCommands({state, pageMode, busy, isBusyNow, cycle
           chatHistoryStartRef: compactWindow?.historyStartRef,
           customInstructions: parsedCustom.customInstructions,
           systemPrompt: settings.systemPrompt,
-          runtimeContext: runtimeContextConfig.enable_runtime_time_context
-            ? (runtimeTimeContext ?? buildRuntimeTimeContext())
-            : null,
         });
         const ownedRun: ManualCompactRun = {controller: new AbortController()};
         run = ownedRun;
@@ -230,9 +226,6 @@ export function useConversationCommands({state, pageMode, busy, isBusyNow, cycle
       setInput, setSlashMenu, setMessages, messagesRef, newlyCompactMarkedRef,
       settings.agentMode,
       settings.systemPrompt,
-      runtimeContextConfig.enable_runtime_time_context,
-      runtimeTimeContext,
-      buildRuntimeTimeContext,
       agentSessionId,
       chatSessionId,
       agentToolState.pairedSessionId,
@@ -243,10 +236,7 @@ export function useConversationCommands({state, pageMode, busy, isBusyNow, cycle
     () => {
       if (manualCompactRef.current) return;
       if (voiceController.isVoiceMode && inputMode === 'voice') {
-        const transcript = voiceController.state.pendingTranscript.trim();
-        if (!transcript) return;
-        voiceController.pauseForResponse();
-        void send(transcript, voiceController.state.pendingReplay ?? undefined);
+        voiceController.submitPendingTranscript();
         return;
       }
       const matched = isCompleteSlashCommand(input);

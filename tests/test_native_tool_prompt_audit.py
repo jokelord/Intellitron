@@ -117,7 +117,7 @@ def test_web_search_omitted_result_count_preserves_documented_default(monkeypatc
 
     captured = {}
 
-    def capture_search(query, timeout, config, *, max_results):
+    def capture_search(query, timeout, config, *, max_results, check_abort=None):
         captured["max_results"] = max_results
         return []
 
@@ -164,7 +164,7 @@ def test_all_configured_profiles_send_native_prompt_and_exact_exposed_tools(prof
             assert module in system
         for combination in snapshot.manager_agent.combination_modules:
             assert combination in system
-        assert "final_answer" not in schemas
+        assert "final_answer" in schemas
         if profile == "manager_agent":
             assert set(schemas["dispatching_parallel_agent"]["parameters"]["properties"]) == {"child_id", "task"}
     elif profile == "coordinator_1":

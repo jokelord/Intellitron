@@ -751,6 +751,12 @@ def test_allowed_executables_rejects_ambiguous_or_shell_meta_entries(bad_executa
         "LD_PROFILE",
         "GCONV_PATH",
         "BASH_FUNC_foo",
+        "TAR_OPTIONS",
+        "UNZIP",
+        "UNZIPOPT",
+        "ZIPINFO",
+        "ZIPINFOOPT",
+        "RIPGREP_CONFIG_PATH",
     ],
 )
 def test_protected_environment_overrides_block_new_variables_and_prefixes(var_name):
@@ -763,6 +769,36 @@ def test_protected_environment_overrides_block_new_variables_and_prefixes(var_na
     env_decision = policy.evaluate_shell(f"env {var_name}=x python -V")
     assert env_decision.allowed is False
     assert env_decision.reason_code == "protected_environment_override"
+    assert policy.evaluate_argv(["env", f"{var_name}=x", "python", "-V"]).reason_code == "protected_environment_override"
+
+
+def test_file_commands_distinguish_shell_home_from_literal_tilde(tmp_path):
+    home = tmp_path / "home"
+    work = home / "work"
+    work.mkdir(parents=True)
+    (work / "~").symlink_to(tmp_path)
+    policy = CommandPolicy(
+        file_executables=("cat", "ls", "grep"), shell_home=str(home),
+        file_roots=(str(home),), work_dir=str(work),
+    )
+    assert policy.evaluate_shell("ls ~").allowed
+    assert policy.evaluate_shell('cat ~/"file with spaces"').allowed
+    for command in ("cat '~/file'", 'ls "~"/*.txt', r"cat \~/file", "grep -f~/patterns ."):
+        assert not policy.evaluate_shell(command).allowed, command
+    assert not policy.evaluate_argv(["cat", "~/file"]).allowed
+
+
+def test_grep_include_exclude_values_do_not_shift_pattern_or_path(tmp_path):
+    policy = CommandPolicy(
+        file_executables=("grep",), file_roots=(str(tmp_path),), work_dir=str(tmp_path),
+    )
+    for option in ("--include", "--exclude", "--exclude-dir"):
+        assert policy.evaluate_shell(f"grep -rn {option} '*.js' '/api/docs' .").allowed
+        assert not policy.evaluate_shell(f"grep -rn {option} '*.js' 'text' ../outside").allowed
+        assert not policy.evaluate_shell(f"grep -rn {option} *.js 'text' .").allowed
+    for separator in ("=", " "):
+        assert not policy.evaluate_shell(f"grep --exclude-from{separator}../outside 'text' .").allowed
+        assert policy.evaluate_shell(f"grep --exclude-from{separator}patterns '/api/docs' .").allowed
 
 
 def test_expanded_readonly_and_archive_executables_and_guards(tmp_path):

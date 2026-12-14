@@ -126,6 +126,7 @@ class SGLangAsrClient:
         on_delta: DeltaCallback | None,
     ) -> str:
         chunks: list[str] = []
+        stopped = False
         async for line in response.aiter_lines():
             if abort_event.is_set():
                 raise asyncio.CancelledError
@@ -133,7 +134,11 @@ class SGLangAsrClient:
                 continue
             data = line[6:]
             if data == "[DONE]":
-                break
+                if not stopped:
+                    raise ValueError("ASR stream missing normal finish")
+                return "".join(chunks).strip()
+            if stopped:
+                raise ValueError("unexpected ASR event after finish")
             payload = json.loads(data)
             if not isinstance(payload, dict):
                 raise ValueError("malformed ASR streaming event")
@@ -143,17 +148,23 @@ class SGLangAsrClient:
             choice = choices[0]
             if not isinstance(choice, dict):
                 raise ValueError("malformed ASR streaming event")
+            reason = choice.get("finish_reason")
+            if reason is not None and reason != "stop":
+                raise ValueError("ASR stream terminated abnormally")
+            stopped = reason == "stop"
             delta_payload = choice.get("delta")
             if not isinstance(delta_payload, dict):
                 raise ValueError("malformed ASR streaming event")
             delta = delta_payload.get("content", "")
+            if delta is None and stopped:
+                continue
             if not isinstance(delta, str):
                 raise ValueError("malformed ASR streaming event")
             if delta:
                 chunks.append(delta)
                 if on_delta:
                     await on_delta(delta)
-        return "".join(chunks).strip()
+        raise ValueError("incomplete ASR stream")
 
     async def close(self) -> None:
         if self._owns_client:

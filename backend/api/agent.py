@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, StrictBool, field_validator
 
 from ..agent.session_hub import AgentSessionHub
 from ..config import get_config
+from ..turn_context import capture_receipt
 from ..llm_service import create_request_id
 from ..request_lifecycle import (
     RequestLifecycleCapacityError,
@@ -1228,6 +1229,7 @@ async def agent_chat(request: AgentChatRequest, raw_request: Request):
     非流式模式返回 JSON：
     - {"session_id": "...", "answer": "...", "steps": [...]}
     """
+    received_at = capture_receipt()
     agent_runner = raw_request.app.state.agent_runner
     if agent_runner is None:
         raise HTTPException(status_code=503, detail="Agent 服务未启用")
@@ -1294,6 +1296,7 @@ async def agent_chat(request: AgentChatRequest, raw_request: Request):
                     context_messages=context_messages,
                     enable_thinking=enable_thinking,
                     enable_local_memory=request.enable_local_memory,
+                    received_at=received_at,
                     admission_stage=admission_stage,
                     on_run_registered=lambda _stage, _scope_ids: None,
                 )
@@ -1322,6 +1325,7 @@ async def agent_chat(request: AgentChatRequest, raw_request: Request):
                 context_messages=context_messages,
                 enable_thinking=enable_thinking,
                 enable_local_memory=request.enable_local_memory,
+                received_at=received_at,
                 admission_stage=admission_stage,
                 on_run_registered=lambda _stage, _scope_ids: None,
             )
@@ -1435,6 +1439,7 @@ async def agent_chat(request: AgentChatRequest, raw_request: Request):
                 "context_messages": context_messages,
                 "enable_thinking": enable_thinking,
                 "enable_local_memory": request.enable_local_memory,
+                "received_at": received_at,
             }
             if admission_stage is not None:
                 run_kwargs.update(
@@ -1486,6 +1491,7 @@ async def agent_chat(request: AgentChatRequest, raw_request: Request):
                 "context_messages": context_messages,
                 "enable_thinking": enable_thinking,
                 "enable_local_memory": request.enable_local_memory,
+                "received_at": received_at,
             }
             if admission_stage is not None:
                 run_kwargs.update(

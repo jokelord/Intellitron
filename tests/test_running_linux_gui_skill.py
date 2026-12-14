@@ -49,9 +49,10 @@ def test_agent_prompt_delegates_gui_resolution_to_skill(profile: str) -> None:
         tool.name for tool in agent.tools_and_managed_agents
         if not isinstance(tool, MCPGatewayTool)
     } == (
-        {"exec_command", "dispatching_parallel_agent"}
-        if profile == "manager_agent" else {"exec_command"}
+        {"exec_command", "dispatching_parallel_agent", "final_answer"}
+        if profile == "manager_agent" else {"exec_command", "final_answer"}
     )
+    assert prompt.count("final_answer") == 1
     # The configured prompt intentionally keeps the GUI skill name generic;
     # only verify that visual-task guidance is injected for exec_command.
     assert "可视化任务" in prompt

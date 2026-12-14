@@ -162,11 +162,10 @@ test("buildChatWireMessages centralizes normal chat wire history with compact me
     messages,
     maxContextLength: 100_000,
     systemPrompt: "system now",
-    runtimeContext: "runtime now",
     currentUserContent: "new question",
   });
 
-  assert.deepEqual(out[0], { role: "system", content: "system now\n\nruntime now" });
+  assert.deepEqual(out[0], { role: "system", content: "system now" });
   assert.equal(out[1].metadata?.pre_compact, true);
   assert.equal(out[2].metadata?.compact_summary, true);
   assert.equal(out[2].metadata?.summary_id, "s-1");

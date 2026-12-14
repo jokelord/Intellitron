@@ -241,6 +241,15 @@ def test_unprovisioned_security_blocks_launcher_before_server_spawn(tmp_path, la
     security_path = tmp_path / 'security.yaml'
     security = yaml.safe_load(security_path.read_text())
     security['security']['access']['local_admin_bypass'] = False
+    # The real launcher resolves private paths relative to the checkout.
+    # Use absent, absolute paths even on an already provisioned machine.
+    for section, keys in {
+        'access': ('credentials_file', 'password_book_file'),
+        'gateway': ('shared_secret_file',),
+        'tls': ('certificate_path', 'ca_certificate_path', 'private_key_path'),
+    }.items():
+        for key in keys:
+            security['security'][section][key] = str(tmp_path / 'private' / key)
     security_path.write_text(yaml.safe_dump(security))
     document = yaml.safe_load(overall.read_text())
     for key, value in document.items():
@@ -248,6 +257,8 @@ def test_unprovisioned_security_blocks_launcher_before_server_spawn(tmp_path, la
     overall.write_text(yaml.safe_dump(document))
     env = os.environ.copy()
     env["LLM_OVERALL_CONFIG"] = str(overall)
+    env["GATEWAY_RUNTIME_DIR"] = str(tmp_path / "nginx")
+    env["NGINX_BINARY"] = str(tmp_path / "must-not-start-nginx")
     result = subprocess.run(["bash", str(ROOT / "scripts" / launcher_name)], env=env,
                             capture_output=True, text=True, timeout=10)
     assert result.returncode != 0

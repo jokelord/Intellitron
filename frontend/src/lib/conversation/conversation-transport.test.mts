@@ -11,7 +11,7 @@ test('shared Chat transport keeps explicit wire fields and applies deltas only t
   const turn = { pageMode:'text' as const, requestId:'request-123', controller:new AbortController(), interactionMode:'chat' as const,
     sessionId:'chat-1', historyMessages:[], userContent:'hello', agentText:'hello', preserveFullHistory:false, hasUserText:true,
     userMessage:{id:'user'}, assistantMessage:{id:'assistant'}, agentRun:{assistantMessageId:'assistant'} } as any;
-  await runChatConversationTransport({turn, settings:{...DEFAULT_SETTINGS,systemPrompt:''}, maxContextLength:1024, runtimeContext:null,
+  await runChatConversationTransport({turn, settings:{...DEFAULT_SETTINGS,systemPrompt:''}, maxContextLength:1024, 
     localMemoryRequestsRef:{current:new Map()}, chatHistoryRequestsRef:{current:new Map()}, localMemoryEnabled:false,
     setMessages, newlyCompactMarkedRef:{current:new Set()}, isCurrent:()=>current,
     onDone:()=>{},onError:()=>{},client:{chatStream:async (...args:any[])=>{captured=args;args[2]('first');current=false;args[2]('stale');}},
@@ -45,7 +45,7 @@ test('aborted UI payloads are ignored while stable lifecycle still releases requ
   const sibling = new AutomationTerminalGate('sibling-request');
   let content='', terminals=0;
   await runChatConversationTransport({turn:{pageMode:'vision',requestId:'stop-request-1',controller,interactionMode:'chat',sessionId:'chat-1',historyMessages:[],userContent:'hello',agentText:'hello',preserveFullHistory:false,hasUserText:true,userMessage:{id:'user'},assistantMessage:{id:'assistant'},agentRun:{assistantMessageId:'assistant'}} as any,
-    settings:{...DEFAULT_SETTINGS,systemPrompt:''},maxContextLength:1024,runtimeContext:null,localMemoryRequestsRef:local,chatHistoryRequestsRef:history,localMemoryEnabled:false,isCurrent:()=>true,newlyCompactMarkedRef:{current:new Set()},setMessages:update=>{const next=(update as Function)([{id:'assistant',role:'assistant',content}]);content=next[0].content;},onDone:()=>{throw new Error('late candidate must not reset UI');},onError:()=>{},lifecycle:{onTransportEof:async()=>{
+    settings:{...DEFAULT_SETTINGS,systemPrompt:''},maxContextLength:1024,localMemoryRequestsRef:local,chatHistoryRequestsRef:history,localMemoryEnabled:false,isCurrent:()=>true,newlyCompactMarkedRef:{current:new Set()},setMessages:update=>{const next=(update as Function)([{id:'assistant',role:'assistant',content}]);content=next[0].content;},onDone:()=>{throw new Error('late candidate must not reset UI');},onError:()=>{},lifecycle:{onTransportEof:async()=>{
       const status=await gate.pollForTerminal(async()=>({requestId:'stop-request-1',status:'unknown'}));
       assert.equal(status.kind,'failed');
     },onStableTerminal:result=>{terminals++;gate.markStableTerminal(result);}},client:{chatStream:async(...args:any[])=>{

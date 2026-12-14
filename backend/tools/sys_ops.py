@@ -9,6 +9,7 @@ import math
 import re
 import shlex
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 
 from backend.security.command_policy import CommandDecision, CommandPolicy
@@ -142,35 +143,34 @@ def _unwrap_env_segment_argv(argv: tuple[str, ...]) -> tuple[str, ...]:
 
 def _validate_playwright_skill_session(
     command: str,
-    session_id: str | None,
-    allowed_executables: tuple[str, ...],
-) -> str | None:
-    """Bind the pure browser-skill launcher to the current Agent session.
+    bound: OperationCapability,
+) -> bool:
+    """Return whether to inject browser settings after checking the session.
 
     The launcher is a trusted ``exec_command`` executable, so its explicit
     session argument must not become a model-controlled escape hatch into a
-    sibling session's browser profile.  The read-only ``--probe-runtime``
+    sibling session's live browser.  The read-only ``--probe-runtime``
     diagnostic is the sole no-session exception (and must be the sole
     argument).  Legacy ``playwright-cli`` commands do not match this path and
     are rejected by the public exec route.
     """
     if not isinstance(command, str):
-        return None
+        return False
     # These are exact paths already granted by the immutable capability. The
     # basename selects additional binding checks; it never grants execution.
     launchers = {
-        executable for executable in allowed_executables
+        executable for executable in bound.allowed_executables
         if Path(executable).is_absolute() and Path(executable).name == "playwright-browser"
     }
     if not launchers:
-        return None
+        return False
 
     try:
         tokens = CommandPolicy._tokenize_shell(command)
     except ValueError:
-        return None
+        return False
     if not tokens:
-        return None
+        return False
 
     try:
         trusted_home = EnvironmentBuilder._trusted_home()
@@ -183,8 +183,8 @@ def _validate_playwright_skill_session(
     segments = CommandPolicy._split_shell_token_objects(tokens)
     if not segments:
         if any(token.kind == "word" and _resolved_text(token) in launchers for token in tokens):
-            return "命令被安全策略阻断 [invalid_browser_skill_invocation]: malformed shell command containing browser skill launcher"
-        return None
+            raise CapabilityError("invalid_browser_skill_invocation", "malformed shell command containing browser skill launcher")
+        return False
 
     invocations: list[tuple[str, list[str]]] = []
     for _preceding_op, segment_tokens in segments:
@@ -193,6 +193,14 @@ def _validate_playwright_skill_session(
         unwrapped = _unwrap_env_segment_argv(parsed[1]) if parsed is not None else ()
         matched_in_segment = False
         if unwrapped and unwrapped[0] in launchers:
+            wrapper = parsed[1][:-len(unwrapped)]
+            if bound.playwright_profile_dir and any(
+                arg in {"-", "-i", "--ignore-environment"} for arg in wrapper
+            ):
+                raise CapabilityError(
+                    "invalid_browser_skill_invocation",
+                    "browser launcher requires the configured environment",
+                )
             invocations.append((unwrapped[0], list(unwrapped[1:])))
             matched_in_segment = True
         for index, token in enumerate(segment):
@@ -204,24 +212,25 @@ def _validate_playwright_skill_session(
                 invocations.append((token, list(segment[index + 1 :])))
 
     if not invocations:
-        return None
+        return False
 
     if len(invocations) != 1:
-        return "命令被安全策略阻断 [invalid_browser_skill_invocation]: launcher must appear exactly once"
+        raise CapabilityError("invalid_browser_skill_invocation", "launcher must appear exactly once")
 
     _launcher, launcher_args = invocations[0]
     # Runtime probing only imports the pinned Python package and checks the
     # Chromium executable; it creates no browser context or session state, and
     # may bypass --session-id only when it is the sole argument.
+    require_capability(bound, "browser")
     if launcher_args == ["--probe-runtime"]:
-        return None
+        return True
     session_values: list[str] = []
     index = 0
     while index < len(launcher_args):
         token = launcher_args[index]
         if token == "--session-id":
             if index + 1 >= len(launcher_args):
-                return "命令被安全策略阻断 [invalid_browser_skill_session]: --session-id requires a value"
+                raise CapabilityError("invalid_browser_skill_session", "--session-id requires a value")
             session_values.append(launcher_args[index + 1])
             index += 2
             continue
@@ -229,11 +238,11 @@ def _validate_playwright_skill_session(
             session_values.append(token.split("=", 1)[1])
         index += 1
 
-    if len(session_values) != 1 or session_id is None:
-        return "命令被安全策略阻断 [invalid_browser_skill_session]: exactly one bound --session-id is required"
-    if session_values[0] != session_id:
-        return "命令被安全策略阻断 [capability_session_mismatch]: browser skill session does not match the bound Agent session"
-    return None
+    if len(session_values) != 1:
+        raise CapabilityError("invalid_browser_skill_session", "exactly one bound --session-id is required")
+    if session_values[0] != bound.session_id:
+        raise CapabilityError("capability_session_mismatch", "browser skill session does not match the bound Agent session")
+    return True
 
 
 def _unwrap_playwright_bash_wrapper(command: str) -> str:
@@ -558,16 +567,18 @@ def _execute_browser_command(
             or resolved_timeout > policy.max_exec_timeout_seconds
         ):
             return "命令被安全策略阻断 [invalid_timeout]: timeout is outside the configured limit"
+        builder = EnvironmentBuilder(runtime)
+        browser_env = builder.playwright_environment()
         browser_argv = _build_browser_argv(
             command,
             session_id=session_id,
-            profile_dir=runtime.playwright_profile_dir,
+            profile_dir=browser_env.get("AGENT_PLAYWRIGHT_PROFILE_DIR"),
         )
         decision = policy.evaluate_argv(browser_argv)
         if not decision.allowed:
             return _format_policy_denial(decision)
 
-        launch_plan = EnvironmentBuilder(runtime).build_argv(browser_argv)
+        launch_plan = builder.build_argv(browser_argv)
         final_decision = policy.evaluate_argv(launch_plan.argv)
         if not final_decision.allowed:
             return _format_policy_denial(final_decision)
@@ -593,66 +604,43 @@ def _execute_browser_command(
         return f"命令执行异常: {type(exc).__name__}: {exc}"
 
 
-def exec_command(
+@dataclass(frozen=True)
+class _PreparedExecCommand:
+    """Validated execution plan shared by exec_command and preflight_exec_command."""
+
+    mode: str
+    command: str
+    argv: tuple[str, ...] | None
+    timeout: float
+    env: dict[str, str]
+    cwd: str
+    max_output_bytes: int
+    termination_grace_seconds: float
+
+
+def _prepare_exec_command(
     command: str,
+    *,
     timeout: float | None = None,
     check_abort: callable = None,
     session_id: str | None = None,
     runtime_config: CommandRuntimeConfig | None = None,
     capability: OperationCapability | None = None,
-) -> str | VisionDesktopCommandResult:
-    """
-    执行 shell 命令，受黑名单安全保护。
-
-    Args:
-        command: 要执行的 shell 命令
-        timeout: 超时时间（秒），防止死循环卡死
-        check_abort: 可选的中止检查回调，返回 True 表示已被中止
-        session_id: 可选的 agent 会话 ID，用于在线程切换后仍绑定同一个浏览器 skill session
-        runtime_config: 后端注入的已解析命令运行时配置，不向模型暴露
-        capability: 后端注入的不可变 session capability，不向模型暴露
-
-    Returns:
-        命令输出结果（stdout + stderr），或安全阻断/错误信息
-    """
+) -> _PreparedExecCommand | str:
+    """Run all synchronous validation for a non-vision_desktop exec_command call."""
     try:
         if session_id is not None:
             PathPolicy.validate_session_id(session_id)
         bound = require_capability(capability, "command")
         require_capability(bound, "session", session_id)
+        browser_skill = _validate_playwright_skill_session(command, bound)
     except CapabilityError as exc:
-        if _looks_like_vision_desktop_command(command):
-            log_vision_desktop_rejection(session_id=session_id, code=exc.code)
-            return VisionDesktopCommandResult("REJECTED", f"vision_desktop rejected [{exc.code}]: required capability or session binding is missing")
         return f"命令被安全策略阻断 [{exc.code}]: {exc.message}"
     except PathPolicyError as exc:
-        if _looks_like_vision_desktop_command(command):
-            log_vision_desktop_rejection(session_id=session_id, code=exc.code)
-            return VisionDesktopCommandResult("REJECTED", f"vision_desktop rejected [{exc.code}]: invalid session binding")
         return f"命令被安全策略阻断 [{exc.code}]: {exc.message}"
-
-    skill_session_error = _validate_playwright_skill_session(
-        command, bound.session_id, bound.allowed_executables
-    )
-    if skill_session_error:
-        return skill_session_error
 
     if check_abort and check_abort():
         return "命令已被用户中止"
-
-    if _looks_like_vision_desktop_command(command):
-        try:
-            return execute_vision_desktop_command(
-                command,
-                session_id=bound.session_id,
-                capability=bound,
-                check_abort=check_abort,
-            )
-        except VisionDesktopProtocolError as exc:
-            return VisionDesktopCommandResult(
-                state="REJECTED",
-                text=f"vision_desktop rejected [{exc.code}]: {public_protocol_error_detail(exc)}",
-            )
 
     if isinstance(command, str) and _looks_like_browser_command(command):
         # The Agent-facing path is now the pure Python skill launcher.  Keep
@@ -688,13 +676,13 @@ def exec_command(
             final_decision = policy.evaluate_argv(launch_plan.argv)
             if not final_decision.allowed:
                 return _format_policy_denial(final_decision)
-            return _run_process(
-                launch_plan.argv,
+            return _PreparedExecCommand(
+                mode="argv",
+                command=command,
+                argv=launch_plan.argv,
                 timeout=float(resolved_timeout),
-                check_abort=check_abort,
                 env=launch_plan.env,
                 cwd=launch_plan.cwd,
-                command_label=command,
                 max_output_bytes=policy.max_output_bytes,
                 termination_grace_seconds=runtime.termination_grace_seconds,
             )
@@ -703,15 +691,137 @@ def exec_command(
         if not decision.allowed:
             return _format_policy_denial(decision)
         execution_environment = environment_builder.build_shell_compat()
-        return _run_shell_compat_process(
-            command,
+        if browser_skill:
+            execution_environment.env.update(environment_builder.playwright_environment())
+        return _PreparedExecCommand(
+            mode="shell_compat",
+            command=command,
+            argv=None,
             timeout=float(resolved_timeout),
-            check_abort=check_abort,
             env=execution_environment.env,
             cwd=execution_environment.cwd,
-            command_label=command,
             max_output_bytes=policy.max_output_bytes,
             termination_grace_seconds=runtime.termination_grace_seconds,
+        )
+    except EnvironmentBuildError as exc:
+        return f"命令被安全策略阻断 [{exc.code}]: {exc.message}"
+    except ValueError as exc:
+        reason_code = str(exc) if str(exc) else "invalid_command"
+        return f"命令被安全策略阻断 [{reason_code}]: command is invalid"
+    except Exception as exc:
+        return f"命令执行异常: {type(exc).__name__}: {exc}"
+
+
+def preflight_exec_command(
+    command: str,
+    timeout: float | None = None,
+    check_abort: callable = None,
+    session_id: str | None = None,
+    runtime_config: CommandRuntimeConfig | None = None,
+    capability: OperationCapability | None = None,
+) -> str | None:
+    """Validate an exec_command invocation synchronously before background execution.
+
+    Returns ``None`` when the command passes all capability, session, timeout,
+    policy, and environment checks, or the exact error/denial string otherwise.
+    """
+    prepared = _prepare_exec_command(
+        command,
+        timeout=timeout,
+        check_abort=check_abort,
+        session_id=session_id,
+        runtime_config=runtime_config,
+        capability=capability,
+    )
+    return prepared if isinstance(prepared, str) else None
+
+
+def exec_command(
+    command: str,
+    timeout: float | None = None,
+    check_abort: callable = None,
+    session_id: str | None = None,
+    runtime_config: CommandRuntimeConfig | None = None,
+    capability: OperationCapability | None = None,
+) -> str | VisionDesktopCommandResult:
+    """
+    执行 shell 命令，受黑名单安全保护。
+
+    Args:
+        command: 要执行的 shell 命令
+        timeout: 超时时间（秒），防止死循环卡死
+        check_abort: 可选的中止检查回调，返回 True 表示已被中止
+        session_id: 可选的 agent 会话 ID，用于在线程切换后仍绑定同一个浏览器 skill session
+        runtime_config: 后端注入的已解析命令运行时配置，不向模型暴露
+        capability: 后端注入的不可变 session capability，不向模型暴露
+
+    Returns:
+        命令输出结果（stdout + stderr），或安全阻断/错误信息
+    """
+    if _looks_like_vision_desktop_command(command):
+        try:
+            if session_id is not None:
+                PathPolicy.validate_session_id(session_id)
+            bound = require_capability(capability, "command")
+            require_capability(bound, "session", session_id)
+            _validate_playwright_skill_session(command, bound)
+        except CapabilityError as exc:
+            log_vision_desktop_rejection(session_id=session_id, code=exc.code)
+            return VisionDesktopCommandResult("REJECTED", f"vision_desktop rejected [{exc.code}]: required capability or session binding is missing")
+        except PathPolicyError as exc:
+            log_vision_desktop_rejection(session_id=session_id, code=exc.code)
+            return VisionDesktopCommandResult("REJECTED", f"vision_desktop rejected [{exc.code}]: invalid session binding")
+
+        if check_abort and check_abort():
+            return "命令已被用户中止"
+
+        try:
+            return execute_vision_desktop_command(
+                command,
+                session_id=bound.session_id,
+                capability=bound,
+                check_abort=check_abort,
+            )
+        except VisionDesktopProtocolError as exc:
+            return VisionDesktopCommandResult(
+                state="REJECTED",
+                text=f"vision_desktop rejected [{exc.code}]: {public_protocol_error_detail(exc)}",
+            )
+
+    prepared = _prepare_exec_command(
+        command,
+        timeout=timeout,
+        check_abort=check_abort,
+        session_id=session_id,
+        runtime_config=runtime_config,
+        capability=capability,
+    )
+    if isinstance(prepared, str):
+        return prepared
+
+    try:
+        if prepared.mode == "argv":
+            assert prepared.argv is not None
+            return _run_process(
+                prepared.argv,
+                timeout=prepared.timeout,
+                check_abort=check_abort,
+                env=prepared.env,
+                cwd=prepared.cwd,
+                command_label=prepared.command,
+                max_output_bytes=prepared.max_output_bytes,
+                termination_grace_seconds=prepared.termination_grace_seconds,
+            )
+
+        return _run_shell_compat_process(
+            prepared.command,
+            timeout=prepared.timeout,
+            check_abort=check_abort,
+            env=prepared.env,
+            cwd=prepared.cwd,
+            command_label=prepared.command,
+            max_output_bytes=prepared.max_output_bytes,
+            termination_grace_seconds=prepared.termination_grace_seconds,
         )
     except EnvironmentBuildError as exc:
         return f"命令被安全策略阻断 [{exc.code}]: {exc.message}"

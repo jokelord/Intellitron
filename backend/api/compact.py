@@ -289,7 +289,7 @@ async def run_compact(request: CompactRunRequest, raw_request: Request):
                         source_messages, current_user_is_new=False)
                 except ValueError as exc:
                     raise HTTPException(status_code=409, detail=str(exc)) from exc
-                memory_source_snapshot = memory_record.local_memory_source_snapshot()
+                memory_source_snapshot = memory_record.compact_source_snapshot(source_messages)
                 memory_bootstrap_snapshot = memory_record.local_memory_bootstrap_snapshot()
             filtered_messages = filter_messages_for_llm(
                 source_messages,

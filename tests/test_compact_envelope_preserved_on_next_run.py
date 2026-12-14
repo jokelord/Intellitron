@@ -113,7 +113,6 @@ def _make_session_with_envelope(envelope_text: str, session_id: str = "s-post-co
     runner = AgentRunner(llm_service=stub, config=cfg, compact_orchestrator=object())
     agent = runner._build_profile_agent(
         "coordinator_1",
-        runtime_context="ctx",
         session=None,
     )
     agent.memory.steps = [TaskStep(task=envelope_text, task_images=None)]
@@ -213,7 +212,7 @@ def test_post_compact_second_turn_preserves_envelope_in_llm_call():
     stub = _StubLLM()
     runner = AgentRunner(llm_service=stub, config=cfg, compact_orchestrator=object())
     agent = runner._build_profile_agent(
-        "coordinator_1", runtime_context="ctx", session=None,
+        "coordinator_1", session=None,
     )
     agent.memory.steps = [TaskStep(task=expected_envelope, task_images=None)]
     session = AgentSession(
@@ -291,7 +290,7 @@ def test_post_compact_llm_call_actually_sees_envelope():
     stub = _StubLLM()
     runner = AgentRunner(llm_service=stub, config=cfg, compact_orchestrator=object())
     agent = runner._build_profile_agent(
-        "coordinator_1", runtime_context="ctx", session=None,
+        "coordinator_1", session=None,
     )
     agent.memory.steps = [
         TaskStep(task="old question 1", task_images=None),

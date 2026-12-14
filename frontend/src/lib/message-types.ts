@@ -216,10 +216,6 @@ export interface ChatSettings {
   showInferenceProgressBar?: boolean;
 }
 
-export interface RuntimeContextConfig {
-  enable_runtime_time_context: boolean;
-}
-
 export const DEFAULT_SETTINGS: ChatSettings = {
   temperature: 0.6,
   topP: 0.95,
@@ -366,6 +362,8 @@ export function truncateMessagesForContext(
       chatMessages.unshift(wireMsg);
       totalTokens += msgTokens;
     } else {
+      // A referenced turn must match its accepted content. Omit it whole when it cannot fit.
+      if (msg.chatTurnRef) break;
       if (chatMessages.length === 0 && msg.role === "user") {
         const truncatedContent =
           typeof msg.content === "string"
@@ -393,7 +391,6 @@ export interface BuildChatWireMessagesArgs {
   messages: Message[];
   maxContextLength: number;
   systemPrompt?: string | null;
-  runtimeContext?: string | null;
   currentUserContent: ChatMessage["content"];
   preserveFullHistory?: boolean;
 }
@@ -414,16 +411,9 @@ function projectFullMessagesForWire(messages: readonly Message[]): ChatMessage[]
   });
 }
 
-export function buildMergedSystemContent(
-  systemPrompt?: string | null,
-  runtimeContext?: string | null
-): string {
-  const systemPromptTrimmed = systemPrompt?.trim() ?? "";
-  const runtimeContextTrimmed = runtimeContext?.trim() ?? "";
-  if (systemPromptTrimmed && runtimeContextTrimmed) {
-    return `${systemPromptTrimmed}\n\n${runtimeContextTrimmed}`;
-  }
-  return systemPromptTrimmed || runtimeContextTrimmed;
+/** Omit blank prompts and preserve the configured prefix verbatim for Chat and Compact. */
+export function configuredSystemPrompt(prompt?: string | null): string | undefined {
+  return prompt?.trim() ? prompt : undefined;
 }
 
 /** Whitelist opaque transport identities for a specific Chat session; never derive text from UI metadata. */
@@ -444,7 +434,7 @@ export function buildChatWireMessages(
 ): ChatMessage[] {
   const chatMessages: ChatMessage[] = [];
   const sourceMessages = args.chatSessionId ? projectChatMessagesWithTransportRefs(args.messages, args.chatSessionId) : args.messages;
-  const systemContent = buildMergedSystemContent(args.systemPrompt, args.runtimeContext);
+  const systemContent = configuredSystemPrompt(args.systemPrompt);
 
   if (systemContent) {
     chatMessages.push({ role: "system", content: systemContent });
@@ -455,7 +445,7 @@ export function buildChatWireMessages(
     : truncateMessagesForContext(
         sourceMessages.slice(-20),
         args.maxContextLength,
-        systemContent || undefined
+        systemContent
       );
 
   for (const msg of truncatedMessages) {

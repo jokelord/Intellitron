@@ -43,7 +43,7 @@ def test_generate_stream_stores_exact_non_routing_payload_for_compact_cache_firs
         last_compactable_agent_name=None,
     )
     llm_service = FakeLLMService()
-    model = LocalLLMModel(llm_service=llm_service, runtime_context="RUNTIME", session=session)
+    model = LocalLLMModel(llm_service=llm_service, session=session)
     messages = [
         ChatMessage(role=MessageRole.SYSTEM, content="BASIC SYSTEM"),
         ChatMessage(role=MessageRole.USER, content="large observation already in memory"),
@@ -53,7 +53,7 @@ def test_generate_stream_stores_exact_non_routing_payload_for_compact_cache_firs
 
     assert session.last_compactable_agent_name == "basic_agent"
     assert [m.role for m in session.last_compactable_llm_messages] == ["system", "user", "assistant"]
-    assert session.last_compactable_llm_messages[0].content == "BASIC SYSTEM\n\nRUNTIME"
+    assert session.last_compactable_llm_messages[0].content == "BASIC SYSTEM"
     assert session.last_compactable_llm_messages[1].content == "large observation already in memory"
     assert session.last_compactable_llm_messages[2].content == "ok"
     assert session.last_compactable_llm_messages is not llm_service.kwargs["messages"]
@@ -69,7 +69,7 @@ def test_generate_stream_does_not_overwrite_compactable_payload_for_coordinator_
         last_compactable_llm_messages=existing_payload,
         last_compactable_agent_name="basic_agent",
     )
-    model = LocalLLMModel(llm_service=FakeLLMService(), runtime_context="ROUTING", session=session)
+    model = LocalLLMModel(llm_service=FakeLLMService(), session=session)
 
     list(model.generate_stream([ChatMessage(role=MessageRole.SYSTEM, content="ROUTER SYSTEM")]))
 
@@ -85,12 +85,12 @@ def test_generate_stores_exact_non_routing_payload_for_compact_cache_first():
         last_compactable_agent_name=None,
     )
     llm_service = FakeLLMService()
-    model = LocalLLMModel(llm_service=llm_service, runtime_context="RUNTIME", session=session)
+    model = LocalLLMModel(llm_service=llm_service, session=session)
 
     model.generate([ChatMessage(role=MessageRole.SYSTEM, content="COORDINATOR TWO SYSTEM")])
 
     assert session.last_compactable_agent_name == "coordinator_2"
-    assert session.last_compactable_llm_messages[0].content == "COORDINATOR TWO SYSTEM\n\nRUNTIME"
+    assert session.last_compactable_llm_messages[0].content == "COORDINATOR TWO SYSTEM"
     assert session.last_compactable_llm_messages[1].content == "ok"
     assert session.last_compactable_llm_messages is not llm_service.kwargs["messages"]
 
@@ -200,7 +200,9 @@ def test_generate_structured_tool_calls_clear_existing_payload_without_storing_n
     assert session.last_compactable_agent_name is None
 
 
-def test_empty_stream_fallback_hidden_native_final_answer_is_not_compactable():
+def test_empty_stream_fallback_native_final_answer_emits_tool_call_and_is_not_compactable():
+    from smolagents.default_tools import FinalAnswerTool
+
     class EmptyThenNativeFinalAnswerService:
         def chat(self, **kwargs):
             if kwargs["stream"]:
@@ -232,11 +234,14 @@ def test_empty_stream_fallback_hidden_native_final_answer_is_not_compactable():
 
     deltas = list(
         model.generate_stream(
-            [ChatMessage(role=MessageRole.SYSTEM, content="BASIC SYSTEM")]
+            [ChatMessage(role=MessageRole.SYSTEM, content="BASIC SYSTEM")],
+            tools_to_call_from=[FinalAnswerTool()],
         )
     )
 
-    assert [delta.content for delta in deltas] == ["Natural accompanying answer."]
+    assert len(deltas) == 1
+    assert deltas[0].tool_calls is not None
+    assert deltas[0].tool_calls[0].function.name == "final_answer"
     assert session.last_compactable_llm_messages is None
     assert session.last_compactable_agent_name is None
 
