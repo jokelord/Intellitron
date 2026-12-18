@@ -414,9 +414,12 @@ test('Hub Chat nonterminal EOF reports detach without invoking fatal content err
     (error) => calls.push(`fatal:${error.message}`),
     undefined,
     undefined,
-    { onDetached: (error) => calls.push(`detached:${error?.message ?? 'eof'}`) },
+    {
+      onTransportEof: () => { calls.push('transport-eof'); },
+      onDetached: (error) => { calls.push(`detached:${error?.message ?? 'eof'}`); },
+    },
   );
-  assert.deepEqual(calls, ['detached:eof']);
+  assert.deepEqual(calls, ['transport-eof', 'detached:eof']);
 });
 
 test('Hub Chat producer error is delivered before done and done remains the stable terminal', async (t) => {

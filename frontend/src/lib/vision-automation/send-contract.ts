@@ -75,6 +75,7 @@ export interface RequestAcceptedEvent {
   requestId: string;
   sessionId?: string;
   toolConfiguration?: AgentToolConfigurationSnapshot;
+  visionAutomationCleanupConsumed?: boolean;
 }
 
 export interface RequestStatusResult {
@@ -223,11 +224,23 @@ export function parseRequestAcceptedEvent(
     if (!snapshot) throw new RequestAcceptanceIdentityError("request_accepted tool_configuration metadata is invalid");
     toolConfiguration = snapshot;
   }
+  let visionAutomationCleanupConsumed: boolean | undefined;
+  if (event.vision_automation_cleanup_consumed !== undefined) {
+    if (typeof event.vision_automation_cleanup_consumed !== "boolean") {
+      throw new RequestAcceptanceIdentityError(
+        "request_accepted vision_automation_cleanup_consumed metadata is invalid",
+      );
+    }
+    visionAutomationCleanupConsumed = event.vision_automation_cleanup_consumed;
+  }
   return {
     type: "request_accepted",
     requestId: event.request_id,
     ...(sessionId === undefined ? {} : { sessionId }),
     ...(toolConfiguration === undefined ? {} : { toolConfiguration }),
+    ...(visionAutomationCleanupConsumed === undefined
+      ? {}
+      : { visionAutomationCleanupConsumed }),
   };
 }
 

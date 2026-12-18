@@ -440,3 +440,258 @@ def test_edit_file_pure_crlf_literal_crlf_escape_fallback_does_not_double_cr(tmp
     raw = target.read_bytes()
     assert b"\r\r\n" not in raw
     assert raw == b"line1\r\nLINE2\r\nline3\r\n"
+
+
+def test_edit_file_unique_inline_substring_replaces_without_full_line(tmp_path):
+    """Unique exact inline substrings inside long bullet lines should replace in place."""
+    root = tmp_path / "inline_sub"
+    root.mkdir()
+    target = root / "doc.md"
+    original = (
+        "- **声学与振动测试**：具备半消声实验室建设及工艺产线从0到1引入经验。"
+        "熟悉多通道信号采集、阶次跟踪与 FFT/ STFT 频谱分析，覆盖台架到量产全流程。\n"
+        "- **数据工程能力**：多年 Python 开发经验。曾针对生产线实际难题，"
+        "构建自动化诊断与报表分析工具链。\n"
+    )
+    target.write_text(original, encoding="utf-8")
+    policy, capability = _make_edit_policy_and_cap(root)
+
+    with file_ops.use_file_operation_policy(policy, capability=capability):
+        res1 = file_ops.edit_file(
+            str(target),
+            "具备半消声实验室建设及工艺产线从0到1引入经验。",
+            "具备半消声实验台架及转子动平衡产线从0到1引入经验。",
+        )
+        res2 = file_ops.edit_file(
+            str(target),
+            "FFT/ STFT",
+            "FFT/STFT",
+        )
+        res3 = file_ops.edit_file(
+            str(target),
+            "多年 Python 开发经验。曾针对生产线实际难题，",
+            "多年 Python 开发经验。早期曾针对生产线实际难题，",
+        )
+
+    assert "文件已编辑" in res1
+    assert "文件已编辑" in res2
+    assert "文件已编辑" in res3
+    expected = (
+        "- **声学与振动测试**：具备半消声实验台架及转子动平衡产线从0到1引入经验。"
+        "熟悉多通道信号采集、阶次跟踪与 FFT/STFT 频谱分析，覆盖台架到量产全流程。\n"
+        "- **数据工程能力**：多年 Python 开发经验。早期曾针对生产线实际难题，"
+        "构建自动化诊断与报表分析工具链。\n"
+    )
+    assert target.read_text(encoding="utf-8") == expected
+
+
+def test_edit_file_unique_substring_inside_3000_char_single_line(tmp_path):
+    """Editing a unique fragment inside a 3000+ char single line must not require the full line."""
+    root = tmp_path / "long_line"
+    root.mkdir()
+    target = root / "huge_line.md"
+    prefix = "甲" * 1500
+    suffix = "乙" * 1500
+    original = f"{prefix}核心指标A_OLD_VALUE待更新，后续说明{suffix}"
+    target.write_text(original, encoding="utf-8")
+    policy, capability = _make_edit_policy_and_cap(root)
+
+    with file_ops.use_file_operation_policy(policy, capability=capability):
+        res = file_ops.edit_file(str(target), "核心指标A_OLD_VALUE待更新", "核心指标A_NEW_VALUE已更新")
+    assert "文件已编辑" in res
+    assert target.read_text(encoding="utf-8") == f"{prefix}核心指标A_NEW_VALUE已更新，后续说明{suffix}"
+
+    # Deleting a unique inline fragment with replace_text="" must leave surrounding text intact.
+    with file_ops.use_file_operation_policy(policy, capability=capability):
+        res_del = file_ops.edit_file(str(target), "，后续说明", "")
+    assert "文件已编辑" in res_del
+    assert target.read_text(encoding="utf-8") == f"{prefix}核心指标A_NEW_VALUE已更新{suffix}"
+
+
+def test_edit_file_unique_multiline_partial_span_across_long_lines(tmp_path):
+    """A unique search_text spanning tail of one 3000-char line and head of the next must work."""
+    root = tmp_path / "long_multiline"
+    root.mkdir()
+    target = root / "two_long.txt"
+    line1 = "A" * 2980 + "BOUNDARY_TAIL_OLD"
+    line2 = "BOUNDARY_HEAD_OLD" + "B" * 2980
+    target.write_text(f"{line1}\n{line2}\n", encoding="utf-8")
+    policy, capability = _make_edit_policy_and_cap(root)
+
+    with file_ops.use_file_operation_policy(policy, capability=capability):
+        res = file_ops.edit_file(
+            str(target),
+            "BOUNDARY_TAIL_OLD\nBOUNDARY_HEAD_OLD",
+            "BOUNDARY_TAIL_NEW\nBOUNDARY_HEAD_NEW",
+        )
+
+    assert "文件已编辑" in res
+    assert target.read_text(encoding="utf-8") == (
+        "A" * 2980 + "BOUNDARY_TAIL_NEW\n" + "BOUNDARY_HEAD_NEW" + "B" * 2980 + "\n"
+    )
+
+
+def test_edit_file_ambiguous_matches_refuse_and_report_bounded_previews(tmp_path):
+    """Duplicate inline, whole-line, or overlapping matches must fail without modifying the file."""
+    root = tmp_path / "ambiguous"
+    root.mkdir()
+    policy, capability = _make_edit_policy_and_cap(root)
+
+    # Case 1: two occurrences on the same 3000-char line -> refuse & keep output bounded
+    same_long = root / "same_long.txt"
+    long_content = ("x" * 1400) + "DUP_TOKEN_HERE" + ("y" * 1400) + "DUP_TOKEN_HERE" + ("z" * 400) + "\n"
+    same_long.write_text(long_content, encoding="utf-8")
+    with file_ops.use_file_operation_policy(policy, capability=capability):
+        res1 = file_ops.edit_file(str(same_long), "DUP_TOKEN_HERE", "REPLACED")
+    assert "编辑失败" in res1
+    assert "2 处" in res1
+    assert "第 1 行" in res1
+    assert len(res1) < 1000
+    assert same_long.read_text(encoding="utf-8") == long_content
+
+    # Case 2: identical whole line appearing twice -> refuse
+    dup_lines = root / "dup_lines.py"
+    dup_lines_content = "alpha = 1\nbeta = 2\nalpha = 1\n"
+    dup_lines.write_text(dup_lines_content, encoding="utf-8")
+    with file_ops.use_file_operation_policy(policy, capability=capability):
+        res2 = file_ops.edit_file(str(dup_lines), "alpha = 1", "alpha = 9")
+    assert "编辑失败" in res2
+    assert "2 处" in res2
+    assert "第 1 行" in res2 and "第 3 行" in res2
+    assert dup_lines.read_text(encoding="utf-8") == dup_lines_content
+
+    # Case 3: overlapping substring ("aa" in "aaa") -> refuse
+    overlap = root / "overlap.txt"
+    overlap.write_text("prefix aaa suffix\n", encoding="utf-8")
+    with file_ops.use_file_operation_policy(policy, capability=capability):
+        res3 = file_ops.edit_file(str(overlap), "aa", "bb")
+    assert "编辑失败" in res3
+    assert "2 处" in res3
+    assert overlap.read_text(encoding="utf-8") == "prefix aaa suffix\n"
+
+    # Case 4: duplicate literal escape string must not fall through to escape-normalized replacement
+    dup_esc = root / "dup_esc.py"
+    dup_esc_content = 'a = "\\n"\nb = "\\n"\n'
+    dup_esc.write_text(dup_esc_content, encoding="utf-8")
+    with file_ops.use_file_operation_policy(policy, capability=capability):
+        res4 = file_ops.edit_file(str(dup_esc), r'"\n"', r'"\r\n"')
+    assert "编辑失败" in res4
+    assert "2 处" in res4
+    assert dup_esc.read_text(encoding="utf-8") == dup_esc_content
+
+
+def test_edit_file_fuzzy_match_refuses_partial_line_that_would_truncate_prefix_or_suffix(tmp_path):
+    """A high-similarity partial line with a typo must NOT overwrite the whole line and drop prefix/suffix."""
+    root = tmp_path / "fuzzy_guard"
+    root.mkdir()
+    target = root / "guarded.md"
+    original = (
+        "- **重要前缀**：熟悉多通道信号采集、阶次跟踪与 Matlab/Python 数据分析，擅长 FFT/ STFT 频谱分析。\n"
+    )
+    target.write_text(original, encoding="utf-8")
+    policy, capability = _make_edit_policy_and_cap(root)
+
+    # Omits "- **重要前缀**：" AND has a 1-space typo ("FFT/STFT" vs "FFT/ STFT")
+    with file_ops.use_file_operation_policy(policy, capability=capability):
+        res = file_ops.edit_file(
+            str(target),
+            "熟悉多通道信号采集、阶次跟踪与 Matlab/Python 数据分析，擅长 FFT/STFT 频谱分析。",
+            "熟悉多通道信号采集、阶次跟踪与 Python/Matlab 数据分析，擅长 FFT/STFT 频谱分析。",
+        )
+
+    assert "编辑失败" in res
+    assert "FFT/ STFT" in res
+    assert target.read_text(encoding="utf-8") == original
+
+
+def test_find_similar_lines_single_line_typo_and_3000_char_long_line(tmp_path):
+    """find_similar_lines must compare text (not list equality) and bound long-line previews."""
+    from backend.tools.editblock_utils import find_similar_lines
+
+    # Single-line 1-char typo previously returned "" because SequenceMatcher compared list[str].
+    doc_short = "header line\nhello world this is a long test line\nfooter line\n"
+    sim_short = find_similar_lines("hello world this is a long test linX", doc_short)
+    assert "hello world this is a long test line" in sim_short
+
+    # Short search with 1-char typo inside a 3000-char line must find bounded local snippet.
+    long_line = (
+        "前" * 1500
+        + "熟悉多通道信号采集与 Matlab/Python 数据分析，擅长阶次 FFT/ STFT 分析。"
+        + "后" * 1500
+    )
+    doc_long = f"title\n{long_line}\nend\n"
+    typo_search = "熟悉多通道信号采集与 Matlab/Python 数据分析，擅长阶次 FFT/STFT 分析。"
+    sim_long = find_similar_lines(typo_search, doc_long)
+    assert "FFT/ STFT" in sim_long
+    assert "第 2 行" in sim_long
+    assert len(sim_long) < 500
+
+    # Completely unrelated search still returns empty string.
+    assert find_similar_lines("completely_unrelated_xyz_987654321", doc_long) == ""
+
+    # End-to-end via edit_file on the 3000-char line gives helpful snippet, not "没有找到相似内容".
+    root = tmp_path / "sim_e2e"
+    root.mkdir()
+    target = root / "long.md"
+    target.write_text(doc_long, encoding="utf-8")
+    policy, capability = _make_edit_policy_and_cap(root)
+    with file_ops.use_file_operation_policy(policy, capability=capability):
+        res = file_ops.edit_file(str(target), typo_search, "replacement")
+    assert "编辑失败" in res
+    assert "FFT/ STFT" in res
+    assert "没有找到相似内容" not in res
+    assert len(res) < 800
+
+
+def test_edit_file_whole_line_unique_match_beats_unrelated_substring_in_other_line(tmp_path):
+    """An exact unique whole line ('pass') must not be blocked by '# bypass check' on another line."""
+    root = tmp_path / "whole_vs_sub"
+    root.mkdir()
+    target = root / "sample.py"
+    target.write_text("pass\n# bypass check\n", encoding="utf-8")
+    policy, capability = _make_edit_policy_and_cap(root)
+
+    with file_ops.use_file_operation_policy(policy, capability=capability):
+        res = file_ops.edit_file(str(target), "pass", "return True")
+
+    assert "文件已编辑" in res
+    assert target.read_text(encoding="utf-8") == "return True\n# bypass check\n"
+
+
+def test_edit_file_pure_crlf_inline_substring_preserves_crlf(tmp_path):
+    """Inline substring edit on a pure CRLF file must preserve CRLF everywhere."""
+    root = tmp_path / "crlf_inline"
+    root.mkdir()
+    target = root / "win.md"
+    target.write_bytes(b"- item: old_phrase tail\r\n- second line\r\n")
+    policy, capability = _make_edit_policy_and_cap(root)
+
+    with file_ops.use_file_operation_policy(policy, capability=capability):
+        res = file_ops.edit_file(str(target), "old_phrase", "new_phrase")
+
+    assert "文件已编辑" in res
+    assert target.read_bytes() == b"- item: new_phrase tail\r\n- second line\r\n"
+
+
+def test_edit_file_whole_line_minor_middle_typo_still_supports_fuzzy_match(tmp_path):
+    """Legitimate full-line fuzzy match with a minor typo in the middle should still work."""
+    root = tmp_path / "fuzzy_ok"
+    root.mkdir()
+    target = root / "calc.py"
+    target.write_text(
+        "def compute_spectral_density(signal, sample_rate):\n    return signal * sample_rate\n",
+        encoding="utf-8",
+    )
+    policy, capability = _make_edit_policy_and_cap(root)
+
+    with file_ops.use_file_operation_policy(policy, capability=capability):
+        res = file_ops.edit_file(
+            str(target),
+            "def compute_spectral_densit(signal, sample_rate):",
+            "def compute_psd(signal, sample_rate):",
+        )
+
+    assert "文件已编辑" in res
+    assert target.read_text(encoding="utf-8") == (
+        "def compute_psd(signal, sample_rate):\n    return signal * sample_rate\n"
+    )

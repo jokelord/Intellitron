@@ -1026,11 +1026,24 @@ class VisionAutomationConfig:
 
 
 @dataclass
+class SGLangHangDiagnosticsConfig:
+    """SGLang 挂死/Watchdog 诊断配置（仓库侧 hook 与轻量级 CUDA coredump）"""
+
+    enabled: bool = False
+    soft_watchdog_skip_init: bool = True
+    cuda_coredump_enabled: bool = False
+    cuda_coredump_wait_secs: Optional[float] = None
+    cuda_coredump_generation_flags: Optional[str] = None
+    diagnostics_dir: Optional[str] = None
+
+
+@dataclass
 class SGLangConfig:
     """SGLang 配置"""
 
     external_model_package: Optional[str] = None
     flashinfer_prefill_uniform_q_len_compat: Optional[bool] = None
+    hd256_2cta_tmem_sync_fix: Optional[bool] = None
     host: Optional[str] = None
     port: Optional[int] = None
     reasoning_parser: Optional[str] = None
@@ -1071,6 +1084,12 @@ class SGLangConfig:
     enable_linear_replayssm_spec: Optional[bool] = None
     speculative_draft_model_path: Optional[str] = None
     prefill_chunk_size: Optional[int] = None
+    watchdog_timeout: Optional[float] = None
+    soft_watchdog_timeout: Optional[float] = None
+    crash_dump_folder: Optional[str] = None
+    hang_diagnostics: SGLangHangDiagnosticsConfig = field(
+        default_factory=SGLangHangDiagnosticsConfig
+    )
 
 
 @dataclass
@@ -2727,10 +2746,42 @@ class ConfigLoader:
 
     def _parse_sglang_config(self) -> SGLangConfig:
         """解析 SGLang 配置"""
+        raw_diag = self._get("sglang", "hang_diagnostics")
+        diag_dict = raw_diag if isinstance(raw_diag, dict) else {}
+        raw_wait_secs = diag_dict.get("cuda_coredump_wait_secs")
+        wait_secs: Optional[float] = None
+        if raw_wait_secs is not None and not isinstance(raw_wait_secs, bool):
+            try:
+                wait_secs = float(raw_wait_secs)
+            except (TypeError, ValueError):
+                wait_secs = None
+        hang_diagnostics = SGLangHangDiagnosticsConfig(
+            enabled=self._coerce_bool(diag_dict.get("enabled"), False),
+            soft_watchdog_skip_init=self._coerce_bool(
+                diag_dict.get("soft_watchdog_skip_init"), True
+            ),
+            cuda_coredump_enabled=self._coerce_bool(
+                diag_dict.get("cuda_coredump_enabled"), False
+            ),
+            cuda_coredump_wait_secs=wait_secs,
+            cuda_coredump_generation_flags=(
+                None
+                if diag_dict.get("cuda_coredump_generation_flags") is None
+                else str(diag_dict.get("cuda_coredump_generation_flags"))
+            ),
+            diagnostics_dir=(
+                None
+                if diag_dict.get("diagnostics_dir") is None
+                else str(diag_dict.get("diagnostics_dir"))
+            ),
+        )
         return SGLangConfig(
             external_model_package=self._get("sglang", "external_model_package"),
             flashinfer_prefill_uniform_q_len_compat=self._get_bool(
                 "sglang", "flashinfer_prefill_uniform_q_len_compat"
+            ),
+            hd256_2cta_tmem_sync_fix=self._get_bool(
+                "sglang", "hd256_2cta_tmem_sync_fix"
             ),
             host=self._get("sglang", "host", "127.0.0.1"),
             port=self._get_int("sglang", "port", 30000),
@@ -2788,6 +2839,10 @@ class ConfigLoader:
                 "sglang", "speculative_draft_model_path"
             ),
             prefill_chunk_size=self._get_int("sglang", "prefill_chunk_size"),
+            watchdog_timeout=self._get_float("sglang", "watchdog_timeout"),
+            soft_watchdog_timeout=self._get_float("sglang", "soft_watchdog_timeout"),
+            crash_dump_folder=self._get("sglang", "crash_dump_folder"),
+            hang_diagnostics=hang_diagnostics,
         )
 
     def _parse_vllm_config(self) -> VLLMConfig:

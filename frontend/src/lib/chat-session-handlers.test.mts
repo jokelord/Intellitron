@@ -257,3 +257,41 @@ test('Chat recovery onDetached finalizes streaming state and flushes buffered re
   assert.equal(assistant.reasoningParseState, 'outside');
   assert.equal(assistant.reasoning_content, 'partial thought</thi');
 });
+
+test('Chat recovery parses canonical historical_image_placeholder into summaries and hides raw placeholder text', async () => {
+  const { getVisibleVisionUserText } = await import('./vision-automation/page-integration.ts');
+  const handlers = createChatSessionHandlers();
+  const manifest = [
+    '<vision_automation_manifest>',
+    'Manual images: 1, image indexes 1-1',
+    'Source 1: Desktop, image indexes 2-3',
+    'Relative times: 0.00s, 2.50s',
+    '</vision_automation_manifest>',
+    '',
+    'summarize screen changes',
+  ].join('\n');
+  const placeholder = '[historical images omitted: count=3; sources=manual,desktop; relative_range=0.00..2.50s]';
+  await handlers.onPayload({
+    event_sequence: 1,
+    type: 'timeline_event',
+    event: {
+      kind: 'turn_started',
+      session_id: 'chat-summary-1',
+      turn_index: 1,
+      user_content: manifest,
+      images: [],
+      historical_image_placeholder: placeholder,
+      message_id: 'chat:chat-summary-1:1:assistant',
+    },
+  });
+
+  const user = handlers.getMessages()[0];
+  assert.deepEqual(user.historicalImageSummaries, [{
+    count: 3,
+    sources: ['manual', 'desktop'],
+    relativeRange: { startSeconds: 0, endSeconds: 2.5 },
+    placeholder,
+    contentPartIndex: 1,
+  }]);
+  assert.equal(getVisibleVisionUserText(user), 'summarize screen changes');
+});

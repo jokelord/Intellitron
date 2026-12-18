@@ -19,13 +19,17 @@ import {
 import {
   mergeManagerChildAgentUpdateIntoMessages,
   type AgentRunState,
+  type HistoricalImageSummary,
   type Message,
 } from './message-types.ts';
 import { projectTimelineEvent } from './timeline-projection.ts';
 import { applyRetrievedLocalMemories } from './retrieved-local-memory.ts';
 import type { SessionAttachmentToken } from './session-hub-client.ts';
 import type { RequestAcceptedEvent } from './vision-automation/send-contract.ts';
-import { stageChatHistoryImageOmission } from './vision-automation/history-omission.ts';
+import {
+  parseHistoricalImagePlaceholder,
+  stageChatHistoryImageOmission,
+} from './vision-automation/history-omission.ts';
 import { resolveCanonicalVisionAutomationImageBlock } from './vision-automation/page-integration.ts';
 
 export type TextAgentSessionRunRef = { current: AgentRunState | null };
@@ -111,6 +115,15 @@ function recoveredDisplayImages(event: TurnStartedTimelineEvent): string[] | und
   return images.length > 0 ? images : undefined;
 }
 
+function recoveredHistoricalImageSummaries(
+  event: TurnStartedTimelineEvent,
+): HistoricalImageSummary[] | undefined {
+  const images = event.images ?? [];
+  if (images.length > 0 || event.historical_image_placeholder === undefined) return undefined;
+  const summary = parseHistoricalImagePlaceholder(event.historical_image_placeholder, 1);
+  return summary === null ? undefined : [summary];
+}
+
 function omitRecoveredVisionHistory(
   messages: Message[],
   event: TurnStartedTimelineEvent,
@@ -183,6 +196,7 @@ function reconcileOptimisticTurn(
       : null;
     let sawCanonicalUser = false;
     let sawCanonicalAssistant = false;
+    const historicalImageSummaries = recoveredHistoricalImageSummaries(event);
     const reconciled = previous.flatMap((message) => {
       if (message.id === userId || (optimisticUserId && message.id === optimisticUserId)) {
         if (sawCanonicalUser) return [];
@@ -192,6 +206,7 @@ function reconcileOptimisticTurn(
           id: userId,
           content: recoveredUserContent(event),
           images: recoveredDisplayImages(event),
+          ...(historicalImageSummaries === undefined ? {} : { historicalImageSummaries }),
         }];
       }
       if (message.id === assistantId || message.id === previousAssistantId) {
@@ -208,6 +223,7 @@ function reconcileOptimisticTurn(
           role: 'user' as const,
           content: recoveredUserContent(event),
           images: recoveredDisplayImages(event),
+          ...(historicalImageSummaries === undefined ? {} : { historicalImageSummaries }),
           timestamp: environment.now(),
         }];
     const withAssistant = sawCanonicalAssistant
@@ -248,6 +264,7 @@ function createRecoveredTurn(
     const retired = previous.map((message) => message.role === 'assistant'
       ? { ...message, isStreaming: false }
       : message);
+    const historicalImageSummaries = recoveredHistoricalImageSummaries(event);
     const withUser = retired.some((message) => message.id === userId)
       ? retired
       : [...retired, {
@@ -255,6 +272,7 @@ function createRecoveredTurn(
           role: 'user' as const,
           content: recoveredUserContent(event),
           images: recoveredDisplayImages(event),
+          ...(historicalImageSummaries === undefined ? {} : { historicalImageSummaries }),
           timestamp: environment.now(),
         }];
     const withAssistant = withUser.some((message) => message.id === assistantId)

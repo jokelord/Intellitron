@@ -117,6 +117,7 @@ def _runner_with_session(session):
     runner._agent_admission_lock = threading.Lock()
     runner._pending_agent_admissions = {}
     runner._session_disposal_tasks = {}
+    runner._mcp_admissions_sealed = False
     return runner
 
 
@@ -880,6 +881,7 @@ def test_runner_commits_before_acceptance_and_clears_stale_compact_sources():
     runner._agent_admission_lock = __import__("threading").Lock()
     runner._pending_agent_admissions = {}
     runner._session_disposal_tasks = {}
+    runner._mcp_admissions_sealed = False
     runner.prepare_session_for_new_turn = lambda session_id: session
     stage = runner.stage_agent_request_admission(
         SESSION_ID,
@@ -942,6 +944,7 @@ def test_acceptance_callback_failure_rolls_back_without_closing_images():
     runner._agent_admission_lock = __import__("threading").Lock()
     runner._pending_agent_admissions = {}
     runner._session_disposal_tasks = {}
+    runner._mcp_admissions_sealed = False
     runner.prepare_session_for_new_turn = lambda session_id: session
     stage = runner.stage_agent_request_admission(
         SESSION_ID,
@@ -975,3 +978,271 @@ def test_acceptance_callback_failure_rolls_back_without_closing_images():
     assert stage._history_omission is None
     assert stage._rolled_back is True
     assert session.run_in_progress is False
+
+
+def test_agent_cleanup_after_compact_and_rearm_succeeds():
+    image = TrackingImage("automated-turn-1")
+    session = _session([TaskStep(task="first", task_images=[image])])
+    runner = _runner_with_session(session)
+    runner.prepare_session_for_new_turn = lambda session_id: session
+
+    # 1. Automation turn accepted and pins binding.
+    commit_agent_history_image_omission(
+        session,
+        stage_agent_history_image_omission(
+            session,
+            _metadata(source_count=1, retained_tick_count=1),
+            enable_sticky_omission=True,
+        ),
+    )
+    session.agent.memory.steps.append(
+        TaskStep(task="automated-turn", task_images=[TrackingImage("turn-1-image")])
+    )
+    # 2. Abort registers cleanup token.
+    runner.register_agent_vision_automation_cleanup(
+        SESSION_ID,
+        _metadata().binding,
+        CLEANUP_TOKEN,
+    )
+    # 3. /compact replaces agent memory with a text-only summary envelope.
+    runner._replace_agent_memory(session, "summary text", "summary-1")
+    assert session.vision_automation_cleanup_token is not None
+    assert session.vision_automation_cleanup_token.compacted is True
+
+    # 4. Post-Abort ordinary turn carrying cleanup token (+ manual image) consumes it.
+    cleanup_stage = runner.stage_agent_request_admission(
+        SESSION_ID,
+        "tool_calling",
+        _metadata(manual_image_count=1, cleanup_token=CLEANUP_TOKEN),
+        inbound_image_count=1,
+    )
+    accepted_session, run_scope_id = runner._begin_staged_agent_request(
+        cleanup_stage,
+        "tool_calling",
+        lambda _stage, _scopes: None,
+    )
+    accepted_session.finish_run(run_scope_id)
+    assert cleanup_stage._cleanup_token_consumed is True
+    assert session.vision_automation_cleanup_token.consumed is True
+    assert session.vision_automation_binding is None
+
+    # 5. Re-armed automation turn succeeds without cleanup token.
+    rearmed_stage = runner.stage_agent_request_admission(
+        SESSION_ID,
+        "tool_calling",
+        _metadata(
+            task_id="task_01J0123456789ABCDEFG2",
+            cycle_id="cycle_01J0123456789ABCDEFG2",
+            source_count=1,
+            retained_tick_count=1,
+        ),
+        inbound_image_count=1,
+    )
+    rearmed_session, rearmed_scope = runner._begin_staged_agent_request(
+        rearmed_stage,
+        "tool_calling",
+        lambda _stage, _scopes: None,
+    )
+    rearmed_session.finish_run(rearmed_scope)
+    assert rearmed_stage._cleanup_token_consumed is None
+    assert session.vision_automation_binding.automation_task_id == "task_01J0123456789ABCDEFG2"
+
+
+def test_agent_cleanup_after_compact_allows_rearm_even_without_cleanup_token():
+    session = _session([TaskStep(task="first", task_images=[TrackingImage("turn-1")])])
+    runner = _runner_with_session(session)
+    runner.prepare_session_for_new_turn = lambda session_id: session
+
+    commit_agent_history_image_omission(
+        session,
+        stage_agent_history_image_omission(
+            session,
+            _metadata(source_count=1, retained_tick_count=1),
+            enable_sticky_omission=True,
+        ),
+    )
+    runner.register_agent_vision_automation_cleanup(
+        SESSION_ID,
+        _metadata().binding,
+        CLEANUP_TOKEN,
+    )
+    runner._replace_agent_memory(session, "summary text", "summary-2")
+
+    # Stale old task without token is still rejected.
+    with pytest.raises(VisionRequestValidationError, match="stale"):
+        stage_agent_history_image_omission(session, _metadata())
+
+    # Fresh re-armed task without token succeeds because compact cleared all images.
+    fresh = stage_agent_history_image_omission(
+        session,
+        _metadata(
+            task_id="task_01J0123456789ABCDEFG2",
+            cycle_id="cycle_01J0123456789ABCDEFG2",
+            source_count=1,
+            retained_tick_count=1,
+        ),
+        enable_sticky_omission=True,
+    )
+    commit_agent_history_image_omission(session, fresh)
+    assert session.vision_automation_cleanup_token.consumed is True
+    assert session.vision_automation_binding.automation_task_id == "task_01J0123456789ABCDEFG2"
+
+
+def test_agent_cleanup_without_persisted_task_images_syncs_and_rearms_cleanly():
+    # Prior automation turn accepted without persisting TaskStep(task_images=...).
+    session = _session([TaskStep(task="text-only", task_images=None)])
+    runner = _runner_with_session(session)
+    runner.prepare_session_for_new_turn = lambda session_id: session
+
+    commit_agent_history_image_omission(
+        session,
+        stage_agent_history_image_omission(
+            session,
+            _metadata(source_count=1, retained_tick_count=1),
+            enable_sticky_omission=True,
+        ),
+    )
+    runner.register_agent_vision_automation_cleanup(
+        SESSION_ID,
+        _metadata().binding,
+        CLEANUP_TOKEN,
+    )
+
+    # Ordinary post-Abort turn with 0 historical image blocks does NOT consume token
+    # and explicitly reports _cleanup_token_consumed=False so frontend keeps it.
+    ordinary_stage = runner.stage_agent_request_admission(
+        SESSION_ID,
+        "tool_calling",
+        _metadata(cleanup_token=CLEANUP_TOKEN),
+        inbound_image_count=0,
+    )
+    s1, scope1 = runner._begin_staged_agent_request(
+        ordinary_stage, "tool_calling", lambda _stage, _scopes: None
+    )
+    s1.finish_run(scope1)
+    assert ordinary_stage._cleanup_token_consumed is False
+    assert session.vision_automation_cleanup_token.consumed is False
+
+    # Re-armed automation turn carries inherited CLEANUP_TOKEN -> accepted, pins task2.
+    task2 = "task_01J0123456789ABCDEFG2"
+    cycle2 = "cycle_01J0123456789ABCDEFG2"
+    rearm_stage = runner.stage_agent_request_admission(
+        SESSION_ID,
+        "tool_calling",
+        _metadata(
+            task_id=task2,
+            cycle_id=cycle2,
+            source_count=1,
+            retained_tick_count=1,
+            cleanup_token=CLEANUP_TOKEN,
+        ),
+        inbound_image_count=1,
+    )
+    s2, scope2 = runner._begin_staged_agent_request(
+        rearm_stage, "tool_calling", lambda _stage, _scopes: None
+    )
+    s2.finish_run(scope2)
+    assert rearm_stage._cleanup_token_consumed is False
+    assert session.vision_automation_binding.automation_task_id == task2
+
+    # Task2 persists its own image, then next turn of task2 omits it & consumes token
+    # while keeping task2 pinned.
+    turn2_img = TrackingImage("task2-turn1")
+    session.agent.memory.steps.append(TaskStep(task="task2-turn1", task_images=[turn2_img]))
+    next_stage = runner.stage_agent_request_admission(
+        SESSION_ID,
+        "tool_calling",
+        _metadata(
+            task_id=task2,
+            cycle_id="cycle_01J0123456789ABCDEFG3",
+            source_count=1,
+            retained_tick_count=1,
+            cleanup_token=CLEANUP_TOKEN,
+        ),
+        inbound_image_count=1,
+    )
+    s3, scope3 = runner._begin_staged_agent_request(
+        next_stage, "tool_calling", lambda _stage, _scopes: None
+    )
+    s3.finish_run(scope3)
+    assert next_stage._cleanup_token_consumed is True
+    assert session.vision_automation_cleanup_token.consumed is True
+    assert session.vision_automation_binding.automation_task_id == task2
+    assert turn2_img.closed is True
+
+    # Subsequent turn of task2 without cleanup token succeeds cleanly.
+    follow_stage = runner.stage_agent_request_admission(
+        SESSION_ID,
+        "tool_calling",
+        _metadata(
+            task_id=task2,
+            cycle_id="cycle_01J0123456789ABCDEFG4",
+            source_count=1,
+            retained_tick_count=1,
+        ),
+        inbound_image_count=1,
+    )
+    s4, scope4 = runner._begin_staged_agent_request(
+        follow_stage, "tool_calling", lambda _stage, _scopes: None
+    )
+    s4.finish_run(scope4)
+    assert follow_stage._cleanup_token_consumed is None
+
+
+def test_agent_rearm_abort_replaces_superseded_unconsumed_cleanup_token():
+    session = _session([TaskStep(task="text-only", task_images=None)])
+    runner = _runner_with_session(session)
+    commit_agent_history_image_omission(
+        session,
+        stage_agent_history_image_omission(session, _metadata()),
+    )
+    runner.register_agent_vision_automation_cleanup(
+        SESSION_ID,
+        _metadata().binding,
+        CLEANUP_TOKEN,
+    )
+    task2_meta = _metadata(
+        task_id="task_01J0123456789ABCDEFG2",
+        cycle_id="cycle_01J0123456789ABCDEFG2",
+        cleanup_token=CLEANUP_TOKEN,
+    )
+    commit_agent_history_image_omission(
+        session,
+        stage_agent_history_image_omission(session, task2_meta),
+    )
+    assert session.vision_automation_cleanup_token.consumed is False
+    assert session.vision_automation_binding.automation_task_id == "task_01J0123456789ABCDEFG2"
+
+    token2 = "cleanup_01J0123456789ABCDF"
+    registered2 = runner.register_agent_vision_automation_cleanup(
+        SESSION_ID,
+        task2_meta.binding.model_copy(update={"cleanup_token": None}),
+        token2,
+    )
+    assert registered2.automation_task_id == "task_01J0123456789ABCDEFG2"
+    assert registered2.token_digest == hashlib.sha256(token2.encode()).hexdigest()
+
+
+def test_agent_turn_started_placeholder_preserves_manifest_provenance():
+    from backend.api.agent import _turn_started_payload
+
+    session = _session([])
+    manifest_payload = _turn_started_payload(
+        session,
+        MANIFEST,
+        ["data:image/jpeg;base64,a"] * 6,
+    )
+    assert (
+        manifest_payload["event"]["historical_image_placeholder"]
+        == "[historical images omitted: count=6; sources=manual,desktop,camera_1; relative_range=0.00..4.03s]"
+    )
+
+    plain_payload = _turn_started_payload(
+        session,
+        "ordinary message",
+        ["data:image/jpeg;base64,a"],
+    )
+    assert (
+        plain_payload["event"]["historical_image_placeholder"]
+        == "[historical images omitted: count=1; sources=none; relative_range=unavailable]"
+    )

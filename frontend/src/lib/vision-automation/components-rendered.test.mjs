@@ -459,3 +459,84 @@ test("manager child action is a protected native new-tab link that synchronously
   assert.equal(activations, 1);
   renderer.unmount();
 });
+
+test("rendered panel displays explicit retryable_submit_error and aborting labels and caps MiB input max", () => {
+  const renderer = createRenderer(React.createElement(VisionAutomationPanel, panelProps({
+    phase: "retryable_submit_error",
+    armed: true,
+    maxEncodedPayloadBytesLimit: 32 * 1024 * 1024,
+    config: { ...config, maxEncodedPayloadBytes: 16 * 1024 * 1024 },
+  })));
+  renderer.flush();
+  assert.ok(renderer.findOne((node) => renderer.text(node) === "发送异常"));
+  const mibInput = renderer.findOne(
+    (node) => node.type === "input" && renderer.text(node.parent).includes("图片预算（MiB）"),
+  );
+  assert.equal(mibInput.props.max, 32);
+
+  renderer.update(React.createElement(VisionAutomationPanel, panelProps({
+    phase: "aborting",
+    armed: false,
+  })));
+  renderer.flush();
+  assert.ok(renderer.findOne((node) => renderer.text(node) === "正在终止"));
+  assert.ok(renderer.findOne((node) => node.type === "span" && node.props.role === "status" && /终止/.test(node.props["aria-label"])));
+  renderer.unmount();
+});
+
+test("controlled ImageUploader keeps VisionAutomationPanel open when manual images are cleared", () => {
+  function Harness() {
+    const [images, setImages] = React.useState(["data:image/jpeg;base64,AA=="]);
+    const [expanded, setExpanded] = React.useState(true);
+    return React.createElement(
+      "div",
+      null,
+      React.createElement("button", { "data-testid": "clear-draft-images", onClick: () => setImages([]) }, "clear"),
+      React.createElement(ImageUploader, {
+        images,
+        onImagesChange: setImages,
+        visionAutomationEnabled: true,
+        automationArmed: true,
+        automationExpanded: expanded,
+        onAutomationExpandedChange: setExpanded,
+        automationPanel: React.createElement("div", { "data-testid": "automation-panel-alive" }, "panel"),
+      }),
+    );
+  }
+  const renderer = createRenderer(React.createElement(Harness));
+  renderer.flush();
+  assert.ok(renderer.findOne((node) => node.props["data-testid"] === "automation-panel-alive"));
+
+  renderer.click(renderer.findOne((node) => node.props["data-testid"] === "clear-draft-images"));
+  assert.ok(renderer.findOne((node) => node.props["data-testid"] === "automation-panel-alive"));
+  renderer.unmount();
+});
+
+test("thumbnail resets its src when its resource becomes disposed instead of pointing at a revoked blob URL", () => {
+  const image = imageResource("revoked");
+  const bundle = {
+    tickIndex: 0,
+    timestampMs: 1_000,
+    relativeTimeSeconds: 0,
+    frames: [{ source: desktop, resource: image.resource }],
+  };
+  const renderer = createRenderer(React.createElement(VisionAutomationPanel, panelProps({
+    armed: true,
+    activeSources: [desktop],
+    bundles: [bundle],
+  })));
+  renderer.flush();
+  assert.equal(renderer.findAll((node) => node.type === "img" && node.props.alt === "desktop 0.00s").length, 1);
+
+  image.resource.dispose();
+  image.resource.thumbnailBlob = null;
+  renderer.update(React.createElement(VisionAutomationPanel, panelProps({
+    armed: true,
+    activeSources: [desktop],
+    bundles: [{ ...bundle }],
+  })));
+  renderer.flush();
+  assert.equal(renderer.findAll((node) => node.type === "img" && node.props.alt === "desktop 0.00s").length, 0);
+  assert.ok(renderer.findOne((node) => node.props["aria-label"] === "desktop 0.00s 缩略图不可用"));
+  renderer.unmount();
+});

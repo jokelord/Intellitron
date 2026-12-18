@@ -706,8 +706,11 @@ export interface ImageProcessResponse {
 }
 
 export class ImageProcessingError extends Error {
-  constructor(readonly status: number, message: string) {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
     super(message);
+    this.status = status;
     this.name = 'ImageProcessingError';
   }
 }
@@ -1127,8 +1130,8 @@ export class LLMClient {
     const reportInterrupted = async (error?: Error) => {
       if (lifecycleFinished) return;
       lifecycleFinished = true;
-      if (lifecycleCallbacks?.onDetached) await lifecycleCallbacks.onDetached(error);
-      else await lifecycleCallbacks?.onTransportEof?.();
+      await lifecycleCallbacks?.onTransportEof?.();
+      await lifecycleCallbacks?.onDetached?.(error);
     };
 
     try {

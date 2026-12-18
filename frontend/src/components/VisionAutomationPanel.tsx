@@ -31,6 +31,7 @@ export interface VisionAutomationPanelProps {
   collapsed: boolean;
   cycleRunning: boolean;
   config: VisionAutomationServerConfig;
+  maxEncodedPayloadBytesLimit?: number;
   availableSources: readonly SourceDescriptor[];
   selectedSourceIds: ReadonlySet<string>;
   sourceRotations: ReadonlyMap<string, FrameRotationDegrees>;
@@ -61,6 +62,8 @@ function phaseLabel(phase: VisionAutomationPhase) {
   if (phase === 'waiting_for_sources') return '等待视觉源';
   if (phase === 'paused_source_error') return '视觉源异常';
   if (phase === 'freezing') return '冻结发送批次';
+  if (phase === 'retryable_submit_error') return '发送异常';
+  if (phase === 'aborting') return '正在终止';
   return phase === 'idle' ? '未启动' : '准备中';
 }
 
@@ -190,7 +193,15 @@ export default function VisionAutomationPanel(props: VisionAutomationPanelProps)
               锁定首帧
             </label>
             <label className="text-xs text-gray-400">图片预算（MiB）
-              <input disabled={panelState.controlsLocked} type="number" min="1" value={Math.floor(props.config.maxEncodedPayloadBytes / 1_048_576)} onChange={(event) => props.onConfigChange({ maxEncodedPayloadBytes: Number(event.target.value) * 1_048_576 })} className="mt-1 w-full rounded-lg bg-gray-900 px-2 py-1.5 text-gray-100" />
+              <input
+                disabled={panelState.controlsLocked}
+                type="number"
+                min="1"
+                max={Math.max(1, Math.floor((props.maxEncodedPayloadBytesLimit ?? props.config.maxEncodedPayloadBytes) / 1_048_576))}
+                value={Math.floor(props.config.maxEncodedPayloadBytes / 1_048_576)}
+                onChange={(event) => props.onConfigChange({ maxEncodedPayloadBytes: Number(event.target.value) * 1_048_576 })}
+                className="mt-1 w-full rounded-lg bg-gray-900 px-2 py-1.5 text-gray-100"
+              />
             </label>
           </div>
 

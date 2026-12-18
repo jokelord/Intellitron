@@ -115,11 +115,25 @@ export function getVisionAutomationStatus(
   phase: VisionAutomationPhase,
   armed: boolean,
 ): VisionAutomationStatusPresentation | null {
-  if (!armed) return null;
   const motion = "motion-safe:animate-spin motion-reduce:animate-none";
+  if (phase === "aborting") {
+    return {
+      label: "视觉自动化正在终止",
+      tone: "gray",
+      className: `border-gray-400 ${motion}`,
+    };
+  }
+  if (!armed) return null;
   if (phase === "paused_source_error" || phase === "waiting_for_sources") {
     return {
       label: "视觉自动化正在等待视觉源或视觉源异常",
+      tone: "amber",
+      className: `border-amber-400 ${motion}`,
+    };
+  }
+  if (phase === "retryable_submit_error") {
+    return {
+      label: "视觉自动化发送异常，等待恢复或重试",
       tone: "amber",
       className: `border-amber-400 ${motion}`,
     };

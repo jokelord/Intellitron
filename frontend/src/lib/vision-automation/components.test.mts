@@ -107,12 +107,18 @@ test("status contract exposes accessible plus-button state with reduced-motion c
   const capture = getVisionAutomationStatus("capturing", true);
   const waiting = getVisionAutomationStatus("waiting_for_model", true);
   const error = getVisionAutomationStatus("paused_source_error", true);
+  const submitError = getVisionAutomationStatus("retryable_submit_error", true);
+  const aborting = getVisionAutomationStatus("aborting", false);
   assert.equal(capture?.tone, "blue");
   assert.equal(waiting?.tone, "gray");
   assert.equal(error?.tone, "amber");
+  assert.equal(submitError?.tone, "amber");
+  assert.equal(aborting?.tone, "gray");
   assert.match(capture!.className, /motion-safe:animate-spin/);
   assert.match(capture!.className, /motion-reduce:animate-none/);
   assert.match(error!.label, /视觉源/);
+  assert.match(submitError!.label, /发送异常/);
+  assert.match(aborting!.label, /终止/);
   assert.equal(getVisionAutomationStatus("idle", false), null);
 });
 

@@ -269,11 +269,19 @@ async def lifespan(app: FastAPI):
             # not a recoverable missing-model/runtime condition.  Fail fast so
             # /config cannot advertise a silently empty tool catalog.
             await app.state.mcp_runtime.shutdown()
+            if getattr(app.state, "local_memory_service", None) is not None:
+                await app.state.local_memory_service.shutdown()
+            if callable(getattr(service, "shutdown", None)):
+                service.shutdown()
             raise
         except ValueError:
             # Catalog parsing can surface plain ValueError from configuration
             # adapters.  Preserve startup-fatal semantics for those errors.
             await app.state.mcp_runtime.shutdown()
+            if getattr(app.state, "local_memory_service", None) is not None:
+                await app.state.local_memory_service.shutdown()
+            if callable(getattr(service, "shutdown", None)):
+                service.shutdown()
             raise
         except Exception as e:
             logger.warning(f"Agent 服务初始化失败: {e}")

@@ -97,6 +97,23 @@ export function validateVisionAutomationServerConfig(
   return { ...config };
 }
 
+export function applyVisionAutomationConfigPatch(
+  current: VisionAutomationServerConfig,
+  patch: Partial<VisionAutomationServerConfig>,
+  serverMaxEncodedPayloadBytes?: number,
+): VisionAutomationServerConfig {
+  const next = validateVisionAutomationServerConfig({ ...current, ...patch });
+  if (
+    serverMaxEncodedPayloadBytes !== undefined
+    && next.maxEncodedPayloadBytes > serverMaxEncodedPayloadBytes
+  ) {
+    throw new RangeError(
+      `maxEncodedPayloadBytes cannot exceed the server limit (${serverMaxEncodedPayloadBytes} bytes)`,
+    );
+  }
+  return next;
+}
+
 function parsePreferences(
   raw: string,
   server: VisionAutomationServerConfig,

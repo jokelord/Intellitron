@@ -449,3 +449,96 @@ async def test_chat_display_assets_remain_committed_after_publisher_compensates_
     assert resolved_current["event"]["images"] == [current_image]
     assert resolved_prior["event"]["images"] == []
     assert "historical_image_placeholder" in resolved_prior["event"]
+
+
+@pytest.mark.asyncio
+async def test_chat_hub_post_abort_cleanup_evicts_prior_assets_and_preserves_manifest_provenance():
+    app, _registry, runtime, store = _app()
+    manual_before = _data_url()
+    desktop_t0 = _data_url()
+    desktop_t1 = _data_url()
+    manifest = (
+        "<vision_automation_manifest>\n"
+        "Manual images: 1, image indexes 1-1\n"
+        "Source 1: Desktop, image indexes 2-3\n"
+        "Relative times: 0.00s, 2.50s\n"
+        "</vision_automation_manifest>\n\n"
+        "inspect capture"
+    )
+    first_meta = _automation_metadata()
+    first_meta["manual_image_count"] = 1
+    first_meta["source_count"] = 1
+    first_meta["retained_tick_count"] = 2
+    first_request = ChatCompletionRequest(
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": manual_before}},
+                    {"type": "image_url", "image_url": {"url": desktop_t0}},
+                    {"type": "image_url", "image_url": {"url": desktop_t1}},
+                    {"type": "text", "text": manifest},
+                ],
+            }
+        ],
+        stream=True,
+        request_id=REQUEST_ID_1,
+        session_id=SESSION_ID,
+        vision_automation=first_meta,
+    )
+    first_response = await _start(app, first_request, _source())
+    await first_response.body_iterator.aclose()
+    record = store.get(SESSION_ID)
+    assert record is not None
+    await record.produce_task
+
+    cleanup_manual = _data_url()
+    cleanup_meta = _automation_metadata()
+    cleanup_meta["manual_image_count"] = 1
+    cleanup_meta["source_count"] = 0
+    cleanup_meta["retained_tick_count"] = 0
+    cleanup_meta["binding"]["cleanup_token"] = "cleanup_01J0123456789ABCDEF"
+    cleanup_request = ChatCompletionRequest(
+        messages=[
+            {
+                "role": "user",
+                "content": (
+                    "[historical images omitted: count=3; sources=manual,desktop; "
+                    "relative_range=0.00..2.50s]"
+                ),
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": cleanup_manual}},
+                    {"type": "text", "text": "post-abort ordinary turn with manual image"},
+                ],
+            },
+        ],
+        stream=True,
+        request_id=REQUEST_ID_2,
+        session_id=SESSION_ID,
+        vision_automation=cleanup_meta,
+    )
+    cleanup_response = await _start(app, cleanup_request, _source())
+    cleanup_payloads = [_decode_sse(frame) async for frame in cleanup_response.body_iterator]
+    assert cleanup_payloads[1]["event"]["historical_image_omission"] is True
+    assert cleanup_payloads[1]["event"]["vision_automation_manual_image_count"] == 1
+
+    entry = runtime.resolve(SESSION_ID)
+    assert entry is not None
+    recovered = [
+        _decode_sse(frame)
+        async for frame in subscribe_session_hub(entry, after_sequence=0)
+    ]
+    turns = [
+        payload["event"]
+        for payload in recovered
+        if payload.get("event", {}).get("kind") == "turn_started"
+    ]
+    assert turns[0]["images"] == []
+    assert (
+        turns[0]["historical_image_placeholder"]
+        == "[historical images omitted: count=3; sources=manual,desktop; relative_range=0.00..2.50s]"
+    )
+    assert turns[1]["images"] == [cleanup_manual]

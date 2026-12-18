@@ -270,6 +270,9 @@ export async function prepareVisionPayload(
     throw new RangeError("maxEncodedPayloadBytes must be a positive integer");
   }
   const retained = [...input.batch.bundles].sort(chronologicalOrder);
+  if (retained.length === 0) {
+    throw new Error("No complete captured bundle is available to encode");
+  }
   const sources = sortedSources(input.batch.sources);
   if (sources.length > MAX_AUTOMATION_SOURCE_COUNT) {
     throw new RangeError(`Automation sources cannot exceed ${MAX_AUTOMATION_SOURCE_COUNT}`);
@@ -372,6 +375,9 @@ export async function prepareVisionPayload(
     }
   }
   retained.splice(0, retained.length, ...conversionRetained);
+  if (retained.length === 0) {
+    throw new Error("No complete captured bundle could be encoded");
+  }
   const automationDataUrls = sources.flatMap((source) => retained.map((bundle) => {
     const encoded = encodedDataFrames.find(
       (frame) => frame.bundle === bundle && frame.source.stableAlias === source.stableAlias,

@@ -1,3 +1,5 @@
+import { withAuthenticatedAccess } from '../access-security-test-helpers.mts';
+withAuthenticatedAccess();
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { runChatConversationTransport } from './conversation-transport.ts';
@@ -84,4 +86,107 @@ for (const provided of [false, true]) test(`Agent acceptance updates ${provided 
     }},
   });
   assert.deepEqual(order, ['accepted-lock', 'lifecycle']);
+});
+
+test('real LLMClient.chatStream fires onTransportEof before onDetached for accepted Stop/disconnect and pre-accept disconnect', async (t) => {
+  const { LLMClient } = await import('../api.ts');
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  const encoder = new TextEncoder();
+
+  // Case 1: Accepted Chat automation Stop/disconnect fires onTransportEof before onDetached.
+  const acceptedEvents: string[] = [];
+  const stopController = new AbortController();
+  let streamCtrl: ReadableStreamDefaultController<Uint8Array> | null = null;
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.includes('/v1/chat/completions')) {
+      return new Response(new ReadableStream({
+        start(streamController) {
+          streamCtrl = streamController;
+          streamController.enqueue(encoder.encode(
+            `data: ${JSON.stringify({ event_sequence: 1, type: 'request_accepted', request_id: 'chat-stop-eof-1' })}\n\n`,
+          ));
+        },
+      }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    throw new Error(`Unexpected fetch URL: ${url}`);
+  };
+  await runChatConversationTransport({
+    turn: {
+      pageMode: 'vision',
+      requestId: 'chat-stop-eof-1',
+      controller: stopController,
+      interactionMode: 'chat',
+      sessionId: 'chat-session-eof-1',
+      historyMessages: [],
+      userContent: 'inspect',
+      agentText: 'inspect',
+      preserveFullHistory: true,
+      hasUserText: true,
+      userMessage: { id: 'u-1', role: 'user', content: 'inspect', timestamp: new Date(0) },
+      assistantMessage: { id: 'a-1', role: 'assistant', content: '', timestamp: new Date(0) },
+      agentRun: { assistantMessageId: 'a-1', projectedAssistantMessageIds: new Set(), stopWasClicked: false, answerNowWasClicked: false },
+    },
+    settings: { ...DEFAULT_SETTINGS, systemPrompt: '' },
+    maxContextLength: 1024,
+    localMemoryRequestsRef: { current: new Map() },
+    chatHistoryRequestsRef: { current: new Map() },
+    localMemoryEnabled: false,
+    isCurrent: () => true,
+    newlyCompactMarkedRef: { current: new Set() },
+    setMessages: () => {},
+    onDone: () => acceptedEvents.push('done'),
+    onError: () => acceptedEvents.push('error'),
+    lifecycle: {
+      onRequestAccepted: () => {
+        acceptedEvents.push('accepted');
+        stopController.abort(new DOMException('Stopped by user', 'AbortError'));
+        streamCtrl?.error(new DOMException('Stopped by user', 'AbortError'));
+      },
+      onTransportEof: async () => { acceptedEvents.push('eof'); },
+      onDetached: async () => { acceptedEvents.push('detached'); },
+    },
+    client: new LLMClient('/api/backend'),
+  });
+  assert.deepEqual(acceptedEvents, ['accepted', 'eof', 'detached']);
+
+  // Case 2: Pre-accept Hub Chat EOF invokes onTransportEof before onDetached.
+  const preAcceptEvents: string[] = [];
+  globalThis.fetch = async () => new Response(new ReadableStream({
+    start(streamController) { streamController.close(); },
+  }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+  await runChatConversationTransport({
+    turn: {
+      pageMode: 'vision',
+      requestId: 'chat-preaccept-eof-2',
+      controller: new AbortController(),
+      interactionMode: 'chat',
+      sessionId: 'chat-session-eof-2',
+      historyMessages: [],
+      userContent: 'inspect',
+      agentText: 'inspect',
+      preserveFullHistory: true,
+      hasUserText: true,
+      userMessage: { id: 'u-2', role: 'user', content: 'inspect', timestamp: new Date(0) },
+      assistantMessage: { id: 'a-2', role: 'assistant', content: '', timestamp: new Date(0) },
+      agentRun: { assistantMessageId: 'a-2', projectedAssistantMessageIds: new Set(), stopWasClicked: false, answerNowWasClicked: false },
+    },
+    settings: { ...DEFAULT_SETTINGS, systemPrompt: '' },
+    maxContextLength: 1024,
+    localMemoryRequestsRef: { current: new Map() },
+    chatHistoryRequestsRef: { current: new Map() },
+    localMemoryEnabled: false,
+    isCurrent: () => true,
+    newlyCompactMarkedRef: { current: new Set() },
+    setMessages: () => {},
+    onDone: () => preAcceptEvents.push('done'),
+    onError: () => preAcceptEvents.push('error'),
+    lifecycle: {
+      onTransportEof: async () => { preAcceptEvents.push('eof'); },
+      onDetached: async () => { preAcceptEvents.push('detached'); },
+    },
+    client: new LLMClient('/api/backend'),
+  });
+  assert.deepEqual(preAcceptEvents, ['eof', 'detached']);
 });

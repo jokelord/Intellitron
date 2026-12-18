@@ -173,16 +173,27 @@ test('ordinary Vision Hub turns never omit historical images without the accepte
 });
 
 test('Vision recovery projects an evicted Hub image asset as its deterministic placeholder', async () => {
+  const { getVisibleVisionUserText } = await import('./vision-automation/page-integration.ts');
   const replay = harness();
+  const placeholder = '[historical images omitted: count=2; sources=manual,desktop; relative_range=0.00..1.25s]';
   await feed(replay.handlers, [
-    { event_sequence: 1, type: 'timeline_event', event: { kind: 'turn_started', session_id: 'vision-assets', turn_index: 1, user_content: 'first', images: [], historical_image_placeholder: '[historical images omitted: count=1; sources=none; relative_range=unavailable]' } },
+    { event_sequence: 1, type: 'timeline_event', event: { kind: 'turn_started', session_id: 'vision-assets', turn_index: 1, user_content: '<vision_automation_manifest>\nManual images: 1, image indexes 1-1\nSource 1: Desktop, image indexes 2-2\nRelative times: 0.00s, 1.25s\n</vision_automation_manifest>\n\nfirst', images: [], historical_image_placeholder: placeholder } },
     { event_sequence: 2, type: 'done', session_id: 'vision-assets' },
     { event_sequence: 3, type: 'timeline_event', event: { kind: 'turn_started', session_id: 'vision-assets', turn_index: 2, user_content: 'latest', images: ['data:image/jpeg;base64,latest'], historical_image_omission: true } },
     { event_sequence: 4, type: 'done', session_id: 'vision-assets' },
   ]);
   const first = replay.getMessages().find((message) => message.id === 'vision-assets-turn-1-user');
-  assert.match(JSON.stringify(first?.content), /historical images omitted: count=1/);
-  assert.doesNotMatch(JSON.stringify(first?.content), /base64/);
+  assert.ok(first);
+  assert.match(JSON.stringify(first.content), /historical images omitted: count=2/);
+  assert.doesNotMatch(JSON.stringify(first.content), /base64/);
+  assert.deepEqual(first.historicalImageSummaries, [{
+    count: 2,
+    sources: ['manual', 'desktop'],
+    relativeRange: { startSeconds: 0, endSeconds: 1.25 },
+    placeholder,
+    contentPartIndex: 1,
+  }]);
+  assert.equal(getVisibleVisionUserText(first), 'first');
 });
 
 test('Vision Answer Now error and replacement content project into the original bubble like Hub recovery', async () => {

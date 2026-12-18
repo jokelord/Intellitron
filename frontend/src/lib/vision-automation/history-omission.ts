@@ -179,9 +179,54 @@ export function formatHistoricalImagePlaceholder(
 }
 
 const HISTORICAL_IMAGE_PLACEHOLDER = /^\[historical images omitted: count=[1-9]\d*; sources=(?:none|(?:manual|desktop|camera_[1-9]\d*)(?:,(?:manual|desktop|camera_[1-9]\d*))*)?; relative_range=(?:unavailable|\d+\.\d{2}\.\.\d+\.\d{2}s)\]$/;
+const HISTORICAL_IMAGE_PLACEHOLDER_PARTS = /^\[historical images omitted: count=([1-9]\d*); sources=(none|(?:manual|desktop|camera_[1-9]\d*)(?:,(?:manual|desktop|camera_[1-9]\d*))*)?; relative_range=(unavailable|(\d+\.\d{2})\.\.(\d+\.\d{2})s)\]$/;
 
 export function isHistoricalImagePlaceholder(value: string): boolean {
   return HISTORICAL_IMAGE_PLACEHOLDER.test(value);
+}
+
+export function parseHistoricalImagePlaceholder(
+  placeholder: string,
+  contentPartIndex?: number,
+): HistoricalImageSummary | null {
+  const match = HISTORICAL_IMAGE_PLACEHOLDER_PARTS.exec(placeholder);
+  if (match === null) return null;
+  const count = Number(match[1]);
+  if (!Number.isSafeInteger(count) || count < 1) return null;
+  const rawSources = match[2];
+  const sources: HistoricalImageSourceAlias[] = !rawSources || rawSources === "none"
+    ? []
+    : normalizeSources(rawSources.split(",") as HistoricalImageSourceAlias[]);
+  const relativeRange = match[3] === "unavailable"
+    ? undefined
+    : Object.freeze({
+        startSeconds: Number(match[4]),
+        endSeconds: Number(match[5]),
+      });
+  if (
+    relativeRange !== undefined
+    && (
+      !Number.isFinite(relativeRange.startSeconds)
+      || !Number.isFinite(relativeRange.endSeconds)
+      || relativeRange.startSeconds < 0
+      || relativeRange.endSeconds < relativeRange.startSeconds
+    )
+  ) {
+    return null;
+  }
+  if (
+    contentPartIndex !== undefined
+    && (!Number.isInteger(contentPartIndex) || contentPartIndex < 0)
+  ) {
+    return null;
+  }
+  return Object.freeze({
+    count,
+    sources,
+    ...(relativeRange === undefined ? {} : { relativeRange }),
+    placeholder,
+    ...(contentPartIndex === undefined ? {} : { contentPartIndex }),
+  });
 }
 
 function isImagePart(part: ContentPart): boolean {

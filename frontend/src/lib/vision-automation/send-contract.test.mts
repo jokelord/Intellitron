@@ -133,6 +133,32 @@ test("parseRequestAcceptedEvent validates the bound request ID", () => {
     ),
     { type: "request_accepted", requestId: "request-123" },
   );
+  assert.deepEqual(
+    parseRequestAcceptedEvent(
+      {
+        type: "request_accepted",
+        request_id: "request-123",
+        vision_automation_cleanup_consumed: false,
+      },
+      "request-123",
+    ),
+    {
+      type: "request_accepted",
+      requestId: "request-123",
+      visionAutomationCleanupConsumed: false,
+    },
+  );
+  assert.throws(
+    () => parseRequestAcceptedEvent(
+      {
+        type: "request_accepted",
+        request_id: "request-123",
+        vision_automation_cleanup_consumed: "nope",
+      },
+      "request-123",
+    ),
+    /vision_automation_cleanup_consumed/,
+  );
   assert.equal(parseRequestAcceptedEvent({ type: "content", content: "x" }, "request-123"), null);
   assert.throws(
     () => parseRequestAcceptedEvent(

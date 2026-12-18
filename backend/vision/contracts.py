@@ -76,6 +76,7 @@ class AgentRequestAdmissionStage:
     tool_configuration_candidate: Any = None
     _session: Any = None
     _history_omission: Any = None
+    _cleanup_token_consumed: bool | None = None
     _enable_sticky_vision_automation_omission: bool = False
     _requires_prepare: bool = False
     _created_session: bool = False
@@ -84,13 +85,17 @@ class AgentRequestAdmissionStage:
     _rolled_back: bool = False
 
 
+_CANONICAL_JSON_ENCODER = json.JSONEncoder(
+    ensure_ascii=False,
+    sort_keys=True,
+    separators=(",", ":"),
+)
+
+
 def fingerprint_request_payload(payload: object) -> str:
     """Hash canonical transport data without retaining prompt or image bytes."""
 
-    canonical = json.dumps(
-        payload,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return hashlib.sha256(canonical).hexdigest()
+    digest = hashlib.sha256()
+    for chunk in _CANONICAL_JSON_ENCODER.iterencode(payload):
+        digest.update(chunk.encode("utf-8"))
+    return digest.hexdigest()

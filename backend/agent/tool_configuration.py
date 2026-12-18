@@ -226,6 +226,12 @@ class BusinessToolCatalog:
             raw.get("mcp_gateway_instructions", DEFAULT_MCP_GATEWAY_INSTRUCTIONS),
             "mcp_gateway_instructions",
         )
+        gateway_leaks = _business_tool_names_in_text(self.mcp_gateway_instructions)
+        if gateway_leaks:
+            raise AgentToolConfigurationError(
+                "invalid_tool_configuration",
+                f"mcp_gateway_instructions must not name business tools: {list(gateway_leaks)}",
+            )
         raw_defaults = (
             DEFAULT_PROFILE_TOOLS
             if default_profile_tools is None
@@ -282,6 +288,31 @@ class BusinessToolCatalog:
                 "invalid_tool_configuration",
                 f"business_tool_protocol must not name business tools: {list(protocol_leaks)}",
             )
+        for extra_field in ("native_tool_protocol_prompt", "legacy_business_tool_protocol"):
+            extra_text = raw.get(extra_field)
+            if isinstance(extra_text, str) and extra_text:
+                extra_leaks = _business_tool_names_in_text(extra_text)
+                if extra_leaks:
+                    raise AgentToolConfigurationError(
+                        "invalid_tool_configuration",
+                        f"{extra_field} must not name business tools: {list(extra_leaks)}",
+                    )
+        profile_instructions = raw.get("profile_instructions")
+        if profile_instructions is not None:
+            if not isinstance(profile_instructions, Mapping):
+                raise AgentToolConfigurationError(
+                    "invalid_tool_configuration",
+                    "profile_instructions must be a mapping",
+                )
+            for profile_name, text in profile_instructions.items():
+                if profile_name not in PROFILE_NAMES or not isinstance(text, str) or not text:
+                    continue
+                profile_leaks = _business_tool_names_in_text(text)
+                if profile_leaks:
+                    raise AgentToolConfigurationError(
+                        "invalid_tool_configuration",
+                        f"{profile_name}.instructions must not unconditionally name business tools: {list(profile_leaks)}",
+                    )
         modules_raw = raw.get("business_tool_modules", {})
         self.tool_modules: dict[str, dict[str, object]] = {}
         if modules_raw is not None and not isinstance(modules_raw, Mapping):
@@ -431,6 +462,11 @@ class BusinessToolCatalog:
         if not isinstance(names, Sequence) or isinstance(names, (str, bytes)):
             raise AgentToolConfigurationError("invalid_tool_configuration", "tool selection must be a list")
         values = list(names)
+        if any(not isinstance(name, str) or not name for name in values):
+            raise AgentToolConfigurationError(
+                "invalid_tool_configuration",
+                "tool selection must contain only non-empty business tool names",
+            )
         if len(values) != len(set(values)):
             raise AgentToolConfigurationError("invalid_tool_configuration", "duplicate tool names are not allowed")
         unknown = [name for name in values if name not in self.available_tool_names]
@@ -555,12 +591,28 @@ def build_business_tool_catalog(config, *, mcp_catalog=None, mcp_disclosure=None
     """Build the active catalog from the parsed application config."""
 
     prompts = getattr(config, "agent_prompts", None)
+    legacy_compat = getattr(prompts, "legacy_prompt_compatibility", None)
+    legacy_protocol = (
+        legacy_compat.get("business_tool_protocol", "")
+        if isinstance(legacy_compat, Mapping)
+        else ""
+    )
+    profile_instructions: dict[str, str] = {}
+    for profile_name in sorted(PROFILE_NAMES):
+        bundle = getattr(prompts, profile_name, None)
+        if isinstance(bundle, Mapping):
+            text = bundle.get("instructions")
+            if isinstance(text, str) and text:
+                profile_instructions[profile_name] = text
     return BusinessToolCatalog(
         prompt_config={
             "business_tool_protocol": getattr(prompts, "business_tool_protocol", ""),
             "business_tool_modules": getattr(prompts, "business_tool_modules", {}),
             "tool_prompt_combinations": getattr(prompts, "tool_prompt_combinations", []),
             "mcp_gateway_instructions": getattr(prompts, "mcp_gateway_instructions", DEFAULT_MCP_GATEWAY_INSTRUCTIONS),
+            "native_tool_protocol_prompt": getattr(prompts, "native_tool_protocol_prompt", ""),
+            "legacy_business_tool_protocol": legacy_protocol,
+            "profile_instructions": profile_instructions,
         },
         # The composite Wikipedia tool is selectable even when the legacy
         # web_tools switch is false.  That switch still controls the legacy

@@ -120,6 +120,7 @@ chmod +x ./dc
 如果你修改了 `settings.yml`，请执行：
 
 ```bash
+cd deploy/searxng
 ./dc down && ./dc up -d
 ```
 

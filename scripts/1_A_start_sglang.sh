@@ -85,6 +85,7 @@ print('\n'.join([
     sh('MODEL_PATH',                   os.path.expanduser(yget(m, 'model_path'))),
     sh('EXTERNAL_MODEL_PACKAGE',       yget(sg, 'external_model_package')),
     sh('FLASHINFER_PREFILL_UNIFORM_Q_LEN_COMPAT', yget(sg, 'flashinfer_prefill_uniform_q_len_compat')),
+    sh('HD256_2CTA_TMEM_SYNC_FIX',     yget(sg, 'hd256_2cta_tmem_sync_fix')),
     sh('SGLANG_HOST',                  yget(sg, 'host')),
     sh('SGLANG_PORT',                  yget(sg, 'port')),
     sh('ATTENTION_BACKEND',            yget(sg, 'attention_backend')),
@@ -136,6 +137,15 @@ print('\n'.join([
     sh('DTYPE',                        yget(sg, 'dtype')),
     sh('IMAGE_MAX_PIXELS',             yget(sg, 'image_max_pixels')),
     sh('IMAGE_MIN_PIXELS',             yget(sg, 'image_min_pixels')),
+    sh('WATCHDOG_TIMEOUT',             yget(sg, 'watchdog_timeout')),
+    sh('SOFT_WATCHDOG_TIMEOUT',        yget(sg, 'soft_watchdog_timeout')),
+    sh('CRASH_DUMP_FOLDER',            yget(sg, 'crash_dump_folder')),
+    sh('HANG_DIAGNOSTICS_ENABLED',     yget(sg, 'hang_diagnostics', 'enabled')),
+    sh('HANG_DIAGNOSTICS_SOFT_WATCHDOG_SKIP_INIT', yget(sg, 'hang_diagnostics', 'soft_watchdog_skip_init')),
+    sh('HANG_DIAGNOSTICS_CUDA_COREDUMP_ENABLED',   yget(sg, 'hang_diagnostics', 'cuda_coredump_enabled')),
+    sh('HANG_DIAGNOSTICS_CUDA_COREDUMP_WAIT_SECS', yget(sg, 'hang_diagnostics', 'cuda_coredump_wait_secs')),
+    sh('HANG_DIAGNOSTICS_CUDA_COREDUMP_GEN_FLAGS', yget(sg, 'hang_diagnostics', 'cuda_coredump_generation_flags')),
+    sh('HANG_DIAGNOSTICS_DIR',         yget(sg, 'hang_diagnostics', 'diagnostics_dir')),
 ]))
 PYEOF
 )"
@@ -174,6 +184,66 @@ if [ "$FLASHINFER_PREFILL_UNIFORM_Q_LEN_COMPAT" = "true" ]; then
   export LLM_DEPLOYMENT_FLASHINFER_PREFILL_UNIFORM_Q_LEN_COMPAT=1
 else
   unset LLM_DEPLOYMENT_FLASHINFER_PREFILL_UNIFORM_Q_LEN_COMPAT
+fi
+
+# 挂死/Watchdog 诊断与运行时内核补丁 hook：仅在当前 infer YAML 显式开启时注入，
+# 且先清除父进程残留变量，避免串扰其他模型或测试。
+unset LLM_DEPLOYMENT_SGLANG_HANG_DIAGNOSTICS
+unset LLM_DEPLOYMENT_SGLANG_SOFT_WATCHDOG_SKIP_INIT
+unset LLM_DEPLOYMENT_SGLANG_HD256_2CTA_TMEM_SYNC_FIX
+unset CUDA_ENABLE_USER_TRIGGERED_COREDUMP
+unset CUDA_COREDUMP_SHOW_PROGRESS
+unset CUDA_COREDUMP_GENERATION_FLAGS
+unset CUDA_COREDUMP_FILE
+unset CUDA_COREDUMP_PIPE
+unset SGLANG_CUDA_COREDUMP_BEFORE_CRASH_WAIT_SECS
+
+if [ -n "$WATCHDOG_TIMEOUT" ] && ! [[ "$WATCHDOG_TIMEOUT" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+  echo "❌ watchdog_timeout 必须是正数，当前值: $WATCHDOG_TIMEOUT"; exit 1
+fi
+if [ -n "$SOFT_WATCHDOG_TIMEOUT" ] && ! [[ "$SOFT_WATCHDOG_TIMEOUT" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+  echo "❌ soft_watchdog_timeout 必须是正数，当前值: $SOFT_WATCHDOG_TIMEOUT"; exit 1
+fi
+if [ -n "$HANG_DIAGNOSTICS_CUDA_COREDUMP_WAIT_SECS" ] && ! [[ "$HANG_DIAGNOSTICS_CUDA_COREDUMP_WAIT_SECS" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+  echo "❌ hang_diagnostics.cuda_coredump_wait_secs 必须是非负数，当前值: $HANG_DIAGNOSTICS_CUDA_COREDUMP_WAIT_SECS"; exit 1
+fi
+
+NEED_SGLANG_SITE_HOOK=false
+if [ "$HD256_2CTA_TMEM_SYNC_FIX" = "true" ]; then
+  export LLM_DEPLOYMENT_SGLANG_HD256_2CTA_TMEM_SYNC_FIX=1
+  NEED_SGLANG_SITE_HOOK=true
+fi
+
+HANG_DIAG_RESOLVED_DIR=""
+if [ "$HANG_DIAGNOSTICS_ENABLED" = "true" ]; then
+  export LLM_DEPLOYMENT_SGLANG_HANG_DIAGNOSTICS=1
+  NEED_SGLANG_SITE_HOOK=true
+  if [ "$HANG_DIAGNOSTICS_SOFT_WATCHDOG_SKIP_INIT" = "false" ]; then
+    export LLM_DEPLOYMENT_SGLANG_SOFT_WATCHDOG_SKIP_INIT=0
+  else
+    export LLM_DEPLOYMENT_SGLANG_SOFT_WATCHDOG_SKIP_INIT=1
+  fi
+  if [ "$HANG_DIAGNOSTICS_CUDA_COREDUMP_ENABLED" = "true" ]; then
+    HANG_DIAG_RESOLVED_DIR="$(resolve_project_path "${HANG_DIAGNOSTICS_DIR:-logs/sglang_diagnostics}" "$PROJECT_ROOT")"
+    mkdir -p "$HANG_DIAG_RESOLVED_DIR"
+    export CUDA_ENABLE_USER_TRIGGERED_COREDUMP=1
+    export CUDA_COREDUMP_SHOW_PROGRESS=1
+    export CUDA_COREDUMP_GENERATION_FLAGS="${HANG_DIAGNOSTICS_CUDA_COREDUMP_GEN_FLAGS:-skip_nonrelocated_elf_images,skip_global_memory,skip_shared_memory,skip_local_memory}"
+    export CUDA_COREDUMP_FILE="$HANG_DIAG_RESOLVED_DIR/core.cuda.%h.%p.%t.nvcudmp"
+    export CUDA_COREDUMP_PIPE="$HANG_DIAG_RESOLVED_DIR/corepipe.cuda.%h.%p"
+    if [ -n "$HANG_DIAGNOSTICS_CUDA_COREDUMP_WAIT_SECS" ]; then
+      export SGLANG_CUDA_COREDUMP_BEFORE_CRASH_WAIT_SECS="$HANG_DIAGNOSTICS_CUDA_COREDUMP_WAIT_SECS"
+    fi
+  fi
+fi
+
+if [ "$NEED_SGLANG_SITE_HOOK" = "true" ]; then
+  DIAG_HOOK_DIR="$PROJECT_ROOT/patch/sglang_diag_hook"
+  if [ -d "$DIAG_HOOK_DIR" ]; then
+    export PYTHONPATH="$DIAG_HOOK_DIR${PYTHONPATH:+:$PYTHONPATH}"
+  else
+    echo "⚠️  SGLang sitecustomize hook 目录不存在: $DIAG_HOOK_DIR（跳过注入）"
+  fi
 fi
 
 # 设置 Triton PTXAS 路径（普通 ptxas + Blackwell 专用 ptxas-blackwell）
@@ -241,6 +311,20 @@ echo "   CUDA:       ${CUDA_CACHE_PATH:-$SGLANG_CACHE_DIR/nv}"
 echo "   DeepGEMM:   ${SGLANG_DG_CACHE_DIR:-$SGLANG_CACHE_DIR/deep_gemm}"
 echo "   MAX_JOBS:   ${MAX_JOBS:-library default}"
 echo "   Triton thr: ${TRITON_NUM_COMPILE_THREADS:-library default} compile thread(s)"
+if [ "$HANG_DIAGNOSTICS_ENABLED" = "true" ] || [ -n "$WATCHDOG_TIMEOUT" ] || [ -n "$SOFT_WATCHDOG_TIMEOUT" ]; then
+  echo "🩺 挂死诊断 (Hang Diagnostics):"
+  echo "   watchdog:   hard=${WATCHDOG_TIMEOUT:-default(300)}s, soft=${SOFT_WATCHDOG_TIMEOUT:-disabled}s (skip_init=${LLM_DEPLOYMENT_SGLANG_SOFT_WATCHDOG_SKIP_INIT:-0})"
+  echo "   stack hook: enabled=${LLM_DEPLOYMENT_SGLANG_HANG_DIAGNOSTICS:-0} (prctl ptrace + faulthandler + py-spy --native)"
+  if [ "${CUDA_ENABLE_USER_TRIGGERED_COREDUMP:-0}" = "1" ]; then
+    echo "   GPU dump:   enabled -> $HANG_DIAG_RESOLVED_DIR (wait=${SGLANG_CUDA_COREDUMP_BEFORE_CRASH_WAIT_SECS:-default(60)}s)"
+  else
+    echo "   GPU dump:   disabled"
+  fi
+fi
+if [ "${LLM_DEPLOYMENT_SGLANG_HD256_2CTA_TMEM_SYNC_FIX:-0}" = "1" ]; then
+  echo "🩹 内核修复补丁 (Runtime Kernel Patches):"
+  echo "   hd256 2CTA: TMEM cluster-sync fix enabled (moves tmem.allocate after pipeline_init_wait)"
+fi
 echo ""
 
 
@@ -304,6 +388,13 @@ esac
 [ "$SKIP_SERVER_WARMUP" = "true" ] && ARGS+=(--skip-server-warmup)
 # --dtype：设置计算数据类型，float16 可使 visual encoder prefill 更快（相比默认 bfloat16 降低 TTFT 20-40%）
 [ -n "$DTYPE" ] && ARGS+=(--dtype "$DTYPE")
+[ -n "$WATCHDOG_TIMEOUT" ] && ARGS+=(--watchdog-timeout "$WATCHDOG_TIMEOUT")
+[ -n "$SOFT_WATCHDOG_TIMEOUT" ] && ARGS+=(--soft-watchdog-timeout "$SOFT_WATCHDOG_TIMEOUT")
+if [ -n "$CRASH_DUMP_FOLDER" ]; then
+  CRASH_DUMP_FOLDER="$(resolve_project_path "$CRASH_DUMP_FOLDER" "$PROJECT_ROOT")"
+  mkdir -p "$CRASH_DUMP_FOLDER"
+  ARGS+=(--crash-dump-folder "$CRASH_DUMP_FOLDER")
+fi
 # --image-max-pixels / --image-min-pixels：当前版本 SGLang 不支持，已禁用
 
 

@@ -18,6 +18,7 @@ from typing import Any, Callable, Optional
 from backend.agent.session_hub import AgentSessionHub
 from backend.turn_context import ReceiptClock, render_turn_context
 from backend.vision.contracts import fingerprint_request_payload
+from backend.vision.history_omission import format_historical_image_placeholder_for_text
 from backend.session_hub_runtime import (
     SessionHubEntry,
     SessionHubRuntime,
@@ -642,9 +643,12 @@ class ChatSessionRecord:
         resolved_event["images"] = images
         if missing > 0:
             resolved_event["historical_image_omission"] = True
+            user_text = resolved_event.get("user_content")
             resolved_event["historical_image_placeholder"] = (
-                f"[historical images omitted: count={missing}; "
-                "sources=none; relative_range=unavailable]"
+                format_historical_image_placeholder_for_text(
+                    user_text if isinstance(user_text, str) else "",
+                    missing,
+                )
             )
         resolved["event"] = resolved_event
         return resolved

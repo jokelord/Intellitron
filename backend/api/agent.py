@@ -36,6 +36,7 @@ from ..vision.contracts import (
     fingerprint_request_payload,
     validate_automation_lifecycle_id,
 )
+from ..vision.history_omission import format_historical_image_placeholder_for_text
 from ..vision.validation import (
     VisionRequestValidationError,
     validate_agent_final_image_count,
@@ -294,18 +295,23 @@ class AgentAnswerNowStreamRequest(BaseModel):
         return _validate_session_id_value(value)
 
 
-def _reserve_agent_lifecycle(raw_request: Request, request, request_id: str):
+def _fingerprint_agent_request(request) -> str:
+    return fingerprint_request_payload(
+        request.model_dump(mode="json", exclude={"request_id"})
+    )
+
+
+async def _reserve_agent_lifecycle(raw_request: Request, request, request_id: str):
     registry = getattr(raw_request.app.state, "request_lifecycle_registry", None)
     if registry is None:
         return None, None, None
+    payload_fingerprint = await asyncio.to_thread(_fingerprint_agent_request, request)
     try:
         reservation = registry.reserve(
             request_id=request_id,
             request_kind="agent",
             context_identity=request.session_id,
-            payload_fingerprint=fingerprint_request_payload(
-                request.model_dump(mode="json", exclude={"request_id"})
-            ),
+            payload_fingerprint=payload_fingerprint,
         )
     except RequestLifecycleValidationError as exc:
         raise HTTPException(
@@ -628,8 +634,10 @@ def _turn_started_payload(
             **(
                 {
                     "historical_image_placeholder": (
-                        "[historical images omitted: count="
-                        f"{len(images or ())}; sources=none; relative_range=unavailable]"
+                        format_historical_image_placeholder_for_text(
+                            message,
+                            len(images or ()),
+                        )
                     )
                 }
                 if images
@@ -784,6 +792,9 @@ async def _run_agent_session_producer(
             acceptance_metadata["tool_configuration"] = snapshot.public_metadata(
                 locked=True
             )
+        cleanup_consumed = getattr(admission_stage, "_cleanup_token_consumed", None)
+        if isinstance(cleanup_consumed, bool):
+            acceptance_metadata["vision_automation_cleanup_consumed"] = cleanup_consumed
         try:
             _publish_turn_started_payload(
                 session,
@@ -1087,6 +1098,9 @@ async def _run_answer_now_session_producer(
             acceptance_metadata["tool_configuration"] = snapshot.public_metadata(
                 locked=True
             )
+        cleanup_consumed = getattr(admission_stage, "_cleanup_token_consumed", None)
+        if isinstance(cleanup_consumed, bool):
+            acceptance_metadata["vision_automation_cleanup_consumed"] = cleanup_consumed
         publisher.accept(
             {
                 "type": "timeline_event",
@@ -1355,7 +1369,8 @@ async def agent_chat(request: AgentChatRequest, raw_request: Request):
         )
 
     try:
-        inbound_validation = validate_agent_vision_request(
+        inbound_validation = await asyncio.to_thread(
+            validate_agent_vision_request,
             images,
             get_config(),
             metadata=request.vision_automation,
@@ -1363,7 +1378,7 @@ async def agent_chat(request: AgentChatRequest, raw_request: Request):
     except VisionRequestValidationError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     request_id = request.request_id or create_request_id()
-    registry, lifecycle_token, duplicate_response = _reserve_agent_lifecycle(
+    registry, lifecycle_token, duplicate_response = await _reserve_agent_lifecycle(
         raw_request, request, request_id
     )
     if duplicate_response is not None:
@@ -1425,6 +1440,12 @@ async def agent_chat(request: AgentChatRequest, raw_request: Request):
     if admission_stage is None:
         try:
             initial_session = agent_runner.get_or_create_session(session_id, mode)
+        except AgentToolConfigurationError as exc:
+            registry.abandon(lifecycle_token)
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail={"code": exc.code, "message": exc.message, "session_id": session_id},
+            ) from exc
         except RuntimeError as exc:
             registry.abandon(lifecycle_token)
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -1733,8 +1754,10 @@ async def abort_child_agent(request: ChildAgentAbortRequest, raw_request: Reques
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Child agent run not found") from exc
-    except (SessionBusyError, AgentToolConfigurationError) as exc:
+    except SessionBusyError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except AgentToolConfigurationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
 
 @router.delete("/session/{session_id}")

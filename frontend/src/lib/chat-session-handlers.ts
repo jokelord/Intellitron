@@ -9,6 +9,7 @@ import { projectTimelineEvent, type TimelineEvent } from './timeline-projection.
 import { applyRetrievedLocalMemories } from './retrieved-local-memory.ts';
 import { isChatHistoryStartRef } from './local-memory.ts';
 import { applyCompactProjection } from './compact-projection.ts';
+import { parseHistoricalImagePlaceholder } from './vision-automation/history-omission.ts';
 
 export interface ChatSessionHandlersOptions {
   initialMessages?: Message[];
@@ -137,6 +138,9 @@ export function createChatSessionHandlers(
     const historicalImagePlaceholder = typeof event.historical_image_placeholder === 'string'
       ? event.historical_image_placeholder
       : undefined;
+    const historicalImageSummary = historicalImagePlaceholder === undefined
+      ? null
+      : parseHistoricalImagePlaceholder(historicalImagePlaceholder, images.length + 1);
     const retired = messages.map((message) => (
       message.role === 'assistant' && message.isStreaming
         ? { ...message, isStreaming: false }
@@ -153,6 +157,7 @@ export function createChatSessionHandlers(
         role: 'user',
         content: userContent(text, images, historicalImagePlaceholder),
         images: images.length > 0 ? images : undefined,
+        ...(historicalImageSummary === null ? {} : { historicalImageSummaries: [historicalImageSummary] }),
         timestamp: now(),
       }];
     }

@@ -52,6 +52,8 @@ interface ImageUploaderProps {
   showActionButtons?: boolean;
   visionAutomationEnabled?: boolean;
   automationArmed?: boolean;
+  automationExpanded?: boolean;
+  onAutomationExpandedChange?: (expanded: boolean) => void;
   automationPanel?: React.ReactNode;
   messageTemplateMenu?: React.ReactNode;
 }
@@ -93,6 +95,8 @@ export default function ImageUploader({
   showActionButtons = true,
   visionAutomationEnabled = false,
   automationArmed = false,
+  automationExpanded,
+  onAutomationExpandedChange,
   automationPanel,
   messageTemplateMenu,
 }: ImageUploaderProps) {
@@ -110,7 +114,13 @@ export default function ImageUploader({
   const [error, setError] = useState<UploadError | null>(null);
   const [showCamera, setShowCamera] = useState(false);
   const [showCycle, setShowCycle] = useState(false);
-  const [showAutomation, setShowAutomation] = useState(false);
+  const [internalShowAutomation, setInternalShowAutomation] = useState(false);
+  const showAutomation = automationExpanded !== undefined ? automationExpanded : internalShowAutomation;
+  const setShowAutomation = useCallback((value: boolean | ((previous: boolean) => boolean)) => {
+    const next = typeof value === 'function' ? value(showAutomation) : value;
+    onAutomationExpandedChange?.(next);
+    if (automationExpanded === undefined) setInternalShowAutomation(next);
+  }, [automationExpanded, onAutomationExpandedChange, showAutomation]);
   const [showUploadHint, setShowUploadHint] = useState(false);
   const lastNotifiedInternalImages = useRef(internalImages);
 
@@ -153,6 +163,12 @@ export default function ImageUploader({
     setShowCamera(false);
     setError(null);
   }, [draftRevision]);
+
+  useEffect(() => {
+    if (images.length === 0 && fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
+  }, [images.length]);
 
   /**
    * 验证文件

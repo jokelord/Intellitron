@@ -302,3 +302,70 @@ def test_body_limit_does_not_apply_to_unrelated_routes():
 
     response = TestClient(app).post("/other", content=b"x" * 11)
     assert response.status_code == 200
+
+
+def test_fingerprint_request_payload_streaming_matches_json_dumps():
+    import hashlib
+    import json
+    from backend.vision.contracts import fingerprint_request_payload
+
+    payload = {
+        "z_unicode": "视觉自动化 🔬 café",
+        "a_list": [True, False, None, 0, -42, 3.14159, {"nested": "data:image/jpeg;base64," + "A" * 8192}],
+        "m_empty": {},
+    }
+    expected = hashlib.sha256(
+        json.dumps(
+            payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    assert fingerprint_request_payload(payload) == expected
+
+
+def test_post_abort_cleanup_with_manual_images_validates_for_chat_and_agent():
+    cfg = _config()
+    image = _data_url(image_format="JPEG")
+    cleanup_meta = VisionAutomationTransportMetadata(
+        history_image_policy="aggregate_prior_image_blocks",
+        manual_image_count=2,
+        source_count=0,
+        retained_tick_count=0,
+        binding=VisionAutomationBinding(
+            page_generation=1,
+            mode="chat",
+            top_level_context_id="chat-session-1",
+            automation_task_id="task_01J0123456789ABCDEFGH",
+            capture_cycle_id="cycle_01J0123456789ABCDEFG",
+            cleanup_token="cleanup_01J0123456789ABCDEF",
+        ),
+    )
+    chat_result = validate_chat_vision_request(
+        _chat_messages([image, image]),
+        cfg,
+        metadata=cleanup_meta,
+    )
+    assert chat_result.image_count == 2
+
+    agent_meta = VisionAutomationTransportMetadata(
+        history_image_policy="aggregate_prior_image_blocks",
+        manual_image_count=2,
+        source_count=0,
+        retained_tick_count=0,
+        binding=VisionAutomationBinding(
+            page_generation=1,
+            mode="agent",
+            top_level_context_id="agent-session-1",
+            automation_task_id="task_01J0123456789ABCDEFGH",
+            capture_cycle_id="cycle_01J0123456789ABCDEFG",
+            cleanup_token="cleanup_01J0123456789ABCDEF",
+        ),
+    )
+    agent_result = validate_agent_vision_request(
+        [image, image],
+        cfg,
+        metadata=agent_meta,
+    )
+    assert agent_result.image_count == 2

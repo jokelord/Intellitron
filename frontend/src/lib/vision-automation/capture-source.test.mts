@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { captureBrowserFrame, createLeasedCaptureSource, raceWithAbort } from "./capture-source.ts";
-import type { MediaStreamLease } from "./media-source-registry.ts";
+import {
+  acquireDisplayCaptureSource,
+  captureBrowserFrame,
+  createLeasedCaptureSource,
+  raceWithAbort,
+} from "./capture-source.ts";
+import { MediaSourceRegistry, type MediaStreamLease } from "./media-source-registry.ts";
 import type { ImageResource, SourceDescriptor } from "./types.ts";
 
 const descriptor: SourceDescriptor = {
@@ -343,6 +348,155 @@ test("a static display capture uses the frame available after playback starts", 
     ]);
     assert.equal(await result.uploadBlob?.text(), "first-presented-static-frame");
     result.dispose();
+  } finally {
+    globalThis.document = originalDocument;
+  }
+});
+
+test("leased browser capture reuses one persistent video element across ticks and disposes it on source.dispose", async () => {
+  const originalDocument = globalThis.document;
+  let videoElementsCreated = 0;
+  let playCalls = 0;
+  let pauseCalls = 0;
+  const video = {
+    videoWidth: 640,
+    videoHeight: 480,
+    currentFrame: "tick-0",
+    muted: false,
+    playsInline: false,
+    paused: true,
+    srcObject: null as MediaStream | null,
+    async play() {
+      playCalls += 1;
+      this.paused = false;
+    },
+    pause() {
+      pauseCalls += 1;
+      this.paused = true;
+    },
+  };
+  globalThis.document = {
+    createElement(tag: string) {
+      if (tag === "video") {
+        videoElementsCreated += 1;
+        return video;
+      }
+      let painted = "";
+      return {
+        width: 0,
+        height: 0,
+        get currentFrame() { return painted; },
+        getContext: () => ({ drawImage: (source: { currentFrame: string }) => { painted = source.currentFrame; } }),
+        toBlob: (callback: (blob: Blob) => void) => callback(new Blob([painted], { type: "image/jpeg" })),
+      };
+    },
+  } as unknown as Document;
+  const track = {
+    readyState: "live",
+    stop() { this.readyState = "ended"; },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const stream = {
+    getTracks: () => [track],
+    getVideoTracks: () => [track],
+  } as unknown as MediaStream;
+  const registry = new MediaSourceRegistry();
+  try {
+    const source = await acquireDisplayCaptureSource({
+      ownerId: "owner-reuse",
+      descriptor: { ...descriptor, kind: "display", stableAlias: "desktop" },
+      requestDisplay: async () => stream,
+      frame: { maxDimensionPx: 640, thumbnailSizePx: 48, jpegQuality: 80 },
+      registry,
+    });
+    const frame0 = await source.capture(new AbortController().signal);
+    assert.equal(await frame0.resource.uploadBlob?.text(), "tick-0");
+    frame0.resource.dispose();
+
+    video.currentFrame = "tick-1";
+    const frame1 = await source.capture(new AbortController().signal);
+    assert.equal(await frame1.resource.uploadBlob?.text(), "tick-1");
+    frame1.resource.dispose();
+
+    assert.equal(videoElementsCreated, 1);
+    assert.equal(playCalls, 1);
+    assert.equal(pauseCalls, 0);
+
+    source.dispose();
+    assert.equal(pauseCalls, 1);
+    assert.equal(video.srcObject, null);
+  } finally {
+    globalThis.document = originalDocument;
+  }
+});
+
+test("browser capture rejects promptly on video error, track ended, and zero dimensions", async () => {
+  const originalDocument = globalThis.document;
+  try {
+    // 1. Video error rejects without waiting for abort/timeout and removes listeners.
+    const videoListeners = new Map<string, Set<() => void>>();
+    const trackListeners = new Set<() => void>();
+    const errorVideo = {
+      videoWidth: 0,
+      videoHeight: 0,
+      muted: false,
+      playsInline: false,
+      srcObject: null as MediaStream | null,
+      play: async () => undefined,
+      pause: () => undefined,
+      addEventListener(type: string, fn: () => void) {
+        if (!videoListeners.has(type)) videoListeners.set(type, new Set());
+        videoListeners.get(type)!.add(fn);
+      },
+      removeEventListener(type: string, fn: () => void) {
+        videoListeners.get(type)?.delete(fn);
+      },
+    };
+    const liveTrack = {
+      readyState: "live",
+      addEventListener(type: string, fn: () => void) { if (type === "ended") trackListeners.add(fn); },
+      removeEventListener(type: string, fn: () => void) { if (type === "ended") trackListeners.delete(fn); },
+    };
+    globalThis.document = {
+      createElement(tag: string) {
+        if (tag === "video") return errorVideo;
+        throw new Error(`Unexpected element ${tag}`);
+      },
+    } as unknown as Document;
+
+    const errorCapture = captureBrowserFrame({
+      stream: { getTracks: () => [liveTrack], getVideoTracks: () => [liveTrack] } as unknown as MediaStream,
+      descriptor,
+      signal: new AbortController().signal,
+    }, { maxDimensionPx: 640, thumbnailSizePx: 48, jpegQuality: 80 });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    Array.from(videoListeners.get("error") ?? []).forEach((fn) => fn());
+    await assert.rejects(errorCapture, /Video element failed/);
+    assert.equal(videoListeners.get("loadeddata")?.size ?? 0, 0);
+    assert.equal(trackListeners.size, 0);
+
+    // 2. Track ended rejects immediately and removes listeners.
+    const endedCapture = captureBrowserFrame({
+      stream: { getTracks: () => [liveTrack], getVideoTracks: () => [liveTrack] } as unknown as MediaStream,
+      descriptor,
+      signal: new AbortController().signal,
+    }, { maxDimensionPx: 640, thumbnailSizePx: 48, jpegQuality: 80 });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    Array.from(trackListeners).forEach((fn) => fn());
+    await assert.rejects(endedCapture, /track ended/i);
+    assert.equal(videoListeners.get("loadeddata")?.size ?? 0, 0);
+    assert.equal(trackListeners.size, 0);
+
+    // 3. Zero dimensions after loadeddata throws instead of emitting a 1x1 black JPEG.
+    const zeroCapture = captureBrowserFrame({
+      stream: { getTracks: () => [liveTrack], getVideoTracks: () => [liveTrack] } as unknown as MediaStream,
+      descriptor,
+      signal: new AbortController().signal,
+    }, { maxDimensionPx: 640, thumbnailSizePx: 48, jpegQuality: 80 });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    Array.from(videoListeners.get("loadeddata") ?? []).forEach((fn) => fn());
+    await assert.rejects(zeroCapture, /zero dimensions/i);
   } finally {
     globalThis.document = originalDocument;
   }

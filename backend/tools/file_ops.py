@@ -28,7 +28,7 @@ from backend.security.capabilities import (
 )
 from backend.security.path_policy import PathPolicy, PathPolicyError, ResolvedPath
 
-from .editblock_utils import find_similar_lines, replace_most_similar_chunk
+from .editblock_utils import apply_edit_block, find_similar_lines
 from .read_file.service import ReadFileService
 from .read_file.text_reader import (
     _decode_bytes,
@@ -336,12 +336,12 @@ def edit_file(file_path: str, search_text: str, replace_text: str) -> str:
     无需为寻找追加锚点先读取文件。不会自动补换行，所需换行或空行须放入 replace_text。
     search_text 是必填字符串，不可省略或传 null。
 
-    【替换/中间插入】search_text 提供现有原文中足够精确、唯一的一整行或多行，按需读取确认；replace_text 提供替换内容。
-    匹配依次尝试精确、空白归一化、省略号、模糊匹配；失败时可尝试还原字面转义序列（如 \\n）后再匹配。
+    【替换/中间插入】search_text 提供现有原文中准确且唯一的整行、多行或行内原文片段（超长单行无需复制整行，只需足够唯一的局部原文），按需读取确认；replace_text 提供对应替换内容。
+    匹配依次尝试整行精确/空白归一化、省略号、唯一精确子串、模糊匹配；命中多处时会拒绝修改并提示补充上下文；未找到时可尝试还原字面转义序列（如 \\n）后再匹配。
 
     Args:
         file_path: 已存在的目标文件路径
-        search_text: 必填字符串；末尾追加必须为空字符串，不含旧文本；替换/中间插入则为准确且唯一的原文片段。
+        search_text: 必填字符串；末尾追加必须为空字符串，不含旧文本；替换/中间插入则为准确且唯一的整行、多行或行内原文片段。
         replace_text: 追加时只含新增内容及所需换行，不复制旧文本；替换时为新的文本片段。
 
     Returns:
@@ -392,26 +392,52 @@ def edit_file(file_path: str, search_text: str, replace_text: str) -> str:
         )
         match_source = content.replace("\r\n", "\n") if pure_crlf else content
 
-        new_content = replace_most_similar_chunk(match_source, search_text, replace_text)
+        result = apply_edit_block(match_source, search_text, replace_text)
 
-        # 回退：如果原始文本含有字面转义序列且匹配失败，尝试还原后重新匹配
-        if new_content is None and _has_literal_escapes(search_text):
+        # 回退：仅在未找到匹配且原始文本含有字面转义序列时，尝试还原后重新匹配
+        norm_search: str | None = None
+        if (
+            result.content is None
+            and result.error_kind == "not_found"
+            and _has_literal_escapes(search_text)
+        ):
             norm_search = _normalize_escape_sequences(search_text)
             norm_replace = _normalize_escape_sequences(replace_text)
             if pure_crlf:
                 norm_search = norm_search.replace("\r\n", "\n")
                 norm_replace = norm_replace.replace("\r\n", "\n")
-            new_content = replace_most_similar_chunk(match_source, norm_search, norm_replace)
+            result = apply_edit_block(match_source, norm_search, norm_replace)
 
-        if new_content is None:
+        if result.content is None:
+            if result.error_kind == "ambiguous":
+                error_msg = (
+                    f"编辑失败: 在 {file_path} 中找到 {result.match_count} 处匹配的 SEARCH 块，"
+                    "无法确定要修改哪一处。请补充更多前后文使匹配唯一。"
+                )
+                if result.previews:
+                    preview_lines = [
+                        f"- 第 {preview.line} 行: {preview.snippet}"
+                        for preview in result.previews
+                    ]
+                    if result.match_count > len(result.previews):
+                        preview_lines.append(
+                            f"- ...（其余 {result.match_count - len(result.previews)} 处已省略）"
+                        )
+                    error_msg += "\n\n匹配位置预览:\n" + "\n".join(preview_lines)
+                return error_msg
+
             # 匹配失败，尝试给出最相似的片段帮助 LLM 修正
             similar = find_similar_lines(search_text, match_source)
+            if not similar and norm_search is not None:
+                similar = find_similar_lines(norm_search, match_source)
             error_msg = f"编辑失败: 在 {file_path} 中未找到匹配的 SEARCH 块。"
             if similar:
                 error_msg += f"\n\n最相似的代码片段:\n```\n{similar}\n```\n\n请根据上述实际内容修正你的 SEARCH 块后重试。"
             else:
                 error_msg += "\n文件中没有找到相似内容，请检查文件路径和搜索文本是否正确。"
             return error_msg
+
+        new_content = result.content
 
         if pure_crlf:
             new_content = new_content.replace("\r\n", "\n").replace("\n", "\r\n")

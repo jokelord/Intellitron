@@ -442,3 +442,147 @@ def test_agent_tool_configuration_validation_error_has_stable_http_contract():
     response = asyncio.run(request_validation_handler(request, error))
     assert response.status_code == 422
     assert json.loads(response.body)["detail"]["code"] == "invalid_tool_configuration"
+
+
+@pytest.mark.parametrize("protocol", ["qwen35-native", "legacy_text"])
+def test_manager_agent_web_delegation_guidance_never_leaks_unselected_tools(protocol):
+    from copy import deepcopy
+
+    config = deepcopy(get_config())
+    config.inference.tool_protocol = protocol
+    runner = AgentRunner(MagicMock(), config)
+
+    cases = [
+        ([], set()),
+        (list(config.agent.default_profile_tools["manager_agent"]), {"web_fetch", "search_and_fetch"}),
+        (["web_search"], {"web_search"}),
+        (["web_search", "web_fetch", "search_and_fetch"], {"web_search", "web_fetch", "search_and_fetch"}),
+    ]
+    web_tools = ("web_search", "web_fetch", "search_and_fetch")
+    for selected, expected_present in cases:
+        snapshot = runner.tool_catalog.resolve_candidate(
+            AgentToolConfigurationRequest(
+                schema_version=2,
+                catalog_revision=runner.tool_catalog.catalog_revision,
+                manager_agent_tools=selected,
+                basic_agent_tools=[],
+                manager_agent_mcp_servers=[],
+                basic_agent_mcp_servers=[],
+            )
+        )
+        prompt = runner._build_profile_agent(
+            "manager_agent", tool_snapshot=snapshot
+        ).initialize_system_prompt()
+        assert "sub-agent" in prompt
+        for tool_name in web_tools:
+            found = (
+                re.search(
+                    rf"(?<![A-Za-z0-9_]){re.escape(tool_name)}(?![A-Za-z0-9_])",
+                    prompt,
+                )
+                is not None
+            )
+            assert found is (tool_name in expected_present), (protocol, selected, tool_name)
+
+
+def test_catalog_rejects_business_tool_leaks_in_instructions_and_shared_prompts():
+    from copy import deepcopy
+    from backend.agent.tool_configuration import build_business_tool_catalog
+
+    config = get_config()
+    base = {
+        "business_tool_protocol": config.agent_prompts.business_tool_protocol,
+        "business_tool_modules": config.agent_prompts.business_tool_modules,
+        "tool_prompt_combinations": config.agent_prompts.tool_prompt_combinations,
+    }
+
+    gateway_cfg = dict(base, mcp_gateway_instructions="Call web_search via gateway.")
+    with pytest.raises(AgentToolConfigurationError, match="mcp_gateway_instructions"):
+        BusinessToolCatalog(prompt_config=gateway_cfg)
+
+    native_cfg = dict(base, native_tool_protocol_prompt="Always call read_file first.")
+    with pytest.raises(AgentToolConfigurationError, match="native_tool_protocol_prompt"):
+        BusinessToolCatalog(prompt_config=native_cfg)
+
+    legacy_cfg = dict(base, legacy_business_tool_protocol="Always call web_fetch first.")
+    with pytest.raises(AgentToolConfigurationError, match="legacy_business_tool_protocol"):
+        BusinessToolCatalog(prompt_config=legacy_cfg)
+
+    bad_config = deepcopy(config)
+    bad_config.agent_prompts.manager_agent["instructions"] += "\n请优先派 sub-agent 调用 web_search。"
+    with pytest.raises(AgentToolConfigurationError, match="manager_agent.instructions"):
+        build_business_tool_catalog(bad_config)
+
+    catalog = _catalog()
+    with pytest.raises(AgentToolConfigurationError) as caught:
+        catalog._normalize([["read_file"]])  # type: ignore[list-item]
+    assert caught.value.code == "invalid_tool_configuration"
+
+
+def test_agent_runner_init_fails_fast_on_leaked_tool_in_profile_system_prompt():
+    from copy import deepcopy
+
+    ungated_config = deepcopy(get_config())
+    ungated_config.agent_prompts.manager_agent["prompt_templates"]["system_prompt"] += (
+        "\nDo not call web_search directly."
+    )
+    with pytest.raises(AgentToolConfigurationError) as caught:
+        AgentRunner(MagicMock(), ungated_config)
+    assert caught.value.code == "tool_prompt_render_failed"
+    assert "web_search" in caught.value.message
+
+    misgated_config = deepcopy(get_config())
+    misgated_config.agent_prompts.basic_agent["prompt_templates"]["system_prompt"] += (
+        "\n{% if 'read_file' in selected_business_tools %}Also use web_search.{% endif %}"
+    )
+    with pytest.raises(AgentToolConfigurationError) as caught:
+        AgentRunner(MagicMock(), misgated_config)
+    assert caught.value.code == "tool_prompt_render_failed"
+    assert "web_search" in caught.value.message
+
+
+def test_initialize_system_prompt_validates_appended_mcp_gateway_instructions():
+    from copy import deepcopy
+
+    config = deepcopy(get_config())
+    config.inference.tool_protocol = "qwen35-native"
+    runner = AgentRunner(MagicMock(), config)
+    snapshot = runner.tool_catalog.resolve_candidate(
+        AgentToolConfigurationRequest(
+            schema_version=2,
+            catalog_revision=runner.tool_catalog.catalog_revision,
+            manager_agent_tools=["read_file"],
+            basic_agent_tools=[],
+            manager_agent_mcp_servers=[],
+            basic_agent_mcp_servers=[],
+        )
+    )
+    agent = runner._build_profile_agent("manager_agent", tool_snapshot=snapshot)
+
+    agent._mcp_gateway_instructions = "Use web_search before calling MCP."
+    with pytest.raises(AgentToolConfigurationError, match="web_search"):
+        agent.initialize_system_prompt()
+
+    agent._mcp_gateway_instructions = "Invoke via <<TOOL_CALL>> blocks."
+    with pytest.raises(AgentToolConfigurationError, match="legacy"):
+        agent.initialize_system_prompt()
+
+
+def test_abort_child_endpoint_preserves_tool_configuration_error_status_code():
+    from unittest.mock import AsyncMock
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from backend.api.agent import router as agent_router
+
+    app = FastAPI()
+    app.include_router(agent_router)
+    mock_runner = MagicMock()
+    mock_runner.abort_child_agent_run = AsyncMock(
+        side_effect=AgentToolConfigurationError("tool_prompt_render_failed", "render failed")
+    )
+    app.state.agent_runner = mock_runner
+    client = TestClient(app)
+
+    response = client.post("/v1/agent/child/abort", json={"child_run_id": "child-run-1"})
+    assert response.status_code == 500
+    assert "render failed" in response.json()["detail"]

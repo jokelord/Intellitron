@@ -3,7 +3,10 @@ import { useEffect, useRef, useState } from "react";
 
 import type { KnownRequestRejection } from "../api.ts";
 import type { Message } from "../message-types.ts";
-import { TickBundleSampler, type FrozenBundleBatch } from "./bundle-sampler.ts";
+import {
+  TickBundleSampler,
+  type FrozenBundleBatch,
+} from "./bundle-sampler.ts";
 import type {
   CaptureCallbackToken,
   CaptureSource,
@@ -368,9 +371,18 @@ export class VisionAutomationController {
   private cleanupCancellationPromise: Promise<boolean> | null = null;
   private cleanupStagePromise: Promise<StagedVisionAutomationCleanupSend | null> | null = null;
   private cleanupStage: StagedVisionAutomationCleanupSend | null = null;
+  private cleanupStageMeta: {
+    manualImageCount: number;
+    messages: readonly Message[];
+    contents: readonly Message["content"][];
+    images: readonly (readonly string[] | undefined)[];
+    summaries: readonly (readonly unknown[] | undefined)[];
+  } | null = null;
   private cleanupStageAttemptActive = false;
   private activeConfig: Readonly<VisionAutomationServerConfig> | null = null;
   private recoveryError: string | null = null;
+  private manualBudgetError: string | null = null;
+  private captureNoticeError: string | null = null;
   private retrySubmitConfirmedUnknown = false;
   private stats: VisionAutomationCumulativeStats = {
     attemptedTicks: 0,
@@ -409,14 +421,20 @@ export class VisionAutomationController {
 
   getRecoveryError(): string | null {
     if (this.captureSuspended) return ACCESS_SUSPENDED_NOTICE;
-    return this.recoveryError ?? this.cleanupTransportState?.registrationError ?? null;
+    return this.recoveryError
+      ?? this.manualBudgetError
+      ?? this.captureNoticeError
+      ?? this.cleanupTransportState?.registrationError
+      ?? null;
   }
 
   canRetryStatus(): boolean {
-    return this.transaction !== null
-      && this.transaction.accepted
-      && !this.transaction.stableTerminal
-      && this.recoveryError !== null;
+    if (this.transaction === null || this.recoveryError === null) return false;
+    if (this.transaction.accepted) {
+      return !this.transaction.stableTerminal;
+    }
+    return !this.retrySubmitConfirmedUnknown
+      && this.state.phase === "retryable_submit_error";
   }
 
   canRetrySubmit(): boolean {
@@ -499,6 +517,8 @@ export class VisionAutomationController {
     this.captureAttemptSequence = 0;
     this.activeCaptureAttempt = null;
     this.recoveryError = null;
+    this.manualBudgetError = null;
+    this.captureNoticeError = null;
     this.retrySubmitConfirmedUnknown = false;
     this.captureSuspended = false;
     const sourceAttemptId = this.id("source");
@@ -589,10 +609,19 @@ export class VisionAutomationController {
 
   setManualImageCount(manualImageCount: number): void {
     if (this.sampler === null) return;
-    this.sampler.setManualImageCount(
-      manualImageCount,
-      this.dataUrlBytes(this.options.getManualDataUrls()),
-    );
+    const manualEncodedBytes = this.dataUrlBytes(this.options.getManualDataUrls());
+    const maxEncodedPayloadBytes = this.requireActiveConfig().maxEncodedPayloadBytes;
+    const manualBudgetError = "Manual images exceed the encoded payload budget";
+    if (manualEncodedBytes > maxEncodedPayloadBytes) {
+      this.sampler.setManualImageCount(manualImageCount, maxEncodedPayloadBytes);
+      this.manualBudgetError = manualBudgetError;
+    } else {
+      this.sampler.setManualImageCount(manualImageCount, manualEncodedBytes);
+      this.manualBudgetError = null;
+      if (this.captureNoticeError === manualBudgetError) {
+        this.captureNoticeError = null;
+      }
+    }
     this.refreshCurrentGauges();
     this.emit();
   }
@@ -607,6 +636,12 @@ export class VisionAutomationController {
     if (binding === null || captureCycleId === null || this.state.phase !== "capturing"
       || this.coordinator === null || this.sampler === null) {
       throw new Error("Vision automation has no sendable capture cycle");
+    }
+    if (this.sampler.bundles.length === 0) {
+      const message = "Vision automation has not captured a complete bundle yet";
+      this.captureNoticeError = message;
+      this.emit();
+      throw new Error(message);
     }
     const submissionAttemptId = this.id("submission");
     const submission: SubmissionAttemptIdentity = {
@@ -645,9 +680,16 @@ export class VisionAutomationController {
     this.transaction = transaction;
     this.refreshCurrentGauges();
     this.recoveryError = null;
+    this.captureNoticeError = null;
     this.retrySubmitConfirmedUnknown = false;
     try {
       await this.prepareTransaction(transaction);
+    } catch (error) {
+      if (!this.isTransactionCurrent(transaction)) return false;
+      await this.abortLocalPreparationFailure(transaction, errorMessage(error));
+      return false;
+    }
+    try {
       return await this.submitTransaction(transaction);
     } catch (error) {
       if (!this.isTransactionCurrent(transaction)) return false;
@@ -678,6 +720,12 @@ export class VisionAutomationController {
     this.retrySubmitConfirmedUnknown = false;
     try {
       await this.prepareTransaction(transaction);
+    } catch (error) {
+      if (!this.isTransactionCurrent(transaction)) return false;
+      await this.abortLocalPreparationFailure(transaction, errorMessage(error));
+      return false;
+    }
+    try {
       return await this.submitTransaction(transaction);
     } catch (error) {
       if (!this.isTransactionCurrent(transaction)) return false;
@@ -791,6 +839,8 @@ export class VisionAutomationController {
       && sameContext(inheritedCleanup.binding, binding)
       && sameContext(inheritedTransport.binding, binding);
     this.recoveryError = null;
+    this.manualBudgetError = null;
+    this.captureNoticeError = null;
     this.retrySubmitConfirmedUnknown = false;
     this.dispatch({
       type: "abort_requested",
@@ -850,6 +900,7 @@ export class VisionAutomationController {
   stageCleanupSend(
     binding: AutomationBinding,
     requestId: string,
+    manualImageCount = 0,
   ): Promise<StagedVisionAutomationCleanupSend | null> {
     const token = this.state.cleanupPending;
     const cleanupTransport = this.cleanupTransportState;
@@ -858,12 +909,22 @@ export class VisionAutomationController {
       || cleanupTransport.cleanupAttemptId !== token.cleanupAttemptId
       || !sameContext(token.binding, binding)
       || !sameContext(cleanupTransport.binding, binding)) return Promise.resolve(null);
-    if (this.cleanupStage !== null) return Promise.resolve(this.cleanupStage);
+    if (this.cleanupStage !== null) {
+      if (!this.cleanupStageAttemptActive && (
+        this.cleanupStageMeta === null
+        || this.cleanupStageMeta.manualImageCount !== manualImageCount
+        || !this.matchesCleanupMessageSnapshot(this.options.getMessages())
+      )) {
+        this.cleanupStage.discard();
+      } else {
+        return Promise.resolve(this.cleanupStage);
+      }
+    }
     if (this.cleanupStagePromise !== null) return this.cleanupStagePromise;
     if (!isValidRequestId(requestId)) {
       return Promise.reject(new TypeError("Cleanup requestId must match the backend lifecycle grammar"));
     }
-    const stagePromise = this.createCleanupStage(token, cleanupTransport, requestId);
+    const stagePromise = this.createCleanupStage(token, cleanupTransport, requestId, manualImageCount);
     this.cleanupStagePromise = stagePromise;
     void stagePromise.finally(() => {
       if (this.cleanupStagePromise === stagePromise) this.cleanupStagePromise = null;
@@ -871,20 +932,33 @@ export class VisionAutomationController {
     return stagePromise;
   }
 
+  private matchesCleanupMessageSnapshot(current: readonly Message[]): boolean {
+    const meta = this.cleanupStageMeta;
+    if (meta === null || current.length !== meta.messages.length) return false;
+    return current.every((message, index) => (
+      message === meta.messages[index]
+      && message.content === meta.contents[index]
+      && message.images === meta.images[index]
+      && message.historicalImageSummaries === meta.summaries[index]
+    ));
+  }
+
   private async createCleanupStage(
     token: CleanupPendingToken,
     cleanupTransport: CleanupTransportState,
     requestId: string,
+    manualImageCount: number,
   ): Promise<StagedVisionAutomationCleanupSend | null> {
     await this.ensureCleanupRegistration();
     if (this.state.cleanupPending !== token
       || this.cleanupTransportState !== cleanupTransport
       || (cleanupTransport.binding.mode === "agent"
         && cleanupTransport.registration !== "registered")) return null;
+    const messagesSnapshot = [...this.options.getMessages()];
     const omission = this.stageHistoricalImageOmission(cleanupTransport.binding, 0, 0);
     const contract = buildVisionAutomationRequestContract({
       requestId,
-      manualImageCount: 0,
+      manualImageCount,
       sourceCount: 0,
       retainedTickCount: 0,
       binding: {
@@ -932,15 +1006,20 @@ export class VisionAutomationController {
         const committed = omission.commit(this.options.getMessages());
         this.options.commitMessages(committed);
         completed = true;
-        this.dispatch({
-          type: "cleanup_consumed",
-          binding: token.binding,
-          cleanupAttemptId: token.cleanupAttemptId,
-        });
-        this.cleanupTransportState = null;
+        if (event.visionAutomationCleanupConsumed !== false) {
+          this.dispatch({
+            type: "cleanup_consumed",
+            binding: token.binding,
+            cleanupAttemptId: token.cleanupAttemptId,
+          });
+          this.cleanupTransportState = null;
+        }
         attemptActive = false;
         this.cleanupStageAttemptActive = false;
-        if (this.cleanupStage === stage) this.cleanupStage = null;
+        if (this.cleanupStage === stage) {
+          this.cleanupStage = null;
+          this.cleanupStageMeta = null;
+        }
         return true;
       },
       discard: () => {
@@ -949,10 +1028,20 @@ export class VisionAutomationController {
         attemptActive = false;
         this.cleanupStageAttemptActive = false;
         omission.discard();
-        if (this.cleanupStage === stage) this.cleanupStage = null;
+        if (this.cleanupStage === stage) {
+          this.cleanupStage = null;
+          this.cleanupStageMeta = null;
+        }
       },
     };
     this.cleanupStage = stage;
+    this.cleanupStageMeta = {
+      manualImageCount,
+      messages: messagesSnapshot,
+      contents: messagesSnapshot.map((message) => message.content),
+      images: messagesSnapshot.map((message) => message.images),
+      summaries: messagesSnapshot.map((message) => message.historicalImageSummaries),
+    };
     return stage;
   }
 
@@ -1012,6 +1101,7 @@ export class VisionAutomationController {
         if (cancelled) {
           this.cleanupStage?.discard();
           this.cleanupStage = null;
+          this.cleanupStageMeta = null;
           this.cleanupTransportState = null;
         }
         return cancelled;
@@ -1029,6 +1119,7 @@ export class VisionAutomationController {
         if (this.cleanupTransportState === cleanup) {
           this.cleanupStage?.discard();
           this.cleanupStage = null;
+          this.cleanupStageMeta = null;
           this.cleanupTransportState = null;
         }
         return true;
@@ -1286,12 +1377,24 @@ export class VisionAutomationController {
       throw new Error("Cannot create a capture cycle from a stale lifecycle token");
     }
     const token = selectedToken ?? currentToken;
+    const manualDataUrls = this.options.getManualDataUrls();
+    const manualEncodedBytes = this.dataUrlBytes(manualDataUrls);
+    const maxEncodedPayloadBytes = this.requireActiveConfig().maxEncodedPayloadBytes;
+    const manualBudgetError = "Manual images exceed the encoded payload budget";
+    if (manualEncodedBytes > maxEncodedPayloadBytes) {
+      this.manualBudgetError = manualBudgetError;
+    } else {
+      this.manualBudgetError = null;
+      if (this.captureNoticeError === manualBudgetError) {
+        this.captureNoticeError = null;
+      }
+    }
     const sampler = new TickBundleSampler({
       sources: this.sources.map((source) => source.descriptor),
       maxFramesPerSource: this.requireActiveConfig().maxFramesPerSource,
-      manualImageCount: this.options.getManualDataUrls().length,
-      manualEncodedBytes: this.dataUrlBytes(this.options.getManualDataUrls()),
-      maxEncodedPayloadBytes: this.requireActiveConfig().maxEncodedPayloadBytes,
+      manualImageCount: manualDataUrls.length,
+      manualEncodedBytes: Math.min(manualEncodedBytes, maxEncodedPayloadBytes),
+      maxEncodedPayloadBytes,
       lockFirstBundle: this.requireActiveConfig().lockFirstBundle,
     });
     this.sampler = sampler;
@@ -1409,6 +1512,9 @@ export class VisionAutomationController {
     const sourceAttemptId = this.state.sourceAttemptId;
     if (binding === null || sourceAttemptId === null
       || !sameCaptureCallbackToken(callbackToken, this.currentCaptureToken())) return;
+    if (this.captureNoticeError === "Vision automation has not captured a complete bundle yet") {
+      this.captureNoticeError = null;
+    }
     this.dispatch({
       type: "bundle_accepted",
       binding,
@@ -1540,7 +1646,11 @@ export class VisionAutomationController {
         lifecycle: {
           onRequestAccepted: async (event) => {
             if (!isCurrentLifecycle()) return;
-            await this.acceptTransaction(transaction, event.requestId);
+            await this.acceptTransaction(
+              transaction,
+              event.requestId,
+              event.visionAutomationCleanupConsumed,
+            );
           },
           onKnownRejection: async (rejection) => {
             if (!isCurrentLifecycle()) return false;
@@ -1651,7 +1761,41 @@ export class VisionAutomationController {
     }
   }
 
-  private async acceptTransaction(transaction: SubmissionTransaction, requestId: string): Promise<void> {
+  private async abortLocalPreparationFailure(
+    transaction: SubmissionTransaction,
+    message: string,
+  ): Promise<void> {
+    if (!this.isTransactionCurrent(transaction) || transaction.accepted) return;
+    transaction.transportResolved = true;
+    this.recoveryError = null;
+    this.captureNoticeError = message;
+    this.retrySubmitConfirmedUnknown = false;
+    transaction.omission?.discard();
+    transaction.batch?.dispose();
+    transaction.batch = null;
+    this.releaseTransactionPayload(transaction);
+    transaction.attemptController = null;
+    if (this.transaction === transaction) this.transaction = null;
+    const nextCaptureCycleId = this.id("cycle");
+    this.dispatch({
+      type: "submission_rejected",
+      binding: transaction.binding,
+      error: message,
+      nextCaptureCycleId,
+      ...transaction.submission,
+    });
+    if (this.state.phase === "capturing" && this.state.captureCycleId === nextCaptureCycleId) {
+      if (!this.deferLifecycleCycleForRecovery(nextCaptureCycleId, "stable_terminal")) {
+        await this.startCaptureCycle(nextCaptureCycleId);
+      }
+    }
+  }
+
+  private async acceptTransaction(
+    transaction: SubmissionTransaction,
+    requestId: string,
+    cleanupConsumed?: boolean,
+  ): Promise<void> {
     if (!this.isTransactionCurrent(transaction)) return;
     if (requestId !== transaction.requestId) throw new Error("Accepted request identity does not match");
     if (transaction.accepted) return;
@@ -1693,7 +1837,8 @@ export class VisionAutomationController {
     }
     const inheritedCleanup = transaction.inheritedCleanup;
     if (inheritedCleanup !== null) {
-      if (sameCleanupToken(this.state.cleanupPending, inheritedCleanup)
+      if (cleanupConsumed !== false
+        && sameCleanupToken(this.state.cleanupPending, inheritedCleanup)
         && this.cleanupTransportState?.cleanupAttemptId === inheritedCleanup.cleanupAttemptId
         && sameContext(this.cleanupTransportState.binding, inheritedCleanup.binding)) {
         this.dispatch({
@@ -2001,6 +2146,7 @@ export interface UseVisionAutomationResult {
   stageCleanupSend(
     binding: AutomationBinding,
     requestId: string,
+    manualImageCount?: number,
   ): Promise<StagedVisionAutomationCleanupSend | null>;
 }
 
@@ -2021,13 +2167,21 @@ export function useVisionAutomation(
   const controller = controllerRef.current;
   controller.updateOptions(controllerOptions);
   const [state, setState] = useState(() => controller.getState());
-  const manualImageCount = controllerOptions.getManualDataUrls().length;
+  const manualDataUrls = controllerOptions.getManualDataUrls();
+  const manualImageCount = manualDataUrls.length;
+  const manualDataSignature = manualDataUrls
+    .map((dataUrl) => `${dataUrl.length}:${dataUrl.slice(0, 32)}:${dataUrl.slice(-32)}`)
+    .join("|");
 
   useEffect(() => controller.subscribe((next) => setState({ ...next })), [controller]);
   useEffect(() => subscribeAccess(() => {
     if (!getAccessSnapshot().status?.authenticated) void controller.suspendCapture();
   }), [controller]);
-  useEffect(() => controller.setManualImageCount(manualImageCount), [controller, manualImageCount]);
+  useEffect(() => controller.setManualImageCount(manualImageCount), [
+    controller,
+    manualImageCount,
+    manualDataSignature,
+  ]);
   useEffect(() => {
     return () => {
       if (disposeOnUnmountRef.current) void controller.dispose();
@@ -2048,6 +2202,10 @@ export function useVisionAutomation(
     retrySubmit: () => controller.retrySubmit(),
     retryStatus: () => controller.retryStatus(),
     abort: () => controller.abort(),
-    stageCleanupSend: (binding, requestId) => controller.stageCleanupSend(binding, requestId),
+    stageCleanupSend: (binding, requestId, manualImageCount) => controller.stageCleanupSend(
+      binding,
+      requestId,
+      manualImageCount,
+    ),
   };
 }

@@ -70,6 +70,7 @@ class VisionAutomationCleanupTokenState:
     capture_cycle_id: str
     consumed: bool = False
     cancelled: bool = False
+    compacted: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -391,6 +392,27 @@ def _manifest_provenance(
     return sources, float(relative_values[0]), float(relative_values[-1])
 
 
+def format_historical_image_placeholder_for_text(
+    text: str,
+    image_count: int,
+) -> str:
+    """Format a deterministic omission placeholder using manifest provenance when valid."""
+
+    provenance = _manifest_provenance(text, image_count)
+    if provenance is None:
+        sources: tuple[str, ...] = ()
+        relative_start = None
+        relative_end = None
+    else:
+        sources, relative_start, relative_end = provenance
+    return format_historical_image_placeholder(
+        count=image_count,
+        sources=sources,
+        relative_start=relative_start,
+        relative_end=relative_end,
+    )
+
+
 def _pinned_binding(binding: VisionAutomationBinding) -> VisionAutomationPinnedBinding:
     return VisionAutomationPinnedBinding(
         page_generation=binding.page_generation,
@@ -462,16 +484,10 @@ def register_agent_vision_automation_cleanup(
                 "a different cleanup token was already cancelled"
             )
     elif current is not None and not current.consumed:
-        if (
-            current.token_digest == token_digest
-            and current.page_generation == pinned.page_generation
-            and current.mode == pinned.mode
-            and current.top_level_context_id == pinned.top_level_context_id
-            and current.automation_task_id == pinned.automation_task_id
-            and current.capture_cycle_id == pinned.capture_cycle_id
-        ):
-            return current
-        raise VisionRequestValidationError("a different cleanup token is already pending")
+        if _cleanup_state_matches_pin(current, pinned):
+            if current.token_digest == token_digest:
+                return current
+            raise VisionRequestValidationError("a different cleanup token is already pending")
 
     registered = VisionAutomationCleanupTokenState(
         token_digest=token_digest,
@@ -584,7 +600,18 @@ def _validate_binding(session: Any, binding: VisionAutomationBinding) -> Any:
         and not cleanup_state.consumed
         and not cleanup_state.cancelled
     ):
-        raise VisionRequestValidationError("registered cleanup token is required for this admission")
+        if not cleanup_state.compacted:
+            raise VisionRequestValidationError("registered cleanup token is required for this admission")
+        if binding.page_generation < cleanup_state.page_generation:
+            raise VisionRequestValidationError("stale vision automation page generation")
+        if (
+            binding.page_generation == cleanup_state.page_generation
+            and binding.automation_task_id == cleanup_state.automation_task_id
+        ):
+            raise VisionRequestValidationError("stale cleaned vision automation task")
+        if previous.mode != binding.mode or previous.top_level_context_id != binding.top_level_context_id:
+            raise VisionRequestValidationError("vision automation binding identity mismatch")
+        return previous
     if previous.mode != binding.mode or previous.top_level_context_id != binding.top_level_context_id:
         raise VisionRequestValidationError("vision automation binding identity mismatch")
     if binding.page_generation < previous.page_generation:
@@ -679,7 +706,24 @@ def stage_agent_history_image_omission(
         )
 
     next_cleanup = previous_cleanup
-    if binding is not None and binding.cleanup_token is not None and replacements:
+    compacted_cleanup = bool(
+        previous_cleanup is not None
+        and not previous_cleanup.consumed
+        and not previous_cleanup.cancelled
+        and previous_cleanup.compacted
+    )
+    if (
+        binding is not None
+        and binding.cleanup_token is not None
+        and (replacements or compacted_cleanup)
+    ):
+        assert previous_cleanup is not None
+        next_cleanup = replace(previous_cleanup, consumed=True)
+    elif (
+        binding is not None
+        and binding.cleanup_token is None
+        and compacted_cleanup
+    ):
         assert previous_cleanup is not None
         next_cleanup = replace(previous_cleanup, consumed=True)
     next_binding: VisionAutomationPinnedBinding | None = (
@@ -688,9 +732,11 @@ def stage_agent_history_image_omission(
     if (
         binding is not None
         and binding.cleanup_token is not None
-        and replacements
+        and (replacements or compacted_cleanup)
         and previous_binding is not None
+        and previous_cleanup is not None
         and previous_binding.automation_task_id == binding.automation_task_id
+        and previous_cleanup.automation_task_id == binding.automation_task_id
     ):
         next_binding = None
 

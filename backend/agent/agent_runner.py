@@ -88,6 +88,7 @@ from .tool_configuration import (
     AgentToolConfigurationSnapshot,
     BUSINESS_TOOL_NAMES,
     BusinessToolCatalog,
+    _business_tool_names_in_text,
     build_business_tool_catalog,
     DEFAULT_PROFILE_TOOLS,
     DEFAULT_MCP_GATEWAY_INSTRUCTIONS,
@@ -1748,7 +1749,11 @@ class SmartToolCallingAgent(ToolCallingAgent):
                     ),
                     # These explicit slots are intentionally separate from the
                     # dynamic tool listing so prompt provenance remains auditable.
-                    "native_tool_protocol_prompt": self._native_tool_protocol_prompt if self.native_tool_protocol else "",
+                    "native_tool_protocol_prompt": (
+                        getattr(self, "_native_tool_protocol_prompt", "")
+                        if self.native_tool_protocol
+                        else ""
+                    ),
                     "business_tool_protocol": getattr(plan, "business_tool_protocol", ""),
                     "selected_tool_prompt_modules": getattr(plan, "tool_modules", ()),
                     "selected_combination_prompt_modules": getattr(plan, "combination_modules", ()),
@@ -1765,26 +1770,11 @@ class SmartToolCallingAgent(ToolCallingAgent):
                 f"failed to render selected business tool prompt: {exc}",
             ) from exc
 
-        if self.native_tool_protocol and _native_prompt_execution_conflict(system_prompt):
-            raise AgentToolConfigurationError("tool_prompt_render_failed", "native prompt contains incompatible legacy execution syntax")
-
-        if plan is not None:
-            # Prompt/schema symmetry is a hard contract.  Fail closed rather
-            # than deleting matching lines and possibly hiding unrelated rules.
-            for business_name in BUSINESS_TOOL_NAMES:
-                if business_name in selected_names:
-                    continue
-                if re.search(
-                    rf"(?<![A-Za-z0-9_]){re.escape(business_name)}(?![A-Za-z0-9_])",
-                    system_prompt,
-                ):
-                    raise AgentToolConfigurationError(
-                        "tool_prompt_render_failed",
-                        f"unselected business tool {business_name!r} leaked into rendered prompt",
-                    )
         gateways = [tool for tool in self.tools.values() if isinstance(tool, MCPGatewayTool)]
         if gateways:
-            system_prompt += "\n\n" + self._mcp_gateway_instructions
+            system_prompt += "\n\n" + getattr(
+                self, "_mcp_gateway_instructions", DEFAULT_MCP_GATEWAY_INSTRUCTIONS
+            )
             if not self.native_tool_protocol:
                 # Only repository-owned fixed schemas enter the legacy prefix.
                 system_prompt += "\nFixed MCP gateway definitions:\n" + json.dumps(
@@ -1798,6 +1788,20 @@ class SmartToolCallingAgent(ToolCallingAgent):
                     "object. Independent calls may share a frame as separate JSON objects. "
                     "Use real newlines, close every frame, and do not wrap real calls in Markdown fences. "
                     "Read the returned observations before dependent work."
+                )
+
+        if self.native_tool_protocol and _native_prompt_execution_conflict(system_prompt):
+            raise AgentToolConfigurationError("tool_prompt_render_failed", "native prompt contains incompatible legacy execution syntax")
+
+        if plan is not None:
+            # Prompt/schema symmetry is a hard contract.  Fail closed rather
+            # than deleting matching lines and possibly hiding unrelated rules.
+            for business_name in _business_tool_names_in_text(system_prompt):
+                if business_name in selected_names:
+                    continue
+                raise AgentToolConfigurationError(
+                    "tool_prompt_render_failed",
+                    f"unselected business tool {business_name!r} leaked into rendered prompt",
                 )
         return system_prompt
 
@@ -3986,6 +3990,7 @@ class AgentRunner:
             mcp_disclosure=getattr(getattr(mcp_runtime, "config", None), "disclosure", None),
         )
         self.default_tool_configuration_snapshot = self.tool_catalog.resolve_candidate(None)
+        self._validate_configured_profile_prompts()
         self.sessions = SessionStore(
             session_hub_runtime=session_hub_runtime,
             session_base_dir=getattr(
@@ -4130,6 +4135,145 @@ class AgentRunner:
             if "{{ native_tool_protocol_prompt }}" not in templates["system_prompt"]:
                 templates = {**templates, "system_prompt": "{{ native_tool_protocol_prompt }}\n" + templates["system_prompt"]}
         return templates
+
+    def _validate_configured_profile_prompts(self) -> None:
+        """Fail fast at startup if an enabled configurable profile leaks tools or fails to render."""
+        enabled_profiles = set(
+            getattr(getattr(self.config, "agent", None), "enabled_agent_profiles", ()) or ()
+        )
+        configurable = [
+            profile for profile in ("manager_agent", "basic_agent")
+            if profile in enabled_profiles
+        ]
+        if not configurable:
+            return
+
+        from jinja2 import StrictUndefined, Template
+
+        tool_protocol = getattr(
+            getattr(self.config, "inference", None), "tool_protocol", "legacy_text"
+        )
+        is_native = tool_protocol == "qwen35-native"
+        agent_prompts = getattr(self.config, "agent_prompts", None)
+        if agent_prompts is None:
+            return
+        native_protocol_prompt = (
+            getattr(agent_prompts, "native_tool_protocol_prompt", "")
+            if is_native
+            else ""
+        )
+        legacy_compat = getattr(agent_prompts, "legacy_prompt_compatibility", None)
+        shared_business_protocol = (
+            legacy_compat.get("business_tool_protocol", "")
+            if not is_native and isinstance(legacy_compat, dict)
+            else getattr(agent_prompts, "business_tool_protocol", "")
+        )
+        agent_python_executable = (
+            getattr(getattr(self.config, "agent", None), "python_executable", None)
+            or "~/.agent/bin/python"
+        )
+        try:
+            resolved_python_path = EnvironmentBuilder._expand_absolute(
+                agent_python_executable, "python_executable"
+            )
+        except Exception:
+            resolved_python_path = Path(agent_python_executable).expanduser()
+        async_cfg = getattr(getattr(self.config, "agent", None), "async_tool_execution", None)
+        async_enabled = bool(getattr(async_cfg, "enabled", True))
+        async_threshold = format_timeout_seconds(
+            float(getattr(async_cfg, "timeout_threshold_seconds", 120.0))
+        )
+        max_parallel_children = getattr(
+            getattr(self.config, "agent", None), "manager_agent_max_parallel_children", 4
+        )
+        gateway_instructions = getattr(
+            self.default_tool_configuration_snapshot,
+            "mcp_gateway_instructions",
+            DEFAULT_MCP_GATEWAY_INSTRUCTIONS,
+        )
+
+        class _StartupToolStub:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            def to_tool_calling_prompt(self) -> str:
+                return f"{self.name}: stub"
+
+        available_names = [
+            name for name in BUSINESS_TOOL_NAMES
+            if name in self.tool_catalog.available_tool_names
+        ]
+        stub_tools = {name: _StartupToolStub(name) for name in available_names}
+
+        for profile_name in configurable:
+            bundle = getattr(agent_prompts, profile_name, None)
+            if not isinstance(bundle, dict) or not bundle:
+                continue
+            try:
+                templates = self._profile_prompt_templates(profile_name, tool_protocol)
+            except ValueError as exc:
+                raise AgentToolConfigurationError(
+                    "tool_prompt_render_failed",
+                    f"{profile_name} prompt template validation failed: {exc}",
+                ) from exc
+            try:
+                compiled = Template(templates["system_prompt"], undefined=StrictUndefined)
+            except Exception as exc:
+                raise AgentToolConfigurationError(
+                    "tool_prompt_render_failed",
+                    f"failed to compile {profile_name} system_prompt: {exc}",
+                ) from exc
+
+            default_plan = getattr(self.default_tool_configuration_snapshot, profile_name)
+            candidate_plans = [
+                self.tool_catalog._plan(()),
+                default_plan,
+                *(self.tool_catalog._plan((name,)) for name in available_names),
+            ]
+            seen_selections: set[tuple[str, ...]] = set()
+            for plan in candidate_plans:
+                if plan.tool_names in seen_selections:
+                    continue
+                seen_selections.add(plan.tool_names)
+                selected_names = set(plan.tool_names)
+                selected_tools = {name: stub_tools[name] for name in plan.tool_names}
+                try:
+                    rendered = compiled.render(
+                        tools=selected_tools,
+                        prompt_visible_tools=selected_tools,
+                        managed_agents={},
+                        custom_instructions=bundle.get("instructions"),
+                        agent_python_executable=agent_python_executable,
+                        agent_python_resolved_executable=str(resolved_python_path),
+                        agent_python_bin_dir=str(resolved_python_path.parent),
+                        agent_python_venv_dir=str(resolved_python_path.parent.parent),
+                        manager_agent_max_parallel_children=max_parallel_children,
+                        native_tool_protocol_prompt=native_protocol_prompt,
+                        business_tool_protocol=shared_business_protocol if plan.tool_names else "",
+                        selected_tool_prompt_modules=plan.tool_modules,
+                        selected_combination_prompt_modules=plan.combination_modules,
+                        selected_business_tools=selected_tools,
+                        async_tool_enabled=async_enabled,
+                        async_tool_timeout_threshold_seconds=async_threshold,
+                    )
+                except Exception as exc:
+                    raise AgentToolConfigurationError(
+                        "tool_prompt_render_failed",
+                        f"failed to render {profile_name} system_prompt: {exc}",
+                    ) from exc
+                if gateway_instructions:
+                    rendered = f"{rendered}\n\n{gateway_instructions}"
+                if is_native and _native_prompt_execution_conflict(rendered):
+                    raise AgentToolConfigurationError(
+                        "tool_prompt_render_failed",
+                        f"{profile_name} native prompt contains incompatible legacy execution syntax",
+                    )
+                for business_name in _business_tool_names_in_text(rendered):
+                    if business_name not in selected_names:
+                        raise AgentToolConfigurationError(
+                            "tool_prompt_render_failed",
+                            f"unselected business tool {business_name!r} leaked into {profile_name} rendered prompt",
+                        )
 
     @staticmethod
     def _make_child_identity_id(manager_session_id: str, child_name: str) -> str:
@@ -7705,7 +7849,7 @@ class AgentRunner:
     ) -> AgentRequestAdmissionStage:
         """Freeze the post-omission shape without mutating canonical history."""
 
-        if self._mcp_admissions_sealed:
+        if getattr(self, "_mcp_admissions_sealed", False):
             raise SessionBusyError(session_id or "shutdown")
         normalize_agent_mode(mode or self.config.agent.agent_mode)
         if session_id is not None:
@@ -8000,6 +8144,14 @@ class AgentRunner:
                     history_omission,
                     release_resources=False,
                 )
+                if (
+                    stage.vision_automation_metadata is not None
+                    and stage.vision_automation_metadata.binding.cleanup_token is not None
+                ):
+                    stage._cleanup_token_consumed = bool(
+                        history_omission.next_cleanup_token is not None
+                        and history_omission.next_cleanup_token.consumed
+                    )
             stage._committed = True
             on_run_registered(stage, session.capture_active_run_scopes())
             stage._accepted = True
@@ -8023,6 +8175,7 @@ class AgentRunner:
                     stage._history_omission,
                 )
                 stage._committed = False
+                stage._cleanup_token_consumed = None
                 stage._history_omission = None
             session.finish_run(run_scope_id)
             self.rollback_agent_request_stage(stage)
@@ -8032,7 +8185,7 @@ class AgentRunner:
         self, session_id: str | None, resolved_mode: str
     ) -> AgentSession:
         """Resolve and prepare a session while admission ownership is held."""
-        if self._mcp_admissions_sealed:
+        if getattr(self, "_mcp_admissions_sealed", False):
             raise SessionBusyError(session_id or "shutdown")
         if session_id is not None:
             PathPolicy.validate_session_id(session_id)
@@ -8951,6 +9104,16 @@ class AgentRunner:
         session.last_compactable_memory_steps = None
         session.last_compactable_agent_name = None
         session.computer_use_history_omission_stage = None
+        cleanup_state = getattr(session, "vision_automation_cleanup_token", None)
+        if (
+            cleanup_state is not None
+            and not getattr(cleanup_state, "consumed", False)
+            and not getattr(cleanup_state, "cancelled", False)
+        ):
+            session.vision_automation_cleanup_token = replace(
+                cleanup_state,
+                compacted=True,
+            )
 
     def _build_compact_body_messages(
         self, session, prompts_cfg

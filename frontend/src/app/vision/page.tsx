@@ -160,6 +160,7 @@ import VisionAutomationPanel from '@/components/VisionAutomationPanel';
 import VisionAutomationStatusRing from '@/components/VisionAutomationStatusRing';
 import HistoricalImageSummaryCard from '@/components/HistoricalImageSummaryCard';
 import {
+  applyVisionAutomationConfigPatch,
   loadVisionAutomationConfig,
   resolveVisionAutomationImageLimit,
   saveVisionAutomationPreferences,
@@ -179,7 +180,7 @@ import {
 } from '@/lib/vision-automation/use-vision-automation';
 import type { AutomationBinding, FrameRotationDegrees, SourceDescriptor } from '@/lib/vision-automation/types';
 import { MANUAL_IMAGE_HARD_LIMIT, type VisionAutomationSourceHealth } from '@/lib/vision-automation/ui-contracts';
-import type { RequestStatusResult } from '@/lib/vision-automation/send-contract';
+import type { RequestAcceptedEvent, RequestStatusResult } from '@/lib/vision-automation/send-contract';
 import {
   AcceptanceMutationRegistry,
   AgentSessionOwnership,
@@ -324,7 +325,7 @@ export default function VisionChat() {
   const [draftImages, setDraftImages] = useState<VisionDraftImage[]>([]);
   const images = useMemo(() => draftImages.map((image) => image.dataUrl), [draftImages]);
   const queuedDraftImages = useRef(new WeakMap<ConversationDraft, VisionDraftImage[]>());
-  const [imagesKey, setImagesKey] = useState(0);
+  const [showAutomationPanel, setShowAutomationPanel] = useState(false);
   const draftImageRotations = useRef(new Map<string, AbortController>());
   const [rotatingDraftImageIds, setRotatingDraftImageIds] = useState<ReadonlySet<string>>(() => new Set());
   const [draftRotationError, setDraftRotationError] = useState<string | null>(null);
@@ -374,13 +375,6 @@ export default function VisionChat() {
 
   const [cycleConfig, setCycleConfig] = useState<CycleConfig>(normalizeCycleConfig());
 
-  // 监听图片被清空时，强制 remount ImageUploader（重置 file input 等内部状态）
-  useEffect(() => {
-    if(images.length === 0) {
-      setImagesKey(prev => prev + 1);
-    }
-  }, [images.length]);
-
   settingsRef.current = settings;
 
   const [visionConfig, setVisionConfig] = useState<{
@@ -391,6 +385,7 @@ export default function VisionChat() {
     captureDimension: number;
   } | null>(null);
   const [automationConfig, setAutomationConfig] = useState<VisionAutomationServerConfig | null>(null);
+  const [serverMaxEncodedPayloadBytes, setServerMaxEncodedPayloadBytes] = useState<number | null>(null);
   const [availableAutomationSources, setAvailableAutomationSources] = useState<SourceDescriptor[]>([
     { sourceId: 'desktop', kind: 'display', stableAlias: 'desktop', label: 'Desktop' },
   ]);
@@ -463,6 +458,7 @@ export default function VisionChat() {
     transport: AbortController;
     release(result: RequestStatusResult): void;
     pollTerminal(): Promise<boolean>;
+    detachAttachment?: () => void;
   }>());
   const isVisionRequestBusyNow = useCallback(() => isVisionRequestBusy(
     isLoadingRef.current || manualCompactRef.current !== null,
@@ -490,12 +486,10 @@ export default function VisionChat() {
   // re-creating the callback on every state change.
 
   const imagesRef = useRef<string[]>([]);
+  imagesRef.current = images;
   useEffect(() => {
     messagesRef.current = messages;
   }, [messages]);
-  useEffect(() => {
-    imagesRef.current = images;
-  }, [images]);
 
   const bindAgentSessionId = useCallback((sessionId: string) => {
     agentSessionOwnershipRef.current.bind(sessionId);
@@ -667,10 +661,12 @@ export default function VisionChat() {
         replaceDraftImages([]);
         setVisionConfig(null);
         setAutomationConfig(null);
+        setServerMaxEncodedPayloadBytes(null);
         return;
       }
       if(configResponse.vision) setVisionConfig({ maxImageSize: configResponse.vision.max_image_size, supportedFormats: configResponse.vision.supported_formats.split(','), maxImageTokens: configResponse.vision.max_image_tokens, cameraDimension: configResponse.vision.camera_max_dimension ?? 1024, captureDimension: configResponse.vision.capture_dimension ?? 1280 });
       const serverAutomationConfig = toAutomationConfig(configResponse);
+      setServerMaxEncodedPayloadBytes(serverAutomationConfig?.maxEncodedPayloadBytes ?? null);
       setAutomationConfig(serverAutomationConfig ? loadVisionAutomationConfig(serverAutomationConfig, window.localStorage).config : null);
     }
   });
@@ -827,7 +823,7 @@ export default function VisionChat() {
     if(!automationInput) {
       compactBlockingSendPreparationsRef.current++;
       try {
-        cleanupStage = await visionAutomation.stageCleanupSend(cleanupBinding, requestId);
+        cleanupStage = await visionAutomation.stageCleanupSend(cleanupBinding, requestId, turnImages.length);
         if(cleanupStage) {
           requestId = cleanupStage.requestId;
           if(!cleanupStage.beginAttempt()) return;
@@ -861,7 +857,7 @@ export default function VisionChat() {
     const currentImages = automationInput ? [...automationInput.payload.images] : [...turnImages];
     const { bubbleImages, consumedManualImages } = projectVisionTurnImages(
       currentImages,
-      automationInput?.visionAutomation.manual_image_count,
+      automationInput?.visionAutomation.manual_image_count ?? cleanupStage?.visionAutomation.manual_image_count,
     );
     const wireUserText = automationInput?.payload.text ?? trimmedInput;
     const historyMessages = automationInput
@@ -929,7 +925,43 @@ export default function VisionChat() {
         gate: automationTerminalGate,
         transport: controller,
         release: releaseAutomationTerminal,
+        detachAttachment: () => {
+          if(settings.agentMode) liveAgentAttachmentsRef.current.detach(automationAttachment, () => undefined);
+          else liveChatAttachmentsRef.current.detach(automationAttachment, () => undefined);
+        },
         pollTerminal: async () => {
+          if(cleanupStage && !cleanupCommitted && !cleanupDiscarded && !cleanupKnownRejected) {
+            try {
+              const statusResult = await llmClient.getRequestStatus(requestId, automationTerminalGate.signal);
+              if(statusResult.status === 'unknown') {
+                cleanupStage.finishAttempt();
+                disposeAutomationTerminalEntry(
+                  automationTerminalEntriesRef.current,
+                  requestId,
+                  automationTerminalGate,
+                );
+                if(liveChatAttachment) liveChatAttachmentsRef.current.detach(liveChatAttachment, () => undefined);
+                if(liveAgentAttachment) liveAgentAttachmentsRef.current.detach(liveAgentAttachment, () => undefined);
+                setAutomationPageError('Request acceptance is unknown; you can send again.');
+                setAutomationTerminalRevision((revision) => revision + 1);
+                return false;
+              }
+              await commitCleanup({ type: 'request_accepted', requestId: statusResult.requestId });
+              if(statusResult.status === 'terminal') {
+                releaseAutomationTerminal(statusResult);
+                return true;
+              }
+            } catch(error) {
+              const outcome = await automationTerminalGate.pollForTerminal(
+                () => Promise.reject(error),
+              );
+              if(outcome.kind === 'failed') {
+                setAutomationPageError(outcome.error);
+                setAutomationTerminalRevision((revision) => revision + 1);
+              }
+              return false;
+            }
+          }
           const outcome = await automationTerminalGate.pollForTerminal(
             (gateRequestId, signal) => llmClient.waitForRequestTerminal(gateRequestId, { signal }),
           );
@@ -1006,11 +1038,28 @@ export default function VisionChat() {
     let cleanupCommitted = false;
     let cleanupDiscarded = false;
     let cleanupKnownRejected = false;
-    const commitCleanup = async (acceptedRequestId: string) => {
+    let cleanupTransportEofHandled = false;
+    const hasPendingAutomationGate = () => {
+      if(!automationTerminalGate) return false;
+      const currentEntry = automationTerminalEntriesRef.current.get(requestId);
+      if(currentEntry?.gate !== automationTerminalGate || !automationTerminalGate.modelBusy) return false;
+      if(pageCommitted) return true;
+      if(automationInput) {
+        return visionAutomation.controller.getRecoverableRequestId() === requestId
+          && !visionAutomation.controller.canRetrySubmit();
+      }
+      if(cleanupStage) {
+        return !cleanupKnownRejected && !cleanupDiscarded && (
+          cleanupCommitted || automationTerminalGate.canRetryStatus
+        );
+      }
+      return false;
+    };
+    const commitCleanup = async (event: RequestAcceptedEvent) => {
       if(!cleanupStage || cleanupCommitted || cleanupDiscarded) return;
-      cleanupStage.commitAccepted({ type: 'request_accepted', requestId: acceptedRequestId });
+      cleanupStage.commitAccepted(event);
       cleanupCommitted = true;
-      commitPageAcceptance(acceptedRequestId);
+      commitPageAcceptance(event.requestId);
     };
     const resolveCleanupStatus = async () => {
       if(!cleanupStage || cleanupCommitted || cleanupDiscarded) return;
@@ -1019,15 +1068,21 @@ export default function VisionChat() {
       const result = await llmClient.getRequestStatus(requestId, entry.gate.signal);
       if(result.status === 'unknown') {
         cleanupStage.finishAttempt();
+        disposeAutomationTerminalEntry(
+          automationTerminalEntriesRef.current,
+          requestId,
+          automationTerminalGate ?? undefined,
+        );
+        setAutomationTerminalRevision((revision) => revision + 1);
         return;
       }
-      await commitCleanup(result.requestId);
+      await commitCleanup({ type: 'request_accepted', requestId: result.requestId });
       if(result.status === 'terminal') entry.release(result);
       else await entry.pollTerminal();
     };
     const lifecycleCallbacks: RequestLifecycleCallbacks | undefined = automationInput ? {
-      onRequestAccepted: async (event: { requestId: string }) => {
-        await automationInput.lifecycle.onRequestAccepted({ type: 'request_accepted', requestId: event.requestId });
+      onRequestAccepted: async (event: RequestAcceptedEvent) => {
+        await automationInput.lifecycle.onRequestAccepted(event);
         if(automationInput.isAccepted()) commitPageAcceptance(event.requestId);
       },
       onKnownRejection: async (rejection) => {
@@ -1039,8 +1094,19 @@ export default function VisionChat() {
         } catch {
           // The page-owned request gate performs the authoritative status poll.
         }
-        if(automationInput.isAccepted()) commitPageAcceptance(requestId);
-        await automationTerminalEntriesRef.current.get(requestId)?.pollTerminal();
+        if(automationInput.isAccepted()) {
+          commitPageAcceptance(requestId);
+          await automationTerminalEntriesRef.current.get(requestId)?.pollTerminal();
+          return;
+        }
+        if(visionAutomation.controller.canRetrySubmit()) {
+          disposeAutomationTerminalEntry(
+            automationTerminalEntriesRef.current,
+            requestId,
+            automationTerminalGate ?? undefined,
+          );
+          setAutomationTerminalRevision((revision) => revision + 1);
+        }
       },
       onStableTerminal: async (result: RequestStatusResult) => {
         if(result.status !== 'terminal') throw new Error('Stable terminal callback requires terminal status');
@@ -1049,7 +1115,7 @@ export default function VisionChat() {
         automationTerminalEntriesRef.current.get(result.requestId)?.release(result);
       },
     } : cleanupStage ? {
-      onRequestAccepted: (event: { requestId: string }) => commitCleanup(event.requestId),
+      onRequestAccepted: (event: RequestAcceptedEvent) => commitCleanup(event),
       onKnownRejection: (rejection) => {
         // A non-2xx is definitive even if this page attempt has gone stale;
         // neither case may fall through into an ambiguous status lookup.
@@ -1062,17 +1128,30 @@ export default function VisionChat() {
           message: rejection.message,
           onVisibleError: setAutomationPageError,
         });
+        if(!rejection.retryable) {
+          cleanupDiscarded = true;
+          cleanupStage.discard();
+        }
       },
       onTransportEof: async () => {
+        cleanupTransportEofHandled = true;
         try {
           await resolveCleanupStatus();
-        } catch {
+        } catch(error) {
           // Keep the page gate pending and expose Retry Status below.
+          const entry = automationTerminalEntriesRef.current.get(requestId);
+          if(entry) {
+            await entry.gate.pollForTerminal(() => Promise.reject(error));
+            setAutomationPageError(entry.gate.pollError);
+            setAutomationTerminalRevision((revision) => revision + 1);
+          }
         }
-        await automationTerminalEntriesRef.current.get(requestId)?.pollTerminal();
+        if(cleanupCommitted) {
+          await automationTerminalEntriesRef.current.get(requestId)?.pollTerminal();
+        }
       },
       onStableTerminal: async (result: { requestId: string }) => {
-        await commitCleanup(result.requestId);
+        await commitCleanup({ type: 'request_accepted', requestId: result.requestId });
         automationTerminalEntriesRef.current.get(result.requestId)?.release({
           requestId: result.requestId,
           status: 'terminal',
@@ -1138,15 +1217,12 @@ export default function VisionChat() {
     };
     const canonicalHubLifecycle = createAutomationHubLifecycle({
       requestId,
-      onAccepted: async (acceptedRequestId) => {
+      onAccepted: async (_acceptedRequestId, acceptedEvent) => {
         if(settings.agentMode) {
           if(!liveAgentAttachment || !liveAgentAttachmentsRef.current.isCurrent(liveAgentAttachment)) return;
         } else if(liveChatAttachment
           && !liveChatAttachmentsRef.current.isCurrent(liveChatAttachment)) return;
-        await lifecycleCallbacks?.onRequestAccepted?.({
-          type: 'request_accepted',
-          requestId: acceptedRequestId,
-        });
+        await lifecycleCallbacks?.onRequestAccepted?.(acceptedEvent);
         const interactionMode = settings.agentMode ? 'agent' : 'chat';
         const sessionId = settings.agentMode
           ? (automationInput?.binding.contextId ?? agentSessionIdRef.current)
@@ -1204,6 +1280,7 @@ export default function VisionChat() {
         await lifecycleCallbacks?.onDetached?.(error, context);
         if(!isCurrentLiveAttachment()) return;
         bookmarkTransactionsRef.current.retain(bookmarkTransaction);
+        const gateStillPending = hasPendingAutomationGate();
         if(liveChatAttachment
           && liveChatAttachmentsRef.current.isCurrent(liveChatAttachment)) {
           setAttachedRecoverySessionId(null);
@@ -1214,9 +1291,14 @@ export default function VisionChat() {
               displayDetachedChatError(error);
             });
           }
-          liveChatAttachmentsRef.current.detach(liveChatAttachment, () => {
-            finalizeDetachedChat();
-          });
+          if(gateStillPending) {
+            if(pageCommitted) stopStreamingMessage();
+            automationTerminalGate?.markCandidateComplete();
+          } else {
+            liveChatAttachmentsRef.current.detach(liveChatAttachment, () => {
+              finalizeDetachedChat();
+            });
+          }
         }
         if(liveAgentAttachment) {
           if(error && !context?.intentionalInterruption) {
@@ -1225,9 +1307,14 @@ export default function VisionChat() {
               else setRecoveryError(classifyAgentSessionRecoveryError(error));
             });
           }
-          liveAgentAttachmentsRef.current.detach(liveAgentAttachment, () => {
-            finalizeDetachedChat();
-          });
+          if(gateStillPending) {
+            if(pageCommitted) stopStreamingMessage();
+            automationTerminalGate?.markCandidateComplete();
+          } else {
+            liveAgentAttachmentsRef.current.detach(liveAgentAttachment, () => {
+              finalizeDetachedChat();
+            });
+          }
         }
       },
       onStableTerminal: canonicalHubLifecycle.onStableTerminal,
@@ -1321,7 +1408,7 @@ turn: { pageMode: 'vision', requestId, controller, interactionMode: 'agent', ses
               if(intentionalInterruption) return;
               setAttachedRecoverySessionId(null);
               agentHandlers.onDetached();
-              agentSessionOwnershipRef.current.detach();
+              if(!hasPendingAutomationGate()) agentSessionOwnershipRef.current.detach();
               if(error) setRecoveryError(classifyAgentSessionRecoveryError(error));
             },
           }        
@@ -1366,7 +1453,7 @@ turn: { pageMode: 'vision', requestId, controller, interactionMode: 'chat', sess
           }, lifecycle: sessionLifecycleCallbacks        
 });
       }
-      if(cleanupStage && !cleanupCommitted && !cleanupDiscarded && !cleanupKnownRejected) {
+      if(cleanupStage && !cleanupCommitted && !cleanupDiscarded && !cleanupKnownRejected && !cleanupTransportEofHandled) {
         await resolveCleanupStatus();
       }
     } catch(error) {
@@ -1400,12 +1487,13 @@ turn: { pageMode: 'vision', requestId, controller, interactionMode: 'chat', sess
         setHasPendingAcceptance(false);
       }
       if(pageCommitted) acceptanceMutationsRef.current.delete(requestId);
-      if(!pageCommitted && automationTerminalGate) {
+      if(!pageCommitted && automationTerminalGate && !hasPendingAutomationGate()) {
         disposeAutomationTerminalEntry(
           automationTerminalEntriesRef.current,
           requestId,
           automationTerminalGate,
         );
+        setAutomationTerminalRevision((revision) => revision + 1);
       }
       if(!pageCommitted && liveAgentAttachment
         && liveAgentAttachmentsRef.current.isCurrent(liveAgentAttachment)) {
@@ -1482,10 +1570,16 @@ turn: { pageMode: 'vision', requestId, controller, interactionMode: 'chat', sess
         label: camera.label,
         deviceId: camera.deviceId,
       }));
-      setAvailableAutomationSources([
+      const nextAvailable: SourceDescriptor[] = [
         { sourceId: 'desktop', kind: 'display', stableAlias: 'desktop', label: 'Desktop' },
         ...descriptors,
-      ]);
+      ];
+      const validSourceIds = new Set(nextAvailable.map((source) => source.sourceId));
+      setAvailableAutomationSources(nextAvailable);
+      setSelectedAutomationSourceIds((current) => {
+        const next = new Set(Array.from(current).filter((sourceId) => validSourceIds.has(sourceId)));
+        return next.size === current.size ? current : next;
+      });
       setAutomationPageError(null);
     } catch(error) {
       setAutomationPageError(error instanceof Error ? error.message : String(error));
@@ -1495,14 +1589,18 @@ turn: { pageMode: 'vision', requestId, controller, interactionMode: 'chat', sess
   const handleAutomationConfigChange = useCallback((patch: Partial<VisionAutomationServerConfig>) => {
     if(!automationConfig || visionAutomation.state.armed) return;
     try {
-      const next = validateVisionAutomationServerConfig({ ...automationConfig, ...patch });
+      const next = applyVisionAutomationConfigPatch(
+        automationConfig,
+        patch,
+        serverMaxEncodedPayloadBytes ?? undefined,
+      );
       setAutomationConfig(next);
       saveVisionAutomationPreferences(next, window.localStorage);
       setAutomationPageError(null);
     } catch(error) {
       setAutomationPageError(error instanceof Error ? error.message : String(error));
     }
-  }, [automationConfig, visionAutomation.state.armed]);
+  }, [automationConfig, serverMaxEncodedPayloadBytes, visionAutomation.state.armed]);
 
   const handleAutomationStart = useCallback(async () => {
     if(!pageGenerationReady || visionAutomation.controller.hasCleanupSendInFlight() || !canStartVisionAutomation({
@@ -2040,6 +2138,7 @@ turn: { pageMode: 'vision', requestId, controller, interactionMode: 'chat', sess
       collapsed={automationPanelCollapsed}
       cycleRunning={cycleStatus === 'running'}
       config={visionAutomation.activeConfig ?? automationConfig}
+      maxEncodedPayloadBytesLimit={serverMaxEncodedPayloadBytes ?? undefined}
       availableSources={availableAutomationSources}
       selectedSourceIds={selectedAutomationSourceIds}
       sourceRotations={automationSourceRotations}
@@ -2084,22 +2183,33 @@ turn: { pageMode: 'vision', requestId, controller, interactionMode: 'chat', sess
       canRetrySubmit={visionAutomation.controller.canRetrySubmit()}
       onRetryStatus={() => {
         const recoveryRequestId = visionAutomation.controller.getRecoverableRequestId();
-        void Promise.all(
-          retryablePageTerminalEntries.map((entry) => entry.pollTerminal()),
-        ).then(async () => {
+        void (async () => {
           if(visionAutomation.controller.canRetryStatus()) {
-            await visionAutomation.retryStatus();
+            const statusResult = await visionAutomation.retryStatus();
+            if(statusResult?.status === 'unknown' && recoveryRequestId) {
+              const entry = automationTerminalEntriesRef.current.get(recoveryRequestId);
+              disposeAutomationTerminalEntry(automationTerminalEntriesRef.current, recoveryRequestId);
+              entry?.detachAttachment?.();
+              setAutomationTerminalRevision((revision) => revision + 1);
+            }
           }
+          const remainingEntries = Array.from(automationTerminalEntriesRef.current.values())
+            .filter((entry) => entry.gate.canRetryStatus && entry.gate.requestId !== recoveryRequestId);
+          const remainingResults = await Promise.all(remainingEntries.map((entry) => entry.pollTerminal()));
           if(recoveryRequestId
             && acceptanceMutationsRef.current.isAccepted(recoveryRequestId)) {
             acceptanceMutationsRef.current.delete(recoveryRequestId);
           }
           const pendingGateError = Array.from(automationTerminalEntriesRef.current.values())
             .find((entry) => entry.gate.canRetryStatus)?.gate.pollError;
-          setAutomationPageError(
-            pendingGateError ?? visionAutomation.controller.getRecoveryError(),
-          );
-        });
+          const nextError = pendingGateError ?? visionAutomation.controller.getRecoveryError();
+          const resolvedCleanupToUnknown = remainingResults.some((settled) => !settled)
+            && pendingGateError === undefined
+            && nextError === null;
+          if(!resolvedCleanupToUnknown) {
+            setAutomationPageError(nextError);
+          }
+        })();
       }}
       onRetrySubmit={() => {
         void visionAutomation.retrySubmit().then(() => {
@@ -2168,7 +2278,6 @@ turn: { pageMode: 'vision', requestId, controller, interactionMode: 'chat', sess
         : !input.trim() && images.length === 0) ||
         hasPendingManualMedia || conversationBusy ||
         connectionStatus === 'error'} input={input} inputRef={inputRef} inputMode={inputMode} voiceController={voiceController} showInputActions={showInputActions} onToggleInputActions={() => setShowInputActions(current => !current)} onInputChange={onInputChange} onKeyDown={handleKeyDown} onSubmit={handleSubmit} onStop={() => { const stopMode = activeInteractionModeRef.current ?? (settings.agentMode ? 'agent' : 'chat'); if (stopMode === 'agent') void handleStopAgent(); else void handleStopChat(); }} onSwitchToKeyboard={() => void handleVoiceModeChange('keyboard')} onOpenDictationSettings={dictationMagicSendSettings ? () => setShowDictationMagicSendSettings(true) : undefined} slashMenu={slashMenu} filteredSlashCommands={filteredSlashCommands} disabledCommandMap={disabledCommandMap} onSelectSlashCommand={handleSelectSlashCommand} onCloseSlashMenu={() => setSlashMenu({ visible: false, query: '', selectedIndex: 0 })} notices={<>{stopError ? <p role="alert" className="text-sm text-red-600">{stopError}</p> : null}{compactError ? <p role="alert" className="text-sm text-red-600">{compactError}</p> : null}{hasPendingManualMedia ? <p role="status" className="text-sm text-gray-500">正在处理图片…</p> : null}{draftRotationError && <p role="alert" className="text-sm text-red-600">{draftRotationError}</p>}{cycleValidationError ? <p role="alert" className="text-sm text-red-600">{cycleValidationError}</p> : null}{cycleRecoveryNotice ? <p role="status" className="text-sm text-amber-700">{cycleRecoveryNotice} </p> : null}</>} actions={visionCapabilityConfirmed ? <ImageUploader
-          key={`uploader-${imagesKey}`}
           images={images}
           onImagesChange={handleImagesChange}
           onCameraCapture={handleDraftCameraCapture}
@@ -2193,6 +2302,8 @@ turn: { pageMode: 'vision', requestId, controller, interactionMode: 'chat', sess
           messageTemplateMenu={messageTemplateMenu}
           visionAutomationEnabled={Boolean(automationConfig?.enabled)}
           automationArmed={visionAutomation.state.armed}
+          automationExpanded={showAutomationPanel}
+          onAutomationExpandedChange={setShowAutomationPanel}
           automationPanel={automationPanel}
         /> : <ConversationTextInputActions
           visible={showInputActions}

@@ -5,7 +5,7 @@ import type {
   HistoricalImageBlockDescriptor,
 } from "./history-omission.ts";
 import type { HistoricalImageSourceAlias, Message } from "../message-types.ts";
-import type { RequestStatusResult } from "./send-contract.ts";
+import type { RequestAcceptedEvent, RequestStatusResult } from "./send-contract.ts";
 import type { SourceDescriptor } from "./types.ts";
 import type { SessionAttachmentToken } from "../session-hub-client.ts";
 import { abortStoppedConversation } from "../conversation/conversation-stop.ts";
@@ -73,10 +73,10 @@ export function createDurableVisionPageGenerationAllocator(
 
 export function createAutomationHubLifecycle(input: {
   requestId: string;
-  onAccepted(requestId: string): void | Promise<void>;
+  onAccepted(requestId: string, event: RequestAcceptedEvent): void | Promise<void>;
   onStableTerminal(result: RequestStatusResult & { status: "terminal" }): void | Promise<void>;
 }): {
-  onRequestAccepted(event: { requestId: string }): Promise<void>;
+  onRequestAccepted(event: Omit<RequestAcceptedEvent, "type"> & { type?: "request_accepted" }): Promise<void>;
   onStableTerminal(result: RequestStatusResult): Promise<void>;
 } {
   let accepted = false;
@@ -87,7 +87,7 @@ export function createAutomationHubLifecycle(input: {
       // Claim ownership before awaiting page callbacks. Callbacks can re-enter
       // this lifecycle synchronously (for example through a state projection).
       accepted = true;
-      await input.onAccepted(event.requestId);
+      await input.onAccepted(event.requestId, { ...event, type: "request_accepted" });
     },
     async onStableTerminal(result) {
       if (result.requestId !== input.requestId || result.status !== "terminal" || terminal) return;

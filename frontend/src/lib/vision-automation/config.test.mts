@@ -4,6 +4,7 @@ import { test } from "node:test";
 import {
   VISION_AUTOMATION_CONFIG_SCHEMA_VERSION,
   VISION_AUTOMATION_STORAGE_KEY,
+  applyVisionAutomationConfigPatch,
   loadVisionAutomationConfig,
   saveVisionAutomationPreferences,
   type VisionAutomationServerConfig,
@@ -184,5 +185,28 @@ test("invalid server-controlled bounds are rejected", () => {
   assert.throws(
     () => loadVisionAutomationConfig({ ...serverConfig, maxRequestBodyBytes: 64 }, null),
     /maxRequestBodyBytes/,
+  );
+});
+
+test("config patch rejects raising maxEncodedPayloadBytes above the server ceiling", () => {
+  const serverLimited: VisionAutomationServerConfig = {
+    ...serverConfig,
+    maxEncodedPayloadBytes: 32 * 1024 * 1024,
+    maxRequestBodyBytes: 136 * 1024 * 1024,
+  };
+  const reduced = applyVisionAutomationConfigPatch(
+    serverLimited,
+    { maxEncodedPayloadBytes: 16 * 1024 * 1024 },
+    serverLimited.maxEncodedPayloadBytes,
+  );
+  assert.equal(reduced.maxEncodedPayloadBytes, 16 * 1024 * 1024);
+
+  assert.throws(
+    () => applyVisionAutomationConfigPatch(
+      reduced,
+      { maxEncodedPayloadBytes: 40 * 1024 * 1024 },
+      serverLimited.maxEncodedPayloadBytes,
+    ),
+    /server limit/,
   );
 });

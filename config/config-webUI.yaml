@@ -73,7 +73,7 @@ webUI:
       # 用户消息头像图片路径；为空时使用默认图标。图片会以几何中心为中心裁切成圆角正方形。
       user_image_path: "~/Project/LLM-deployment/frontend/public/me.jpg"
       # 助手消息头像图片路径；为空时使用默认图标。图片会以几何中心为中心裁切成圆角正方形。
-      assistant_image_path: "~/Project/LLM-deployment/frontend/public/blue-knight-1.png"
+      assistant_image_path: "~/Project/LLM-deployment/frontend/public/shige-avatar.png"
       # 消息头像尺寸，单位 px；有效范围 24-96，超出范围会自动夹紧。
       size_px: 48
 

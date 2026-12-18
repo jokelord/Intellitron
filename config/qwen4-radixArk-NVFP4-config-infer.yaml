@@ -79,7 +79,7 @@ sglang:
   # Triton 自身的 JIT 并发线程数；与 MAX_JOBS 分别控制两条编译路径。
   triton_num_compile_threads: 4
   # KV Cache 存储精度：Qwen4-NVFP4 官方配置不量化 KV cache，保持 null（auto）; bfloat16 试验性： 底层推理内核/调度器上的兼容稳定性 fix bug
-  kv_cache_dtype: bfloat16
+  kv_cache_dtype: null
   # ========== Qwen4 Hybrid GDN + QSA + PLE 配置 ==========
   # mamba 状态内存与完整 KV cache 内存比值（--mamba-full-memory-ratio）；
   # 留 null 让 SGLang 按 Qwen4 的 40 层（30 GDN + 10 QSA）架构自动计算（勿沿用 Qwen3.8-27B 的 3.9）
@@ -152,16 +152,31 @@ sglang:
   # 视觉编码器像素数上下限（当前 SGLang 启动脚本未传，保留占位）
   image_max_pixels: null
   image_min_pixels: null
+  # ========== Blackwell hd=256 2-CTA FMHA TMEM 同步死锁修复补丁 ==========
+  # 根因（Thor SM110 GPU coredump + SASS 实证）：SGLang 内置 sm100_hd256_2cta_fmha_forward.py
+  # 在 pipeline_init_arrive/wait 之前调用了 2-CTA tmem.allocate()，导致 CTA 0 在 CTA 1 完成
+  # AT_ENTRY_FRAGMENT_TMEM_CTA2_V2（初始化保留 SMEM [0xc8]/[0xd0]）前就写入远端 DSMEM 屏障，
+  # 偶发触发 CTA 1 永久卡死在 SYNCS.PHASECHK 而 CTA 0 永久等待在 UCGABAR_WAIT。
+  # 开启后由仓库侧 sitecustomize 延迟补丁将 tmem.allocate 移至 pipeline_init_wait 之后，
+  # 并隔离 CuTe AOT 缓存指纹，不改动 .sglang 依赖源码、零推理性能损耗。
+  hd256_2cta_tmem_sync_fix: true
+  # ========== 挂死 / Watchdog 诊断（方案 A，不改 .sglang 源码，零推理性能损耗） ==========
+  # 调度器硬 watchdog 超时秒数（--watchdog-timeout；因每 timeout/2 轮询，120s 对应实际 120~180s 内触发）
+  watchdog_timeout: 120
+  # 调度器软 watchdog 超时秒数（--soft-watchdog-timeout；超时只打印全线程栈不杀进程，便于提前留证）
+  soft_watchdog_timeout: 60
+  # SGLang 原生请求崩溃转储目录（--crash-dump-folder；可选，null = 关闭）
+  crash_dump_folder: null
+  # 仓库侧挂死诊断 hook（由 scripts/1_A_start_sglang.sh 注入 patch/sglang_diag_hook/sitecustomize.py）：
+  #   - 启动时调用 prctl(PR_SET_PTRACER_ANY)，使 py-spy --native 无需 sudo 即可抓栈
+  #   - watchdog 超时时同时输出 faulthandler 全线程 Python 栈
+  #   - soft_watchdog_skip_init=true 跳过启动加载/图捕获阶段的软超时误报
+  #   - 开启轻量级 CUDA GPU coredump（跳过大块显存，仅转储活跃 kernel 与 warp PC，体积约数 MB）
+  hang_diagnostics:
+    enabled: true
+    soft_watchdog_skip_init: true
+    cuda_coredump_enabled: true
+    cuda_coredump_wait_secs: 15
+    cuda_coredump_generation_flags: "skip_nonrelocated_elf_images,skip_global_memory,skip_shared_memory,skip_local_memory"
+    diagnostics_dir: logs/sglang_diagnostics
 
-# ============================================================
-# KV 缓存
-# ============================================================
-kv_cache:
-  # 注意：以下参数在当前 SGLang 版本中不支持，无法传递给 launch_server。
-  # enable_block_reuse 和 max_cache_size_mb 已废弃。
-  # 如果未来版本支持，可取消注释并调整脚本。
-  # 是否启用KV Cache块复用（NVFP4模型建议关闭）- 废弃
-  enable_block_reuse: null
-  # KV Cache最大容量（MB，0表示自动）- 废弃
-  # max_cache_size_mb = 20480  # 限制为 20GB（根据您的总内存 96GB 调整，留出足够空间给模型和推理）
-  max_cache_size_mb: null

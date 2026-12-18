@@ -22,13 +22,17 @@ function Thumbnail({
 }) {
   const [url, setUrl] = useState<string | null>(null);
   useEffect(() => {
-    if (resource.thumbnailBlob === null || resource.disposed) return;
+    if (resource.thumbnailBlob === null || resource.disposed) {
+      setUrl(null);
+      return;
+    }
     const acquired = resource.acquireObjectURL('thumbnail');
     setUrl(acquired);
     return () => {
+      setUrl(null);
       resource.releaseObjectURL(acquired);
     };
-  }, [resource]);
+  }, [resource, resource.disposed, resource.thumbnailBlob]);
   if (url === null) return <div className="h-10 w-10 rounded-md bg-gray-800" aria-label={`${label} 缩略图不可用`} />;
   return (
     <button type="button" onClick={onOpen} className="rounded-md focus:outline-none focus:ring-2 focus:ring-blue-400">

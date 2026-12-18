@@ -321,18 +321,23 @@ def _request_lifecycle_registry(raw_request: Request):
     return getattr(raw_request.app.state, "request_lifecycle_registry", None)
 
 
-def _reserve_chat_lifecycle(raw_request: Request, request, request_id: str):
+def _fingerprint_chat_request(request) -> str:
+    return fingerprint_request_payload(
+        request.model_dump(mode="json", exclude={"request_id"})
+    )
+
+
+async def _reserve_chat_lifecycle(raw_request: Request, request, request_id: str):
     registry = _request_lifecycle_registry(raw_request)
     if registry is None:
         return None, None, None
+    payload_fingerprint = await asyncio.to_thread(_fingerprint_chat_request, request)
     try:
         reservation = registry.reserve(
             request_id=request_id,
             request_kind="chat",
             context_identity=request.session_id,
-            payload_fingerprint=fingerprint_request_payload(
-                request.model_dump(mode="json", exclude={"request_id"})
-            ),
+            payload_fingerprint=payload_fingerprint,
         )
     except RequestLifecycleValidationError as exc:
         raise HTTPException(
@@ -468,8 +473,10 @@ def _visible_chat_turn(
     metadata = request.vision_automation
     omission_committed = bool(
         metadata is not None
-        and metadata.source_count > 0
-        and metadata.retained_tick_count > 0
+        and (
+            (metadata.source_count > 0 and metadata.retained_tick_count > 0)
+            or metadata.binding.cleanup_token is not None
+        )
     )
     staged_assets = chat_session.stage_display_assets(
         turn_index=turn_index,
@@ -905,7 +912,8 @@ async def _create_chat_completion(
         if request.session_id is not None else None)
     final_messages = _prepare_chat_messages_for_llm(messages, canonical_messages)
     try:
-        validate_chat_vision_request(
+        await asyncio.to_thread(
+            validate_chat_vision_request,
             final_messages,
             get_config(),
             metadata=request.vision_automation,
@@ -927,7 +935,7 @@ async def _create_chat_completion(
             raise HTTPException(status_code=503, detail="模型服务不可用")
 
     req_id = request.request_id or create_request_id()
-    registry, lifecycle_token, duplicate_response = _reserve_chat_lifecycle(
+    registry, lifecycle_token, duplicate_response = await _reserve_chat_lifecycle(
         raw_request, request, req_id
     )
     if duplicate_response is not None:

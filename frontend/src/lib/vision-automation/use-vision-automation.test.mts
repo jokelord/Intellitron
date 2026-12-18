@@ -2064,3 +2064,248 @@ test('auth loss and regrant preserve existing cleanup token and its original con
     assert.equal(await adapter.stageCleanupSend({...binding,contextId:'replacement-context'},'replacement-cleanup-request'),null);
   }finally{renderer.unmount();await adapter.controller.dispose();globalThis.fetch=previous;}
 });
+
+test("post-Abort cleanup send propagates manualImageCount and re-stages when manual count or messages change", async () => {
+  let messages = [historyMessage()];
+  const controller = createVisionAutomationController(createOptions({
+    getMessages: () => messages,
+    commitMessages: (next) => { messages = next; },
+  }));
+  await controller.start(binding);
+  await controller.send("accepted image block");
+  await controller.abort();
+
+  const first = await controller.stageCleanupSend(binding, "cleanup-manual-0001", 2);
+  assert.ok(first);
+  assert.equal(first.visionAutomation.manual_image_count, 2);
+  const cleanupToken = first.visionAutomation.binding.cleanup_token;
+  assert.equal(first.beginAttempt(), true);
+  first.finishAttempt();
+
+  // Changing manualImageCount discards the stale stage and re-stages cleanly with the same cleanupToken.
+  const resized = await controller.stageCleanupSend(binding, "cleanup-manual-0002", 0);
+  assert.ok(resized);
+  assert.notEqual(resized, first);
+  assert.equal(resized.requestId, "cleanup-manual-0002");
+  assert.equal(resized.visionAutomation.manual_image_count, 0);
+  assert.equal(resized.visionAutomation.binding.cleanup_token, cleanupToken);
+  assert.throws(
+    () => first.commitAccepted({ type: "request_accepted", requestId: first.requestId }),
+    /discarded/,
+  );
+
+  // Changing conversation history (e.g. /compact) also discards the stale stage and re-stages fresh.
+  messages = [{ id: "compact-summary", role: "assistant", content: "summary", timestamp: new Date(0) }];
+  const afterCompact = await controller.stageCleanupSend(binding, "cleanup-manual-0003", 0);
+  assert.ok(afterCompact);
+  assert.notEqual(afterCompact, resized);
+  assert.equal(afterCompact.requestId, "cleanup-manual-0003");
+  assert.equal(afterCompact.visionAutomation.binding.cleanup_token, cleanupToken);
+  assert.equal(afterCompact.commitAccepted({ type: "request_accepted", requestId: "cleanup-manual-0003" }), true);
+  assert.equal(controller.getState().cleanupPending, null);
+  await controller.dispose();
+});
+
+test("Agent cleanup token stays pending when backend reports visionAutomationCleanupConsumed=false and consumes on next omission", async () => {
+  const agentBinding: AutomationBinding = {
+    ...binding,
+    mode: "agent",
+    contextId: "agent-session-sync-1",
+  };
+  let messages = [historyMessage()];
+  const submittedTokens: Array<string | undefined> = [];
+  let acceptCalls = 0;
+  const controller = createVisionAutomationController(createOptions({
+    getMessages: () => messages,
+    commitMessages: (next) => { messages = next; },
+    registerAgentAbort: async () => undefined,
+    submit: async ({ lifecycle, requestId, visionAutomation }) => {
+      submittedTokens.push(visionAutomation.binding.cleanup_token);
+      acceptCalls += 1;
+      await lifecycle.onRequestAccepted({
+        type: "request_accepted",
+        requestId,
+        ...(visionAutomation.binding.cleanup_token === undefined
+          ? {}
+          : { visionAutomationCleanupConsumed: acceptCalls >= 3 }),
+      });
+      await lifecycle.onStableTerminal({ requestId, status: "terminal" });
+    },
+  }));
+  await controller.start(agentBinding);
+  await controller.send("first automation turn");
+  await controller.abort();
+
+  // Ordinary post-Abort cleanup turn accepted with visionAutomationCleanupConsumed=false (0 image blocks in memory).
+  const cleanup = await controller.stageCleanupSend(agentBinding, "cleanup-sync-0001", 0);
+  assert.ok(cleanup);
+  const token = cleanup.visionAutomation.binding.cleanup_token;
+  assert.equal(cleanup.commitAccepted({
+    type: "request_accepted",
+    requestId: "cleanup-sync-0001",
+    visionAutomationCleanupConsumed: false,
+  }), true);
+  assert.ok(controller.getState().cleanupPending, "unconsumed Agent cleanup token must remain pending");
+
+  // Re-arming automation inherits the same cleanup token, keeps it when backend reports false,
+  // and consumes it once backend reports true.
+  const rearmed: AutomationBinding = { ...agentBinding, automationTaskId: "task-00000000002" };
+  await controller.start(rearmed);
+  assert.equal(await controller.send("re-armed turn 1"), true);
+  assert.ok(controller.getState().cleanupPending);
+  assert.equal(await controller.send("re-armed turn 2"), true);
+  assert.equal(controller.getState().cleanupPending, null);
+  assert.deepEqual(submittedTokens, [undefined, token, token]);
+  await controller.dispose();
+});
+
+test("pre-accept status query failure exposes Retry Status and commits delayed acceptance on retryStatus", async () => {
+  let statusChecks = 0;
+  const acceptedNotifications: string[] = [];
+  const terminalNotifications: string[] = [];
+  const controller = createVisionAutomationController(createOptions({
+    getRequestStatus: async (requestId) => {
+      statusChecks += 1;
+      if (statusChecks === 1) throw new Error("network down");
+      return { requestId, status: "running" };
+    },
+    waitForRequestTerminal: async (requestId) => ({ requestId, status: "terminal" }),
+    onRequestAccepted: (requestId) => { acceptedNotifications.push(requestId); },
+    onStableTerminal: (requestId) => { terminalNotifications.push(requestId); },
+    submit: async ({ lifecycle }) => {
+      await lifecycle.onTransportEof();
+    },
+  }));
+
+  await controller.start(binding);
+  assert.equal(await controller.send("pre-accept ambiguous disconnect"), false);
+  assert.equal(controller.getState().phase, "retryable_submit_error");
+  assert.equal(controller.canRetryStatus(), true);
+  assert.equal(controller.canRetrySubmit(), false);
+
+  const recovered = await controller.retryStatus();
+  assert.equal(recovered?.status, "terminal");
+  assert.equal(acceptedNotifications.length, 1);
+  assert.equal(terminalNotifications.length, 1);
+  assert.equal(controller.getState().phase, "capturing");
+  assert.equal(controller.canRetryStatus(), false);
+  await controller.dispose();
+});
+
+test("empty-bundle send and local prepareVisionPayload failure recover cleanly without stranding in retryable_submit_error", async () => {
+  // 1. Empty-bundle send before tick 0 finishes throws without exiting capturing phase.
+  const firstFrameGate = deferred<ImageResource>();
+  const delayedSource: CaptureSource = {
+    descriptor,
+    capture: () => firstFrameGate.promise.then((resource) => ({
+      source: descriptor,
+      resource,
+      capturedAtMs: 1,
+    })),
+    onEnded: () => () => {},
+    dispose: () => undefined,
+  };
+  const delayedController = createVisionAutomationController(createOptions({
+    acquireSources: async () => [delayedSource],
+  }));
+  const startPromise = delayedController.start(binding);
+  await Promise.resolve();
+  assert.equal(delayedController.getState().phase, "capturing");
+  await assert.rejects(() => delayedController.send("too early"), /complete bundle/i);
+  assert.equal(delayedController.getState().phase, "capturing");
+  assert.match(delayedController.getRecoveryError() ?? "", /complete bundle/i);
+  firstFrameGate.resolve(new OwnedImageResource(new Blob(["jpeg"], { type: "image/jpeg" })));
+  await startPromise;
+  assert.equal(delayedController.getBundles().length, 1);
+  assert.equal(delayedController.getRecoveryError(), null);
+  await delayedController.dispose();
+
+  // 2. Local prepareVisionPayload failure (manual payload budget overflow) returns cleanly to capturing.
+  let manualDataUrls: string[] = [];
+  let submits = 0;
+  const budgetController = createVisionAutomationController(createOptions({
+    config: { ...config, maxEncodedPayloadBytes: 64, maxRequestBodyBytes: 128 },
+    getManualDataUrls: () => manualDataUrls,
+    submit: async () => { submits += 1; },
+  }));
+  await budgetController.start(binding);
+  manualDataUrls = [`data:image/jpeg;base64,${"A".repeat(128)}`];
+  assert.equal(await budgetController.send("oversized manual image"), false);
+  assert.equal(submits, 0);
+  assert.equal(budgetController.getState().phase, "capturing");
+  assert.equal(budgetController.canRetryStatus(), false);
+  assert.equal(budgetController.canRetrySubmit(), false);
+  assert.match(budgetController.getRecoveryError() ?? "", /encoded payload budget/i);
+  assert.equal(budgetController.getBundles().length, 1);
+  await budgetController.dispose();
+});
+
+test("oversized manual images while armed do not throw RangeError in setManualImageCount or useVisionAutomation", async () => {
+  let manualDataUrls = ["data:image/jpeg;base64,AA=="];
+  let adapter!: ReturnType<typeof useVisionAutomation>;
+  const options = createOptions({
+    config: { ...config, maxEncodedPayloadBytes: 100, maxRequestBodyBytes: 256 },
+    getManualDataUrls: () => manualDataUrls,
+  });
+  function Harness({ rev }: { rev: number }) {
+    adapter = useVisionAutomation({ ...options, disposeOnUnmount: false });
+    return React.createElement("div", null, String(rev));
+  }
+  const renderer = createRenderer(React.createElement(Harness, { rev: 0 }));
+  try {
+    await adapter.start(binding);
+    renderer.flush();
+    // Replace manual image without changing count -> exceeds maxEncodedPayloadBytes, must NOT throw!
+    manualDataUrls = [`data:image/jpeg;base64,${"A".repeat(200)}`];
+    assert.doesNotThrow(() => {
+      renderer.update(React.createElement(Harness, { rev: 1 }));
+      renderer.flush();
+    });
+    assert.match(adapter.controller.getRecoveryError() ?? "", /encoded payload budget/i);
+
+    // Replace again back within budget -> error clears cleanly.
+    manualDataUrls = ["data:image/jpeg;base64,BB=="];
+    renderer.update(React.createElement(Harness, { rev: 2 }));
+    renderer.flush();
+    assert.equal(adapter.controller.getRecoveryError(), null);
+  } finally {
+    renderer.unmount();
+    await adapter.controller.dispose();
+  }
+});
+
+test("manual budget warning during captureDuringInference does not falsely enable Retry Status", async () => {
+  let manualDataUrls: string[] = [];
+  const terminalGate = deferred<void>();
+  const controller = createVisionAutomationController(createOptions({
+    config: {
+      ...config,
+      captureDuringInference: true,
+      maxEncodedPayloadBytes: 100,
+      maxRequestBodyBytes: 256,
+    },
+    getManualDataUrls: () => manualDataUrls,
+    submit: async ({ lifecycle, requestId }) => {
+      await lifecycle.onRequestAccepted({ type: "request_accepted", requestId });
+      await terminalGate.promise;
+      await lifecycle.onStableTerminal({ requestId, status: "terminal" });
+    },
+  }));
+  await controller.start(binding);
+  const sending = controller.send("in-flight streaming turn");
+  await waitFor(() => controller.getState().phase === "capturing_during_model");
+
+  manualDataUrls = [`data:image/jpeg;base64,${"A".repeat(200)}`];
+  controller.setManualImageCount(1);
+  assert.match(controller.getRecoveryError() ?? "", /encoded payload budget/i);
+  assert.equal(controller.canRetryStatus(), false);
+
+  manualDataUrls = [];
+  controller.setManualImageCount(0);
+  assert.equal(controller.getRecoveryError(), null);
+  assert.equal(controller.canRetryStatus(), false);
+
+  terminalGate.resolve();
+  assert.equal(await sending, true);
+  await controller.dispose();
+});

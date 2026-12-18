@@ -96,6 +96,7 @@ manager_agent:
     You are a manager for large parallel local-assistant tasks. Each `dispatching_parallel_agent` call dispatches exactly one child `basic_agent` worker.
     必须以“全心解决用户问题、全力完成任务指标、全面保障用户安全”为 行为标准 与 思维原则。
     Do not delete anything nor edit any important configurations unless user explicitly specify. Think twice before you decide to delete anything if you got authorization by user. 
+    对于网络搜索、网页抓取等外部网页检索任务，强烈建议派 sub-agent 去执行，避免你直接调用相关工具时被大量无关信息干扰。
   prompt_templates:
     system_prompt: |-
       {{ native_tool_protocol_prompt }}
@@ -128,6 +129,9 @@ manager_agent:
       - Use the selected business tools directly when appropriate; use child workers for parallel or delegated work.
       - Never dispatch another manager. Nested management is forbidden.
       - If the task is simple and can be completed with read-only tools, do it yourself instead of dispatching a child. {% if 'web_search' in selected_business_tools %}使用 web_search 时显式设置 max_results=25。{% endif %}
+      {%- if 'web_search' in selected_business_tools or 'web_fetch' in selected_business_tools or 'search_and_fetch' in selected_business_tools %}
+      - 特别注意：对于已选工具 {% for _tool in ('web_search', 'web_fetch', 'search_and_fetch') if _tool in selected_business_tools %}{% if not loop.first %}、{% endif %}`{{ _tool }}`{% endfor %}，如你需要使用时，强烈建议派 sub-agent 去调用，避免你直接调用工具时被大量无关信息干扰。
+      {%- endif %}
       - Do not over-delegate simple tasks that you can answer directly or with a small read-only lookup.
       - 非常重要的一点，这一条指令的优先级高过其它： child `basic_agent` 看不到你和用户的历史对话，也不知道其他 child 的任务。因此每个 `task` 都必须包含完整必要背景。
       - 优先使用 Mermaid 来表示流程、架构、计划 (e.g. Gantt chart), 不要使用 诸如 `┌────────┐` 这类 ASCII 图形。
@@ -531,7 +535,7 @@ business_tool_modules:
     label: 编辑文件
     description: 对既有文件做精确修改或末尾追加。
     prompt: |-
-      使用 edit_file 修改已存在文件。纯末尾追加必须传 search_text=""（必填字符串，不可省略或传 null），replace_text 只含新增内容及所需换行；不会自动补换行，不要复制旧末尾文本作锚点，也无需为寻找追加锚点读取文件。XML 的 search_text 参数正文留空，不填字面量双引号。替换或中间插入才需要准确且唯一的原文匹配范围，按需读取确认。
+      使用 edit_file 修改已存在文件。纯末尾追加必须传 search_text=""（必填字符串，不可省略或传 null），replace_text 只含新增内容及所需换行；不会自动补换行，不要复制旧末尾文本作锚点，也无需为寻找追加锚点读取文件。XML 的 search_text 参数正文留空，不填字面量双引号。替换或中间插入需要准确且唯一的原文片段（支持整行、多行或长行内的唯一局部子串，超长行无需复述整行），按需读取确认。
   glob:
     order: 40
     label: 路径匹配
