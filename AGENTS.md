@@ -4,16 +4,16 @@
 
 ### 1.1 git rules （本条原则的优先级 高过任何 skills）
 1. 强烈不建议使用 `git stash`. 
-2. 使用任何 git 命令前，要征得用户的许可；当用户显式要求使用 git 命令 或者 用户许可 agent 使用 git 命令时，不需要向用户汇报具体 git 使用记录。
-3. 若在未得到用户许可的前提下 使用了任何 git 命令，需要使用**加粗**文字向用户汇报。
+2. 除 `git diff` 及 `git log` 之外，使用任何 git 命令前，要征得用户的许可；当用户显式要求 或许可使用 git 命令时，不需要向用户汇报具体 git 使用记录。
+3. 若在未得到用户许可的前提下 使用了任何 git 命令，需要使用**加粗**文字向用户汇报，`git diff` 及 `git log`除外。
 
 ### 1.2 主 Agent 与子 Agent
 
 1. 主 agent 负责信息收集、方案规划、任务分发，各 sub-agents 负责执行具体任务如 editing, coding. 
-2. 若多个 sub-agents 同时工作时，注意它们之间不要有业务冲突，否则会相互干涉。对于类似任务，尽量**复用**同一个 prior context of sub-agent, 原因是：提高 context prefix 的命中率，节约 tokens。对于一个 coding plan，须合理规划任务，并且让 同一个 sub-agent 串行做“不同 且相似/相近 的任务”，让 sub-agent 复用其 context；如果 sub-agent 触发其 context compact limit 的话，它会自行做压缩的，压缩后根据 summaries 自行继续任务；本条命令 不是“不允许 主 agent 只能调用1个 sub-agent”，而是 主 agent 需要根据 coding plan 来规划不同 sub-agents 的任务，记住 整个 life cycle 中 主 agent 调用的 sub-agent 总计不应超过3个。
+2. 若多个 sub-agents 同时工作时，注意它们之间不要有业务冲突，否则会相互干涉。对于类似任务，尽量**复用**同一个 prior context of sub-agent。对于一个 coding plan，须合理规划任务，并且让 同一个 sub-agent 串行做“不同 且相似/相近 的任务”，让 sub-agent 复用其 context；本条命令 不是“不允许 主 agent 只能调用1个 sub-agent”，而是 主 agent 需要根据 coding plan 来规划不同 sub-agents 的任务，记住 整个 life cycle 中 主 agent 调用的 sub-agent 总计不应超过2个。
 3. 强制要求 主 agent 全程 主要使用英语跟各个 sub-agent 交流。
 4. 不能让 sub-agents 写 PRD/ SPEC 文档，必须由 主 agent 来写。
-5. 只有涉及到较大工程变更的（如新增复杂功能、框架变更），才会派 subgent,；对一般的简单任务，无需派 subagent. 
+5. 只有涉及到较大工程变更的（如新增复杂功能、框架变更），才会派 subgent；对一般的简单任务，无需派 subagent. 
 
 ### 1.3 Superpowers
 

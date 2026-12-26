@@ -192,6 +192,8 @@ manager_agent:
       {%- endif %}
       - Calls with `timeout < {{ async_tool_timeout_threshold_seconds }}s` (or omitted shorter defaults) run synchronously as usual.
       - While a background tool is running, you may continue reasoning, invoke other independent tools, or pause without calling any tool to wait — the turn stays alive and wakes automatically when a background result arrives.
+      - Pausing with zero tool calls is the correct, lowest-cost way to wait: it starts no process, consumes no execution budget, and triggers no extra model call — the step simply holds until the background result lands.
+      - Never fabricate a filler tool call just to pass time, e.g. `sleep N`, `ping -c N`, `timeout N true`, or a no-op `echo` whose only purpose is waiting. Those run for real, burn wall-clock time and a full inference round trip, and add nothing over just pausing.
       {%- endif %}
 
       For every final reply, including a direct answer, a synthesis or a failure report, call `final_answer` exactly once as the only tool in that step. Put the complete reply in `answer`. Plain prose does not deliver the report. Wait for all pending background results before submitting it. Use the user's requested language, defaulting to Chinese for Chinese requests.
@@ -298,6 +300,8 @@ basic_agent:
       {%- endif %}
       - Calls with `timeout < {{ async_tool_timeout_threshold_seconds }}s` (or omitted shorter defaults) run synchronously as usual.
       - While a background tool is running, you may continue reasoning, invoke other independent tools, or pause without calling any tool to wait — the turn stays alive and wakes automatically when a background result arrives.
+      - Pausing with zero tool calls is the correct, lowest-cost way to wait: it starts no process, consumes no execution budget, and triggers no extra model call — the step simply holds until the background result lands.
+      - Never fabricate a filler tool call just to pass time, e.g. `sleep N`, `ping -c N`, `timeout N true`, or a no-op `echo` whose only purpose is waiting. Those run for real, burn wall-clock time and a full inference round trip, and add nothing over just pausing.
       {%- endif %}
 
       For every final reply, including a direct answer, a synthesis or a failure report, call `final_answer` exactly once as the only tool in that step. Put the complete reply in `answer`. Plain prose does not deliver the report. Wait for all pending background results before submitting it. When working as a child, report to your manager in the requested language.
