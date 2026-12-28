@@ -419,8 +419,45 @@ class TestSearchAndFetchImpl:
         result = search_and_fetch_impl("nonexistent query")
 
         assert "共找到 0 个结果" in result
+        assert "不可用/受限搜索引擎" not in result
         assert "=== 搜索结束 ===" in result
         mock_fetch.assert_not_called()
+
+    @patch("backend.tools.search_and_fetch._fetch_single")
+    @patch("backend.tools.search_and_fetch._do_search_internal")
+    def test_empty_search_results_surfaces_unresponsive_engines(self, mock_search, mock_fetch):
+        """When SearXNG returns 0 results with unresponsive_engines, surface diagnostics."""
+        from backend.tools.search_and_fetch import search_and_fetch_impl
+        from backend.tools.web_tools import _SearXNGResults
+
+        mock_search.return_value = _SearXNGResults(
+            [],
+            unresponsive_engines=[("google", "CAPTCHA"), ("duckduckgo", "Too Many Requests")],
+        )
+
+        result = search_and_fetch_impl("rate limited query")
+
+        assert '=== 搜索结果: "rate limited query" ===' in result
+        assert "共找到 0 个结果" in result
+        assert "不可用/受限搜索引擎: google (CAPTCHA), duckduckgo (Too Many Requests)" in result
+        assert "=== 搜索结束 ===" in result
+        mock_fetch.assert_not_called()
+
+    @patch("backend.tools.search_and_fetch._fetch_single")
+    @patch("backend.tools.search_and_fetch._do_search_internal")
+    def test_max_results_none_falls_back_to_twenty_five(self, mock_search, mock_fetch):
+        """Explicit max_results=None should fall back to default 25 instead of returning error."""
+        from backend.tools.search_and_fetch import search_and_fetch_impl
+
+        mock_search.return_value = [
+            {"title": "Site 1", "url": "https://site1.example", "description": "Desc 1"}
+        ]
+        mock_fetch.return_value = "Page content"
+
+        result = search_and_fetch_impl("none max results", max_results=None)
+
+        assert mock_search.call_args.kwargs["max_results"] == 25
+        assert "共找到 1 个结果，成功抓取 1 个" in result
 
     @patch("backend.tools.search_and_fetch._fetch_single")
     @patch("backend.tools.search_and_fetch._do_search_internal")

@@ -182,7 +182,7 @@ ref_src/
 # searXNG 部署相关
 deploy/searxng/dc
 deploy/searxng/backups
-deploy/searxng/backups/
+deploy/searxng/backups/*
 /deploy/searxng/core-config/settings.yml
 
 # skills

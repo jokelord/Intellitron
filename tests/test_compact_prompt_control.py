@@ -122,3 +122,19 @@ def test_build_compact_control_instruction_does_not_use_internal_model_aliases()
 
     assert "LLM-C" not in text
     assert "LLM-X" not in text
+
+
+def test_compaction_excludes_mailbox_notifications():
+    from backend.config import ConfigLoader
+
+    cfg = ConfigLoader().load(reload=True)
+    compaction = cfg.agent_prompts.compaction
+    assert "<background_tool_result>" in compaction.compact_user_instruction
+    assert "<agent_mailbox_message>" in compaction.compact_user_instruction
+    assert "<background_tool_result>" in compaction.compact_control_user_instruction
+    assert "<agent_mailbox_message>" in compaction.compact_control_user_instruction
+
+    built = build_compact_control_instruction(compaction)
+    assert "<background_tool_result>" in built
+    assert "<agent_mailbox_message>" in built
+

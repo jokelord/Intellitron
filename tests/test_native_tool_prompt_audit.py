@@ -125,7 +125,7 @@ def test_web_search_omitted_result_count_preserves_documented_default(monkeypatc
     # still receives the generated session wrapper's omitted arguments.
     monkeypatch.setattr(web_tools, "_search_with_searxng", capture_search)
     all_tools["web_search"].forward(query="native schema audit")
-    assert captured["max_results"] == 80
+    assert captured["max_results"] == 25
 
 
 @pytest.mark.parametrize("profile", ["coordinator_1", "coordinator_2", "manager_agent",

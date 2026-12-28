@@ -15,6 +15,7 @@ from backend.tools.web_tools import (
     AbortError,
     _clamp_tool_timeout,
     _fetch_webpage_content,
+    _format_unresponsive_engines,
     _get_config,
     _search_with_searxng,
 )
@@ -172,7 +173,7 @@ def _parse_search_results(raw_text: str) -> list[dict]:
 
 def _do_search_internal(
     query: str,
-    max_results: int = 80,
+    max_results: int = 25,
     timeout: float = 15,
     check_abort: Optional[Callable] = None,
     on_result: Optional[Callable] = None,
@@ -244,12 +245,15 @@ def search_and_fetch_impl(
     # --- Empty query & max_results guards ---
     if not query or not query.strip():
         return "错误: 搜索查询不能为空"
+    if max_results is None:
+        max_results = 25
     if isinstance(max_results, bool) or not isinstance(max_results, int) or max_results <= 0:
         return "错误: max_results 必须为正整数"
 
     # --- Step 1 & 2: Stream search results into the fetch pool ---
     search_results: list[dict] = []
     fetch_outcomes: list[dict] = []
+    unresponsive_engines: list[tuple[str, str]] = []
     indexed_results: dict[int, dict] = {}
     future_to_idx: dict = {}
     content_fallback = _get_fetch_content_fallback()
@@ -292,6 +296,10 @@ def search_and_fetch_impl(
                 return "搜索已被用户中止"
             except Exception as exc:
                 return f'=== 搜索结果: "{query}" ===\n搜索失败: {exc}\n=== 搜索结束 ==='
+
+            unresponsive_engines = list(
+                getattr(returned_results, "unresponsive_engines", ()) or ()
+            )
 
             if check_abort and check_abort():
                 return "搜索已被用户中止"
@@ -368,6 +376,10 @@ def search_and_fetch_impl(
         f"超时 {timeout_count} 个，失败 {fail_count} 个，"
         f"摘要兜底 {snippet_fallback_count} 个"
     )
+    if total == 0 and unresponsive_engines:
+        lines.append(
+            f"不可用/受限搜索引擎: {_format_unresponsive_engines(unresponsive_engines)}"
+        )
     lines.append("")
 
     for i, outcome in enumerate(fetch_outcomes, start=1):

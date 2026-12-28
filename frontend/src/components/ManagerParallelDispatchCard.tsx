@@ -1,6 +1,6 @@
 'use client';
 
-import type { ManagerParallelChildView } from '@/lib/message-types';
+import type { AgentMessageView, ManagerParallelChildView } from '@/lib/message-types';
 
 interface ManagerParallelDispatchCardProps {
   dispatchId: string;
@@ -15,6 +15,18 @@ const STATUS_STYLES: Record<ManagerParallelChildView['status'], string> = {
   failed: 'bg-red-100 text-red-800 dark:bg-red-900/40 dark:text-red-200',
   aborted: 'bg-zinc-100 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-200',
   timeout: 'bg-orange-100 text-orange-800 dark:bg-orange-900/40 dark:text-orange-200',
+};
+
+const DELIVERY_STATE_LABELS: Record<AgentMessageView['deliveryState'], string> = {
+  queued: '已发送',
+  delivered: 'delivered',
+  delivery_failed: 'delivery_failed',
+};
+
+const DELIVERY_STATE_STYLES: Record<AgentMessageView['deliveryState'], string> = {
+  queued: 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300',
+  delivered: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-200',
+  delivery_failed: 'bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-200',
 };
 
 function truncatePreview(value: string | undefined, maxLength: number): string | undefined {
@@ -53,8 +65,10 @@ export default function ManagerParallelDispatchCard({
           const finalPreview = truncatePreview(child.finalPreview, 160);
           const error = truncatePreview(child.error, 160);
 
+          const rowKey = child.assignmentId ?? `${child.dispatchId}:${child.callId}:${child.childRunId}`;
+
           return (
-            <div key={child.childRunId} className="space-y-2 px-4 py-3">
+            <div key={rowKey} className="space-y-2 px-4 py-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="min-w-0">
                   <div className="truncate text-sm font-medium">{child.childName}</div>
@@ -77,6 +91,54 @@ export default function ManagerParallelDispatchCard({
               </div>
               {assignedTask && (
                 <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">{assignedTask}</p>
+              )}
+              {child.messages && child.messages.length > 0 && (
+                <details className="rounded-xl border border-slate-200 bg-white/80 px-3 py-2 dark:border-slate-700 dark:bg-slate-950/40">
+                  <summary className="cursor-pointer select-none text-xs font-medium text-slate-700 dark:text-slate-200">
+                    Messages ({child.messages.length})
+                  </summary>
+                  <div className="mt-2 space-y-2">
+                    {child.messages.map((msg) => (
+                      <div
+                        key={msg.messageId}
+                        className="rounded-lg border border-slate-200/80 bg-slate-50/70 px-2.5 py-2 text-xs dark:border-slate-700/80 dark:bg-slate-900/70"
+                      >
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-medium text-slate-800 dark:text-slate-100">
+                            {msg.direction === 'manager_to_child'
+                              ? `Manager → ${msg.childName || child.childName}`
+                              : `${msg.childName || child.childName} → Manager`}
+                          </span>
+                          <span className="rounded-full bg-indigo-100 px-2 py-0.5 text-[11px] font-medium text-indigo-700 dark:bg-indigo-900/40 dark:text-indigo-200">
+                            {msg.messageKind}
+                          </span>
+                          <span
+                            data-delivery-state={msg.deliveryState}
+                            title={msg.deliveryState}
+                            className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${DELIVERY_STATE_STYLES[msg.deliveryState]}`}
+                          >
+                            {DELIVERY_STATE_LABELS[msg.deliveryState]}
+                          </span>
+                          {msg.replyTo && (
+                            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                              reply to {msg.replyTo}
+                            </span>
+                          )}
+                        </div>
+                        {msg.text && (
+                          <p className="mt-1 whitespace-pre-wrap break-words text-xs leading-relaxed text-slate-700 dark:text-slate-200">
+                            {msg.text}
+                          </p>
+                        )}
+                        {msg.failureReason && (
+                          <p className="mt-1 text-[11px] text-red-700 dark:text-red-300">
+                            {msg.failureReason}
+                          </p>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </details>
               )}
               {finalPreview && (
                 <p className="rounded-xl bg-emerald-50 px-3 py-2 text-xs leading-relaxed text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-200">

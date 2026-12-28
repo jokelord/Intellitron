@@ -124,6 +124,8 @@ cd deploy/searxng
 ./dc down && ./dc up -d
 ```
 
+同时建议用 `./dc logs --tail=100 core` 确认当前 10808 代理出口 IP 是否仍频繁触发 Google/Startpage/DDG CAPTCHA
+
 ### 3. 教材里的 `./dc` 能不能继续用
 
 可以。

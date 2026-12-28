@@ -60,6 +60,7 @@ class OrchestrationProgress:
     orchestration_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     started_at: float = field(default_factory=time.monotonic)
     statuses: dict[str, str] = field(default_factory=dict)
+    _done_emitted: bool = field(default=False, repr=False)
 
     def event(self, event_type: str, **fields) -> dict:
         return {
@@ -70,9 +71,12 @@ class OrchestrationProgress:
         }
 
     def done_if_settled(self) -> list[dict]:
+        if self._done_emitted:
+            return []
         statuses = list(self.statuses.values())
         if len(statuses) != self.total_tools or "running" in statuses:
             return []
+        self._done_emitted = True
         return [self.event(
             "orchestration_done",
             total_tools=self.total_tools,

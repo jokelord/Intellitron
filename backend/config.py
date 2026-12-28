@@ -549,6 +549,8 @@ class WebToolsConfig:
     searxng_language: str = "all"
     searxng_safe_search: int = 0
     searxng_max_pages: int = 3
+    searxng_max_concurrency: int = 2
+    searxng_page_delay_seconds: float = 0.3
     searxng_categories: List[str] = field(default_factory=list)
     searxng_engines: List[str] = field(default_factory=list)
     searxng_api_token: Optional[str] = None
@@ -592,6 +594,9 @@ class WebToolsConfig:
     crawl4ai_retry_count: int = 0
     crawl4ai_enable_stealth: bool = True
     crawl4ai_magic: bool = False
+    crawl4ai_viewport_width: int = 1366
+    crawl4ai_viewport_height: int = 768
+    crawl4ai_user_agent: Optional[str] = None
 
 
 @dataclass
@@ -633,6 +638,22 @@ class AsyncToolExecutionConfig:
 
 
 @dataclass
+class AgentMailboxConfig:
+    """Per-recipient pending queue and message length limits for Agent Mailbox."""
+
+    max_pending_messages_per_recipient: int = 64
+    max_message_chars: int = 4096
+
+    def __post_init__(self) -> None:
+        for field_name in ("max_pending_messages_per_recipient", "max_message_chars"):
+            value = getattr(self, field_name)
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(
+                    f"agent.mailbox.{field_name} must be a positive integer"
+                )
+
+
+@dataclass
 class AgentConfig:
     """Agent 工具调用配置"""
 
@@ -643,6 +664,7 @@ class AgentConfig:
     async_tool_execution: AsyncToolExecutionConfig = field(
         default_factory=AsyncToolExecutionConfig
     )
+    mailbox: AgentMailboxConfig = field(default_factory=AgentMailboxConfig)
     agent_mode: str = "tool_calling"  # 仅支持 tool_calling；旧值 code 会兼容映射
     entry_agent_name: str = "manager_agent"
     enabled_agent_profiles: List[str] = field(
@@ -2321,6 +2343,15 @@ class ConfigLoader:
             raise ValueError(
                 "agent.async_tool_execution.timeout_threshold_seconds must be finite and positive"
             )
+        raw_mailbox = self._get("agent", "mailbox", {})
+        if not isinstance(raw_mailbox, dict):
+            raise ValueError("agent.mailbox must be a mapping")
+        max_pending = raw_mailbox.get("max_pending_messages_per_recipient", 64)
+        max_chars = raw_mailbox.get("max_message_chars", 4096)
+        mailbox_config = AgentMailboxConfig(
+            max_pending_messages_per_recipient=max_pending,
+            max_message_chars=max_chars,
+        )
         agent_config = AgentConfig(
             enabled=self._get_bool("agent", "enabled", True),
             tool_feedback_omission=ToolFeedbackOmissionConfig(
@@ -2330,6 +2361,7 @@ class ConfigLoader:
                 enabled=async_tool_enabled,
                 timeout_threshold_seconds=async_threshold_seconds,
             ),
+            mailbox=mailbox_config,
             agent_mode=normalize_agent_mode(raw_agent_mode),
             entry_agent_name=self._get("agent", "entry_agent_name", "manager_agent")
             or "manager_agent",
@@ -2552,6 +2584,13 @@ class ConfigLoader:
         else:
             fetch_block_markers = []
 
+        raw_crawl4ai_user_agent = self._get("web_tools", "crawl4ai_user_agent")
+        crawl4ai_user_agent = (
+            raw_crawl4ai_user_agent.strip() or None
+            if isinstance(raw_crawl4ai_user_agent, str)
+            else None
+        )
+
         return WebToolsConfig(
             provider=provider,
             enable_wikipedia=self._get_bool("web_tools", "enable_wikipedia", True),
@@ -2573,6 +2612,12 @@ class ConfigLoader:
             searxng_language=self._coerce_str(searxng.get("language"), "all"),
             searxng_safe_search=self._coerce_int(searxng.get("safe_search"), 0),
             searxng_max_pages=self._coerce_int(searxng.get("max_pages"), 3),
+            searxng_max_concurrency=self._coerce_fetch_positive_count(
+                searxng.get("max_concurrency"), 2
+            ),
+            searxng_page_delay_seconds=self._coerce_fetch_float(
+                searxng.get("page_delay_seconds"), 0.3, allow_zero=True
+            ),
             searxng_categories=self._coerce_str_list(
                 searxng.get("categories"), []
             ),
@@ -2742,6 +2787,13 @@ class ConfigLoader:
                 if self._get_bool("web_tools", "crawl4ai_magic", False) is None
                 else self._get_bool("web_tools", "crawl4ai_magic", False)
             ),
+            crawl4ai_viewport_width=self._coerce_fetch_positive_count(
+                self._get("web_tools", "crawl4ai_viewport_width"), 1366
+            ),
+            crawl4ai_viewport_height=self._coerce_fetch_positive_count(
+                self._get("web_tools", "crawl4ai_viewport_height"), 768
+            ),
+            crawl4ai_user_agent=crawl4ai_user_agent,
         )
 
     def _parse_sglang_config(self) -> SGLangConfig:

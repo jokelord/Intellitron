@@ -7,6 +7,7 @@ The browser and crawler stay alive across batches. No dependency source edits.
 import asyncio
 from collections import deque
 import inspect
+import re
 import time
 import urllib.parse
 import uuid
@@ -18,6 +19,119 @@ def _normalise_fetch_proxy(value):
         return None
     proxy = str(value).strip()
     return proxy or None
+
+
+def _resolve_positive_int(value, default: int) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        parsed = int(value)
+        return parsed if parsed > 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _normalise_optional_str(value):
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _infer_platform_from_ua(user_agent: str) -> str:
+    lowered = (user_agent or '').lower()
+    if 'windows' in lowered:
+        return 'Win32'
+    if 'macintosh' in lowered or 'mac os x' in lowered:
+        return 'MacIntel'
+    return 'Linux x86_64'
+
+
+def _generate_client_hints(user_agent: str) -> str:
+    try:
+        from crawl4ai.user_agent_generator import UAGen
+        hint = (UAGen.generate_client_hints(user_agent) or '').strip()
+        if hint and hint != '""':
+            return hint
+    except Exception:
+        pass
+    match = re.search(r'Chrome/(\d+)', user_agent or '')
+    if match:
+        major = match.group(1)
+        return f'"Chromium";v="{major}", "Not_A Brand";v="8", "Google Chrome";v="{major}"'
+    return ''
+
+
+def _align_crawler_fingerprint(crawler, *, configured_ua, enable_stealth):
+    """Align Crawl4AI UA, Client Hints, Accept-Language, and playwright-stealth with the running browser."""
+    manager = getattr(getattr(crawler, 'crawler_strategy', None), 'browser_manager', None)
+    browser_config = getattr(crawler, 'browser_config', None) or getattr(manager, 'config', None)
+
+    resolved_ua = configured_ua
+    if not resolved_ua:
+        raw_version = getattr(getattr(manager, 'browser', None), 'version', None)
+        if callable(raw_version):
+            try:
+                raw_version = raw_version()
+            except Exception:
+                raw_version = None
+        if isinstance(raw_version, str):
+            match = re.search(r'(\d+)\.', raw_version)
+            if match:
+                major = match.group(1)
+                resolved_ua = (
+                    f'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 '
+                    f'(KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36'
+                )
+    if not resolved_ua and browser_config is not None:
+        resolved_ua = getattr(browser_config, 'user_agent', None)
+
+    client_hints = _generate_client_hints(resolved_ua) if resolved_ua else ''
+
+    configs = []
+    for candidate in (getattr(crawler, 'browser_config', None), getattr(manager, 'config', None)):
+        if candidate is not None and candidate not in configs:
+            configs.append(candidate)
+    for cfg_obj in configs:
+        if resolved_ua:
+            cfg_obj.user_agent = resolved_ua
+            cfg_obj.browser_hint = client_hints or ''
+        headers = getattr(cfg_obj, 'headers', None)
+        if isinstance(headers, dict):
+            if resolved_ua:
+                if client_hints:
+                    headers['sec-ch-ua'] = client_hints
+                else:
+                    headers.pop('sec-ch-ua', None)
+            headers.setdefault('Accept-Language', 'en-US,en;q=0.9')
+
+    if enable_stealth and manager is not None:
+        adapter = getattr(manager, '_stealth_adapter', None)
+        if adapter is not None and hasattr(adapter, '_stealth'):
+            try:
+                from playwright_stealth import Stealth
+                platform = _infer_platform_from_ua(resolved_ua or '')
+                stealth_kwargs = {
+                    'navigator_platform_override': platform,
+                    'navigator_languages_override': ('en-US', 'en'),
+                    'webgl_vendor': False,
+                }
+                defer_ua_override = False
+                if resolved_ua:
+                    if client_hints:
+                        stealth_kwargs['navigator_user_agent_override'] = resolved_ua
+                        stealth_kwargs['sec_ch_ua_override'] = client_hints
+                    else:
+                        # playwright_stealth.__init__ parses Chrome/<major> whenever
+                        # navigator_user_agent_override is set and sec_ch_ua_override is None.
+                        stealth_kwargs['sec_ch_ua'] = False
+                        defer_ua_override = True
+                stealth = Stealth(**stealth_kwargs)
+                if defer_ua_override:
+                    stealth.navigator_user_agent_override = resolved_ua
+                adapter._stealth = stealth
+            except Exception:
+                pass
 
 
 async def _close_stream(stream):
@@ -104,20 +218,34 @@ class CrawlRuntime:
         from backend.tools.web_tools import _build_crawl4ai_run_config_kwargs
         proxy = _normalise_fetch_proxy(cfg.get('fetch_proxy'))
         enable_stealth = bool(cfg.get('crawl4ai_enable_stealth', True))
+        viewport_width = _resolve_positive_int(cfg.get('crawl4ai_viewport_width'), 1366)
+        viewport_height = _resolve_positive_int(cfg.get('crawl4ai_viewport_height'), 768)
+        configured_ua = _normalise_optional_str(cfg.get('crawl4ai_user_agent'))
         key = (
             str(cfg.get('crawl4ai_browser_type') or 'chromium'),
             bool(cfg.get('crawl4ai_headless', True)),
             proxy,
             enable_stealth,
+            viewport_width,
+            viewport_height,
+            configured_ua,
         )
         async with self.browser_lock:
             crawler = self.crawlers.get(key)
             if crawler is None:
                 proxy_config = ProxyConfig(server=proxy) if proxy else None
-                crawler = AsyncWebCrawler(config=BrowserConfig(
-                    browser_type=key[0], headless=key[1], verbose=False,
-                    proxy_config=proxy_config, enable_stealth=enable_stealth,
-                ))
+                browser_config_kwargs = {
+                    'browser_type': key[0],
+                    'headless': key[1],
+                    'verbose': False,
+                    'proxy_config': proxy_config,
+                    'enable_stealth': enable_stealth,
+                    'viewport_width': viewport_width,
+                    'viewport_height': viewport_height,
+                }
+                if configured_ua:
+                    browser_config_kwargs['user_agent'] = configured_ua
+                crawler = AsyncWebCrawler(config=BrowserConfig(**browser_config_kwargs))
                 try:
                     await crawler.start()
                 except BaseException:
@@ -126,6 +254,11 @@ class CrawlRuntime:
                         import os
                         os._exit(70)
                     raise
+                _align_crawler_fingerprint(
+                    crawler,
+                    configured_ua=configured_ua,
+                    enable_stealth=enable_stealth,
+                )
                 self.crawlers[key] = crawler
         for entry in batch: entry['ready'] = True
         by_url = {e['payload']['url']: e for e in batch}
@@ -156,30 +289,60 @@ class CrawlRuntime:
             page = None
             session_id = uuid.uuid4().hex
             manager = getattr(getattr(crawler, 'crawler_strategy', None), 'browser_manager', None)
-            observed_urls: list[str] = []
-            observed_seen: set[str] = set()
+            observed_targets: dict[tuple[str, str, object], dict] = {}
             route_security_error: list[Exception] = []
             response_security_error: list[Exception] = []
             close_tasks: list[asyncio.Task] = []
 
-            def _record_observed_url(target_url: str) -> None:
-                if not target_url or target_url in observed_seen:
+            def _target_key(target_url: str) -> tuple[str, str, object]:
+                try:
+                    parsed = urllib.parse.urlsplit(target_url)
+                except ValueError:
+                    return ('', target_url, None)
+                scheme = (parsed.scheme or '').lower()
+                host_clean = (parsed.hostname or '').strip().lower().rstrip('.')
+                try:
+                    port = parsed.port
+                except ValueError:
+                    port = None
+                if port is None:
+                    if scheme == 'https':
+                        port = 443
+                    elif scheme == 'http':
+                        port = 80
+                return (scheme, host_clean, port)
+
+            def _record_observed_url(target_url: str, *, is_document: bool = False) -> None:
+                if not target_url:
                     return
-                scheme = urllib.parse.urlsplit(target_url).scheme.lower()
+                target_key = _target_key(target_url)
+                scheme = target_key[0]
                 if scheme in {'data', 'blob'}:
                     return
-                observed_seen.add(target_url)
-                observed_urls.append(target_url)
+                existing = observed_targets.get(target_key)
+                if existing is None:
+                    observed_targets[target_key] = {
+                        'url': target_url,
+                        'is_document': bool(is_document),
+                    }
+                elif is_document and not existing['is_document']:
+                    existing['is_document'] = True
+                    existing['url'] = target_url
 
             def _on_response(resp) -> None:
                 resp_url = getattr(resp, 'url', '') or ''
+                req = getattr(resp, 'request', None)
+                is_doc = (
+                    getattr(req, 'resource_type', '') == 'document'
+                    or (bool(resp_url) and resp_url == url)
+                )
                 try:
                     status = int(getattr(resp, 'status', 0) or 0)
                 except (TypeError, ValueError):
                     status = 0
                 candidates: list[str] = []
                 if resp_url:
-                    _record_observed_url(resp_url)
+                    _record_observed_url(resp_url, is_document=is_doc)
                     candidates.append(resp_url)
                 if status in {301, 302, 303, 307, 308}:
                     headers = getattr(resp, 'headers', None)
@@ -191,7 +354,7 @@ class CrawlRuntime:
                                 break
                     if location:
                         next_url = urllib.parse.urljoin(resp_url or url, location)
-                        _record_observed_url(next_url)
+                        _record_observed_url(next_url, is_document=is_doc)
                         candidates.append(next_url)
                 for candidate in candidates:
                     scheme = urllib.parse.urlsplit(candidate).scheme.lower()
@@ -270,6 +433,10 @@ class CrawlRuntime:
                             await route.continue_()
                         await context.route('**/*', _guard_route)
                     page = await context.new_page()
+                    if enable_stealth:
+                        apply_stealth = getattr(manager, '_apply_stealth_to_page', None)
+                        if callable(apply_stealth):
+                            await apply_stealth(page)
                     if not allow_private:
                         if hasattr(context, 'on'):
                             context.on('response', _on_response)
@@ -287,12 +454,20 @@ class CrawlRuntime:
                 if not allow_private:
                     if response_security_error:
                         raise response_security_error[0]
-                    for observed_url in observed_urls:
-                        await asyncio.to_thread(
-                            _validate_fetch_target_network,
-                            observed_url,
-                            allow_private_network=False,
-                        )
+                    for observed in observed_targets.values():
+                        try:
+                            await asyncio.to_thread(
+                                _validate_fetch_target_network,
+                                observed['url'],
+                                allow_private_network=False,
+                            )
+                        except FetchSecurityError as exc:
+                            if (
+                                not observed['is_document']
+                                and 'unable to resolve public network target via DNS:' in str(exc)
+                            ):
+                                continue
+                            raise
                 if not getattr(result, 'success', True):
                     if route_security_error:
                         raise route_security_error[0]
@@ -389,15 +564,37 @@ class CrawlRuntime:
         for crawler in self.crawlers.values(): await crawler.close()
 
 
+def _extract_markdown_text(markdown) -> str:
+    if markdown is None:
+        return ''
+    if isinstance(markdown, str):
+        return markdown
+    has_markdown_attr = False
+    for attr in ('fit_markdown', 'raw_markdown', 'markdown'):
+        if hasattr(markdown, attr):
+            has_markdown_attr = True
+            value = getattr(markdown, attr, None)
+            if isinstance(value, str) and value.strip():
+                return value
+    if has_markdown_attr:
+        return ''
+    rendered = str(markdown)
+    return rendered if rendered.strip() else ''
+
+
 def _response(result, url, profile):
-    markdown = getattr(result, 'markdown', None) or getattr(result, 'fit_markdown', None)
-    body, content_type = '', 'text/markdown'
-    if markdown:
-        body = str(next((getattr(markdown, k) for k in ('fit_markdown','raw_markdown','markdown') if getattr(markdown,k,None)), markdown))
+    markdown = getattr(result, 'markdown', None)
+    body = _extract_markdown_text(markdown)
+    if not body.strip():
+        body = _extract_markdown_text(getattr(result, 'fit_markdown', None))
+    if body.strip():
+        content_type = 'text/markdown'
     else:
-        body = getattr(result, 'cleaned_html', None) or getattr(result, 'html', None)
-        content_type = 'text/html'
-        if not body:
+        html_body = getattr(result, 'cleaned_html', None) or getattr(result, 'html', None)
+        if isinstance(html_body, str) and html_body.strip():
+            body = html_body
+            content_type = 'text/html'
+        else:
             body = getattr(result, 'text', '') or ''
             content_type = 'text/plain'
     status = getattr(result, 'redirected_status_code', None)

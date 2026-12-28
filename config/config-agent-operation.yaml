@@ -16,6 +16,10 @@ agent:
   async_tool_execution:
     enabled: true
     timeout_threshold_seconds: 120
+  # Agent 异步信箱普通消息容量限制（仅限制模型主动发送的普通消息；回执与终态不受队列条数截断）
+  mailbox:
+    max_pending_messages_per_recipient: 64
+    max_message_chars: 4096
   # Agent 模式：仅支持 `tool_calling`；旧值 `code` 会自动兼容映射到 `tool_calling`
   agent_mode: tool_calling
   # 仅用于新建 Agent context；后端 request_accepted 后会冻结不可变快照。
@@ -30,7 +34,7 @@ agent:
   # 当前允许启用的 agent profile 列表
   enabled_agent_profiles: [coordinator_1, coordinator_2, manager_agent, basic_agent]
   # manager_agent 并发子 agent 配置
-  # 同一 dispatch/shared blackboard 最多保留并同时运行的子 agent 数量；超出时从末尾截断
+  # 跨模型步骤可同时保持活跃的子 agent 任务上限（含预留、启动、运行与清理中）；超出当前剩余名额的派发调用会被跳过
   manager_agent_max_parallel_children: 3
   manager_agent_child_event_buffer_limit: 5000
   manager_agent_child_timeout_seconds: 72000
@@ -352,7 +356,11 @@ web_tools:
     # 安全搜索级别：0=off, 1=moderate, 2=strict
     safe_search: 0
     # 内部分页抓取时最多向 SearXNG 连续请求的页数
-    max_pages: 3
+    max_pages: 2
+    # 进程级 SearXNG 请求并发上限，避免多子 Agent 并发搜索触发上游引擎限流
+    max_concurrency: 2
+    # 连续翻页之间的请求间隔（秒），降低短时间突发请求频率；设为 0 可关闭延迟
+    page_delay_seconds: 0.3
     # 限定分类；留空表示使用实例默认配置
     categories: []
     # 限定引擎；留空表示使用实例默认配置
@@ -401,6 +409,11 @@ web_tools:
   crawl4ai_enable_stealth: true
   # 是否无头运行浏览器。true 更适合后端服务；false 主要用于人工调试浏览s器行为。
   crawl4ai_headless: true
+  # Crawl4AI 浏览器视口尺寸（像素），使用常见桌面分辨率以减少指纹异常
+  crawl4ai_viewport_width: 1366
+  crawl4ai_viewport_height: 768
+  # 可选自定义 Crawl4AI User-Agent；为 null 时自动匹配当前 Chromium 实际主版本号
+  crawl4ai_user_agent: null
   # 页面加载等待策略，传给 Crawl4AI/Playwright。
   # 推荐 domcontentloaded：等待 DOM 初始加载完成即可返回，避免知乎等站点因长连接/埋点导致 networkidle 长时间不结束。
   # networkidle 更保守但容易“干等”；load 介于两者之间。

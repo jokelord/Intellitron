@@ -99,3 +99,133 @@ def test_agent_operation_security_fields_fail_closed_with_precise_names(
 
     with pytest.raises(ValueError, match="agent.allow_overwrite_existing"):
         ConfigLoader(config_path=config_dir / "config-overall.yaml").load()
+
+
+def test_mailbox_defaults_and_custom_yaml(tmp_path):
+    from backend.config import AgentMailboxConfig
+
+    repo_root = Path(__file__).resolve().parents[1]
+    real_cfg_dir = repo_root / "config"
+    real_cfg = ConfigLoader().load(reload=True)
+    defaults = real_cfg.agent.mailbox
+    assert (
+        defaults.max_pending_messages_per_recipient,
+        defaults.max_message_chars,
+    ) == (64, 4096)
+    assert (
+        AgentMailboxConfig().max_pending_messages_per_recipient,
+        AgentMailboxConfig().max_message_chars,
+    ) == (64, 4096)
+
+    overall = yaml.safe_load(
+        (real_cfg_dir / "config-overall.yaml").read_text(encoding="utf-8")
+    )
+    op_data = yaml.safe_load(
+        (real_cfg_dir / "config-agent-operation.yaml").read_text(encoding="utf-8")
+    )
+    temp_op = tmp_path / "config-agent-operation.yaml"
+    temp_overall = tmp_path / "config-overall.yaml"
+
+    overall_abs = {
+        k: str((repo_root / v).resolve()) if isinstance(v, str) else v
+        for k, v in overall.items()
+    }
+    overall_abs["agent_operation"] = str(temp_op)
+    temp_overall.write_text(
+        yaml.safe_dump(overall_abs, allow_unicode=True), encoding="utf-8"
+    )
+
+    try:
+        # Omitted mailbox section falls back to defaults.
+        omitted_op = dict(op_data)
+        omitted_op["agent"] = dict(op_data["agent"])
+        omitted_op["agent"].pop("mailbox", None)
+        temp_op.write_text(
+            yaml.safe_dump(omitted_op, allow_unicode=True), encoding="utf-8"
+        )
+        loaded_omitted = ConfigLoader(config_path=temp_overall).load(reload=True)
+        assert (
+            loaded_omitted.agent.mailbox.max_pending_messages_per_recipient,
+            loaded_omitted.agent.mailbox.max_message_chars,
+        ) == (64, 4096)
+
+        # Custom values load cleanly with async_tool_execution both enabled and disabled.
+        for async_enabled in (True, False):
+            custom_op = dict(op_data)
+            custom_op["agent"] = dict(op_data["agent"])
+            custom_op["agent"]["async_tool_execution"] = {
+                "enabled": async_enabled,
+                "timeout_threshold_seconds": 120,
+            }
+            custom_op["agent"]["mailbox"] = {
+                "max_pending_messages_per_recipient": 2,
+                "max_message_chars": 8,
+            }
+            temp_op.write_text(
+                yaml.safe_dump(custom_op, allow_unicode=True), encoding="utf-8"
+            )
+            loaded = ConfigLoader(config_path=temp_overall).load(reload=True)
+            custom = loaded.agent.mailbox
+            assert loaded.agent.async_tool_execution.enabled is async_enabled
+            assert (
+                custom.max_pending_messages_per_recipient,
+                custom.max_message_chars,
+            ) == (2, 8)
+    finally:
+        ConfigLoader().load(reload=True)
+
+
+def test_mailbox_rejects_invalid_limits(tmp_path):
+    from backend.config import AgentMailboxConfig
+
+    for invalid in (True, False, 0, -1, 1.5, "64", None):
+        with pytest.raises(ValueError, match="max_message_chars"):
+            AgentMailboxConfig(max_message_chars=invalid)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="max_pending_messages_per_recipient"):
+            AgentMailboxConfig(
+                max_pending_messages_per_recipient=invalid  # type: ignore[arg-type]
+            )
+
+    repo_root = Path(__file__).resolve().parents[1]
+    real_cfg_dir = repo_root / "config"
+    overall = yaml.safe_load(
+        (real_cfg_dir / "config-overall.yaml").read_text(encoding="utf-8")
+    )
+    op_data = yaml.safe_load(
+        (real_cfg_dir / "config-agent-operation.yaml").read_text(encoding="utf-8")
+    )
+    temp_op = tmp_path / "config-agent-operation.yaml"
+    temp_overall = tmp_path / "config-overall.yaml"
+    overall_abs = {
+        k: str((repo_root / v).resolve()) if isinstance(v, str) else v
+        for k, v in overall.items()
+    }
+    overall_abs["agent_operation"] = str(temp_op)
+    temp_overall.write_text(
+        yaml.safe_dump(overall_abs, allow_unicode=True), encoding="utf-8"
+    )
+
+    try:
+        for bad_section in (None, [], "invalid", 42, True):
+            bad_op = dict(op_data)
+            bad_op["agent"] = dict(op_data["agent"])
+            bad_op["agent"]["mailbox"] = bad_section
+            temp_op.write_text(
+                yaml.safe_dump(bad_op, allow_unicode=True), encoding="utf-8"
+            )
+            with pytest.raises(ValueError, match="agent.mailbox"):
+                ConfigLoader(config_path=temp_overall).load(reload=True)
+
+        for field_name in ("max_pending_messages_per_recipient", "max_message_chars"):
+            for invalid in (True, False, 0, -3, 1.5, "64", None):
+                bad_op = dict(op_data)
+                bad_op["agent"] = dict(op_data["agent"])
+                bad_op["agent"]["mailbox"] = {field_name: invalid}
+                temp_op.write_text(
+                    yaml.safe_dump(bad_op, allow_unicode=True), encoding="utf-8"
+                )
+                with pytest.raises(ValueError, match=field_name):
+                    ConfigLoader(config_path=temp_overall).load(reload=True)
+    finally:
+        ConfigLoader().load(reload=True)
+

@@ -550,3 +550,114 @@ class TestDoneTerminator:
         async for chunk in executor.start("s1", steps, agent_mode=False):
             events_raw.append(chunk)
         assert any("data: [DONE]" in line for line in events_raw)
+
+
+@pytest.mark.anyio
+async def test_cycle_stop_settles_children_before_cleanup(tmp_path):
+    """Plan T8: CycleExecutor.stop while manager waits settles gated children before cleanup finishes."""
+    import threading
+    from copy import deepcopy
+    from backend.agent.agent_runner import AgentRunner
+    from backend.config import get_config
+    from backend.llm_service import GenerationResult
+    from backend.session_hub_runtime import SessionHubRuntime
+
+    cfg = deepcopy(get_config())
+    cfg.model.model_type = "text"
+    cfg.inference.tool_protocol = "qwen35-native"
+    cfg.agent.entry_agent_name = "manager_agent"
+    cfg.agent.enabled_agent_profiles = ["manager_agent", "basic_agent"]
+    cfg.agent.manager_agent_max_parallel_children = 2
+    cfg.agent.session_temp_base_dir = str(tmp_path / "sessions")
+    cfg.compact.enabled = False
+
+    child_entered = threading.Event()
+    child_settled_at_cleanup_check = {"settled": False}
+    manager_waiting = threading.Event()
+    manager_calls = {"count": 0}
+
+    service = MagicMock(config=cfg, active_backend="sglang")
+    service.get_stream_usage.return_value = {}
+
+    def fake_chat(**kwargs):
+        manager_calls["count"] += 1
+        if manager_calls["count"] == 1:
+            text = (
+                "<tool_call>\n<function=dispatching_parallel_agent>\n"
+                "<parameter=child_id>\ngated-cycle-child\n</parameter>\n"
+                "<parameter=task>\nInspect gated source carefully and report findings.\n</parameter>\n"
+                "</function>\n</tool_call>"
+            )
+        else:
+            manager_waiting.set()
+            text = "Waiting for child worker."
+        return iter([{"content": text}]) if kwargs.get("stream") else GenerationResult(text=text)
+
+    service.chat.side_effect = fake_chat
+    runner = AgentRunner(service, cfg, session_hub_runtime=SessionHubRuntime())
+
+    async def gated_child(child_run, child_session):
+        scope_id = child_session.begin_run()
+        try:
+            child_entered.set()
+            while not child_session.check_aborted():
+                await asyncio.sleep(0.01)
+            return ""
+        finally:
+            child_session.finish_run(scope_id)
+
+    runner._run_child_agent_to_final_report = gated_child
+    real_wait_cleanup = runner.wait_for_agent_request_run_cleanup
+
+    async def tracked_wait_cleanup(stage, scope_ids):
+        await real_wait_cleanup(stage, scope_ids)
+        with runner._child_agent_lock:
+            workers_alive = any(
+                w.thread is not None and w.thread.is_alive()
+                for bucket in runner._mailbox_workers.values()
+                for w in bucket.values()
+            )
+            all_children_settled = all(
+                run.settlement_done_event.is_set()
+                for run in runner.child_agent_runs.values()
+            )
+        child_settled_at_cleanup_check["settled"] = (not workers_alive) and all_children_settled
+
+    runner.wait_for_agent_request_run_cleanup = tracked_wait_cleanup  # type: ignore[method-assign]
+
+    executor = CycleExecutor(
+        agent_runner=runner,
+        camera_service=None,
+        max_depth=5,
+        max_duration=60,
+    )
+    try:
+        record = executor.ensure_run(
+            CycleStartRequest(
+                cycle_run_id="cycle-stop-mailbox",
+                steps=[CycleStepRequest(type="message", message="Delegate one gated task.")],
+                agent_mode=True,
+                show_agent_steps=True,
+            )
+        )
+        assert await asyncio.to_thread(child_entered.wait, 5.0)
+        assert await asyncio.to_thread(manager_waiting.wait, 5.0)
+        await asyncio.sleep(0.05)
+
+        assert executor.stop("cycle-stop-mailbox") is True
+        await asyncio.wait_for(record.producer_task, 5.0)
+
+        assert child_settled_at_cleanup_check["settled"] is True
+        assert record.status == "stopped"
+        events = [entry.payload for _, entry in record.hub.records]
+        llm_done_text = "".join(
+            str(e.get("content") or "") for e in events if e.get("type") == "llm_done"
+        )
+        assert "agent_mailbox_message" not in llm_done_text
+        for session_id in runner.sessions.session_ids():
+            sess = runner.sessions.get(session_id)
+            if sess is not None:
+                assert sess.capture_active_run_scopes() == frozenset()
+    finally:
+        await executor.shutdown()
+        await runner.shutdown()

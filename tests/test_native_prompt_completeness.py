@@ -227,9 +227,9 @@ def test_session_wrapper_omitted_search_arguments_use_real_defaults_offline(monk
     monkeypatch.setattr(web_tools, '_search_with_searxng', offline_search)
     wrapped = _make_session_aware_wrapper(web_tools.web_search, 'web_search')
     output = wrapped(query='offline omitted defaults')
-    assert observed == [('offline omitted defaults', 30, 80)]
-    assert output.count('https://example.test/') == 80
-    assert wrapped.inputs['max_results']['default'] == 80
+    assert observed == [('offline omitted defaults', 30, 25)]
+    assert output.count('https://example.test/') == 25
+    assert wrapped.inputs['max_results']['default'] == 25
     assert wrapped.inputs['timeout']['default'] == 30
     wrapped(query='explicit values', max_results=2, timeout=11)
     assert observed[-1] == ('explicit values', 11, 2)

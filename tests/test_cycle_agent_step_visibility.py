@@ -356,3 +356,54 @@ async def test_repeating_cycle_loop_triggers_auto_compact_on_iteration_2_at_inde
     assert runner.should_compact_calls == 1
     assert runner.order == ["msg:tick", "compact", "msg:tick"]
     assert all(kw["allow_auto_compact"] is False for kw in runner.stream_kwargs)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("show_agent_steps", [True, False])
+async def test_cycle_forwards_agent_message_only_when_show_agent_steps_enabled(show_agent_steps):
+    class MailboxVisibilityRunner(VisibilityRunner):
+        async def run_stream(self, session_id, message, mode, **kwargs):
+            self.stream_kwargs.append(kwargs)
+            kwargs["on_run_registered"](kwargs["admission_stage"], frozenset())
+            yield 'data: {"type":"session_start","session_id":"agent-session"}\n\n'
+            yield (
+                'data: {"type":"timeline_event","event":{"kind":"agent_message",'
+                '"source":"basic_agent","message_id":"m8","mailbox_seq":8,'
+                '"assignment_id":"job-2","dispatch_id":"d1","call_id":"c2",'
+                '"orchestration_id":"o1","child_run_id":"child-b","child_name":"reader-b",'
+                '"direction":"child_to_manager","message_kind":"question",'
+                '"delivery_state":"delivered","text":"SECRET_MAILBOX_QUESTION"}}\n\n'
+            )
+            yield 'data: {"type":"content","content":"manager-only-answer"}\n\n'
+            yield 'data: {"type":"done"}\n\n'
+
+    runner = MailboxVisibilityRunner()
+    executor = make_executor(runner)
+    record = executor.ensure_run(
+        make_request(
+            cycle_run_id=f"mailbox-visibility-{show_agent_steps}",
+            show_agent_steps=show_agent_steps,
+        )
+    )
+    await asyncio.wait_for(record.producer_task, 1)
+
+    events = payloads(record)
+    mail_events = [
+        e
+        for e in events
+        if e.get("type") == "timeline_event"
+        and isinstance(e.get("event"), dict)
+        and e["event"].get("kind") == "agent_message"
+    ]
+    if show_agent_steps:
+        assert len(mail_events) == 1
+        assert mail_events[0]["event"]["message_id"] == "m8"
+        assert mail_events[0]["event"]["text"] == "SECRET_MAILBOX_QUESTION"
+    else:
+        assert mail_events == []
+
+    llm_chunks = [e.get("content", "") for e in events if e.get("type") == "llm_chunk"]
+    llm_done = [e.get("content", "") for e in events if e.get("type") == "llm_done"]
+    assert llm_done == ["manager-only-answer"]
+    assert all("SECRET_MAILBOX_QUESTION" not in c for c in llm_chunks)
+    assert all("SECRET_MAILBOX_QUESTION" not in c for c in llm_done)

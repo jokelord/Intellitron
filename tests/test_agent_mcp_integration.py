@@ -234,7 +234,7 @@ def test_real_manager_dispatch_parser_child_mcp_state_isolation(tmp_path):
         def chat(**kwargs):
             messages = kwargs['messages']
             if any(getattr(message, 'role', None) == 'tool' for message in messages):
-                text = 'Child report complete.'
+                text = native_call('final_answer', {'answer': 'Child report complete.'})
             else:
                 setting = any('set state 51' in str(getattr(message, 'content', '')) for message in messages)
                 arguments = {'value': 51} if setting else {}
@@ -244,12 +244,48 @@ def test_real_manager_dispatch_parser_child_mcp_state_isolation(tmp_path):
         runner = AgentRunner(service, config, mcp_runtime=runtime, session_hub_runtime=SessionHubRuntime())
         stage, parent, scope = admit(runner)
         runner._bind_tool_runtime_context(parent.agent, parent.session_id, scope, parent.capability)
+        from backend.agent.agent_mailbox import AgentMailbox
+        mailbox = AgentMailbox(
+            owner=parent,
+            run_id=scope,
+            limit=config.agent.manager_agent_max_parallel_children,
+            config=config.agent.mailbox,
+        )
+        parent.agent._active_mailbox = mailbox
+        parent.agent._active_mailbox_endpoint = mailbox.manager
+        parent.agent._assignments_pending_receipt = set()
+        parent.agent._assignment_receipt_recorded = set()
+        parent.agent._assignment_progress = {}
+        parent.agent._dispatch_groups = {}
+        parent.agent._active_child_workers = {}
+        parent._active_mailbox = mailbox
         transcript = '\n'.join('<tool_call>\n<function=dispatching_parallel_agent>\n<parameter=child_id>\n' + name + '\n</parameter>\n<parameter=task>\n' + task + '\n</parameter>\n</function>\n</tool_call>' for name, task in [('child-a', 'Use the tool to set state 51 and report.'), ('child-b', 'Use the tool to read state and report.')])
         try:
             resolution = parent.agent.model._resolve_assistant_control(transcript, None, parent.agent.tools_and_managed_agents)
             message = ChatMessage(role='assistant', content=transcript, tool_calls=list(resolution.tool_calls))
             step = ActionStep(step_number=1, timing=Timing(start_time=0, end_time=.1))
             await asyncio.to_thread(lambda: list(parent.agent.process_tool_calls(message, step)))
+            assert [r.status for r in step.canonical_tool_results] == ['running', 'running']
+
+            def _await_two_results():
+                import time
+                delivered = []
+                deadline = time.monotonic() + 10.0
+                while len(delivered) < 2:
+                    remaining = deadline - time.monotonic()
+                    assert remaining > 0, f'timed out waiting for child results, got {len(delivered)}'
+                    ready = mailbox.manager.inbox.take_ready()
+                    if ready:
+                        for out in parent.agent._commit_ready_items(ready):
+                            if getattr(out, 'envelope', None) is not None and out.envelope.kind == 'result':
+                                delivered.append(out.envelope)
+                    else:
+                        mailbox.manager.inbox.wait(check_abort=lambda: time.monotonic() >= deadline)
+                return delivered
+
+            delivered = await asyncio.to_thread(_await_two_results)
+            assert {env.sender for env in delivered} == {'child-a', 'child-b'}
+            assert all(env.status == 'completed' and env.body == 'Child report complete.' for env in delivered)
             children = [runner.sessions.get(runner.child_agent_sessions_by_key[(parent.session_id, name)]) for name in ('child-a', 'child-b')]
             values = []
             for child in children:
@@ -262,6 +298,10 @@ def test_real_manager_dispatch_parser_child_mcp_state_isolation(tmp_path):
             assert all(slot.identity is not parent for slot in runtime.connections.values())
             assert len(runtime.connections) == 2
         finally:
+            await asyncio.to_thread(runner._close_mailbox_run, mailbox, workers=parent.agent._active_child_workers, cancel=True)
+            parent._active_mailbox = None
+            parent.agent._active_mailbox = None
+            parent.agent._active_mailbox_endpoint = None
             parent.finish_run(scope)
             assert (await runner.shutdown()).ok
     asyncio.run(run())

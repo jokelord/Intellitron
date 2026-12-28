@@ -64,7 +64,44 @@ def native_manager(tmp_path):
         return 'report for ' + child_run.child_name
 
     runner._run_child_agent_to_final_report = child_worker
-    return runner, session, agent, starts
+    from backend.agent.agent_mailbox import AgentMailbox
+    mailbox = AgentMailbox(
+        owner=session,
+        run_id='native-regression-run',
+        limit=config.agent.manager_agent_max_parallel_children,
+        config=config.agent.mailbox,
+    )
+    agent._active_mailbox = mailbox
+    agent._active_mailbox_endpoint = mailbox.manager
+    agent._assignments_pending_receipt = set()
+    agent._assignment_receipt_recorded = set()
+    agent._assignment_progress = {}
+    agent._dispatch_groups = {}
+    agent._active_child_workers = {}
+    session._active_mailbox = mailbox
+    try:
+        yield runner, session, agent, starts
+    finally:
+        runner._close_mailbox_run(mailbox, workers=agent._active_child_workers, cancel=True)
+        session._active_mailbox = None
+        agent._active_mailbox = None
+        agent._active_mailbox_endpoint = None
+
+
+def drain_child_results(agent, expected_count: int, timeout: float = 5.0):
+    import time
+    inbox = agent._active_mailbox_endpoint.inbox
+    collected = []
+    deadline = time.monotonic() + timeout
+    while len([o for o in collected if getattr(o, 'envelope', None) is not None and o.envelope.kind == 'result']) < expected_count:
+        remaining = deadline - time.monotonic()
+        assert remaining > 0, f'timed out waiting for {expected_count} child results, got {len(collected)}'
+        ready = inbox.take_ready()
+        if ready:
+            collected.extend(agent._commit_ready_items(ready))
+        else:
+            inbox.wait(check_abort=lambda: time.monotonic() >= deadline)
+    return collected
 
 
 def block(name, arguments):
@@ -144,28 +181,33 @@ def test_native_invalid_later_batch_executes_no_earlier_tool_or_child(native_man
     assert runner.child_agent_runs == {}
 
 
-def test_native_last_dispatch_skipped_still_carries_one_ordered_shared_blackboard(native_manager):
+def test_native_last_skipped_has_only_own_receipt(native_manager):
     runner, session, agent, starts = native_manager
     transcript = '\n'.join(dispatch(child) for child in ('child-one', 'child-two', 'child-three'))
     resolution, step, events = resolve_and_execute(agent, transcript)
     ids = [call.id for call in resolution.tool_calls]
     stage = one_stage(events)
-    assert [item['call_id'] for item in stage['tools']] == ids[:2]
-    assert set(starts) == {'child-one', 'child-two'}
+    assert [item['call_id'] for item in stage['tools']] == ids
     results = tool_messages(agent)
     assert [message.tool_call_id for message in results] == ids
-    assert [result.status for result in step.canonical_tool_results] == ['completed', 'completed', 'skipped']
-    for message in results[:2]:
-        assert 'Shared results: see tool response ' + ids[2] in message.content
-        assert 'Final report:' not in message.content
-    combined = '\n'.join(message.content for message in results)
-    assert combined.count('Shared child-agent blackboard for this turn.') == 1
-    assert combined.count('report for child-one') == 1
-    assert combined.count('report for child-two') == 1
-    aggregate = results[-1].content
-    assert aggregate.index('Child: child-one') < aggregate.index('Child: child-two') < aggregate.index('Child: child-three')
-    assert 'Status: skipped' in aggregate
-    assert 'Not executed: ' + ids[2] + '/child-three' in aggregate
+    assert [result.status for result in step.canonical_tool_results] == ['running', 'running', 'skipped']
+    assert 'status=running' in results[0].content and 'assignment=' in results[0].content
+    assert 'status=running' in results[1].content and 'assignment=' in results[1].content
+    assert '[Dispatch skipped]' in results[2].content
+    assert 'child=child-three' in results[2].content
+    assert 'child-one' not in results[2].content.splitlines()[0]
+    assert 'active=2' in results[2].content and 'available=0' in results[2].content
+    assert 'report for child-one' not in results[2].content
+    assert 'report for child-two' not in results[2].content
+
+    drained = drain_child_results(agent, expected_count=2)
+    assert set(starts) == {'child-one', 'child-two'}
+    delivered_msgs = [o for o in drained if getattr(o, 'envelope', None) is not None]
+    assert {m.envelope.sender for m in delivered_msgs} == {'child-one', 'child-two'}
+    assert all(m.envelope.status == 'completed' for m in delivered_msgs)
+    done_events = [e for e in [*events, *drained] if isinstance(e, dict) and e.get('type') == 'orchestration_done']
+    assert len(done_events) == 1
+    assert done_events[0]['completed'] == 2 and done_events[0]['skipped'] == 1
     running_ids = {event['call_id'] for event in session.timeline_events
         if event.get('kind') == 'manager_child_agent_update' and event.get('status') == 'running'}
     assert running_ids == set(ids[:2])
@@ -177,12 +219,13 @@ def test_native_duplicate_child_ids_start_zero_children_before_execution(native_
     assert starts == []
     assert runner.child_agent_runs == {}
     assert [record.status for record in step.canonical_tool_results] == ['failed', 'failed']
-    aggregate = tool_messages(agent)[-1].content
-    assert aggregate.count('duplicate child_id') == 2
+    results = tool_messages(agent)
+    assert len(results) == 2
+    assert all('duplicate_child_id' in m.content for m in results)
     assert [call.id for call in step.tool_calls] == [call.id for call in resolution.tool_calls]
 
 
-def test_native_failed_early_child_receipt_records_actual_failure_without_losing_sibling(native_manager):
+def test_failed_sibling_is_an_independent_result(native_manager):
     runner, session, agent, starts = native_manager
 
     async def child_worker(child_run, child_session):
@@ -194,15 +237,23 @@ def test_native_failed_early_child_receipt_records_actual_failure_without_losing
     runner._run_child_agent_to_final_report = child_worker
     resolution, step, events = resolve_and_execute(agent, dispatch('bad-child') + '\n' + dispatch('good-child'))
     ids = [call.id for call in resolution.tool_calls]
-    assert set(starts) == {'bad-child', 'good-child'}
-    assert [record.status for record in step.canonical_tool_results] == ['failed', 'completed']
+    assert [record.status for record in step.canonical_tool_results] == ['running', 'running']
     results = tool_messages(agent)
-    assert results[0].tool_call_id == ids[0]
-    assert 'Status: failed' in results[0].content
-    assert 'Shared results: see tool response ' + ids[1] in results[0].content
-    combined = '\n'.join(result.content for result in results)
-    assert combined.count('Shared child-agent blackboard for this turn.') == 1
-    assert combined.count('successful sibling report') == 1
-    assert 'child worker exploded' in results[-1].content
-    done = next(event for event in events if isinstance(event, dict) and event.get('type') == 'orchestration_done')
-    assert done['failed'] == 1 and done['completed'] == 1
+    assert [m.tool_call_id for m in results] == ids
+    assert all('status=running' in m.content for m in results)
+
+    drained = drain_child_results(agent, expected_count=2)
+    assert set(starts) == {'bad-child', 'good-child'}
+    by_sender = {
+        o.envelope.sender: o
+        for o in drained
+        if getattr(o, 'envelope', None) is not None and o.envelope.kind == 'result'
+    }
+    assert set(by_sender) == {'bad-child', 'good-child'}
+    assert by_sender['bad-child'].envelope.status == 'failed'
+    assert 'child worker exploded' in by_sender['bad-child'].content
+    assert by_sender['good-child'].envelope.status == 'completed'
+    assert 'successful sibling report' in by_sender['good-child'].content
+    done_events = [e for e in [*events, *drained] if isinstance(e, dict) and e.get('type') == 'orchestration_done']
+    assert len(done_events) == 1
+    assert done_events[0]['failed'] == 1 and done_events[0]['completed'] == 1

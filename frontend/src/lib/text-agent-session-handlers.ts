@@ -17,6 +17,7 @@ import {
   updateTrackedAssistantMessage,
 } from './dispatch-message.ts';
 import {
+  mergeAgentMessageIntoMessages,
   mergeManagerChildAgentUpdateIntoMessages,
   type AgentRunState,
   type HistoricalImageSummary,
@@ -582,6 +583,9 @@ export function createTextAgentSessionHandlers(
         }
         if (projection.kind === 'manager_child_agent_update') {
           return mergeManagerChildAgentUpdateIntoMessages(previous, activeMessageId(run), projection);
+        }
+        if (projection.kind === 'agent_message') {
+          return mergeAgentMessageIntoMessages(previous, activeMessageId(run), projection);
         }
         if (projection.kind !== 'dispatch_update') return previous;
         const dispatchStep: AgentStep = {

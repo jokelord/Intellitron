@@ -145,7 +145,11 @@ def test_manager_dispatch_tool_is_constructed_once():
 
     assert build_dispatch.call_count == 1
     assert [name for name in agent.tools if name != "final_answer"] == [
-        "dispatching_parallel_agent", "browse_tools", "read_tool", "call_mcp_tool",
+        "dispatching_parallel_agent",
+        "send_child_message",
+        "browse_tools",
+        "read_tool",
+        "call_mcp_tool",
     ]
 
 

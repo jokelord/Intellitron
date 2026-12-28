@@ -575,3 +575,53 @@ test('Agent recovery replays standalone manual compact timeline events outside a
   assert.equal(messages[2].compactStatus, 'completed');
   assert.equal(messages[2].compactMetadata?.summaryTokens, 18);
 });
+
+test('agent mailbox live and from-zero replay produce identical projections', async (t) => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  const mailboxPayloads = [
+    { event_sequence: 1, type: 'timeline_event', event: { kind: 'turn_started', session_id: 'session-mb', turn_index: 1, user_content: 'run parallel', images: [] } },
+    { event_sequence: 2, type: 'orchestration_plan', orchestration_id: 'o1', stages: [{ stage_id: 0, parallel: true, tools: [{ call_id: 'c1', name: 'dispatching_parallel_agent', args: { child_id: 'reader-b' }, status: 'running' }] }] },
+    { event_sequence: 3, type: 'timeline_event', event: { kind: 'manager_child_agent_update', dispatch_id: 'd1', call_id: 'c1', assignment_id: 'job-2', orchestration_id: 'o1', child_run_id: 'child-b', child_name: 'reader-b', status: 'running', assigned_task: 'Inspect legacy' } },
+    { event_sequence: 4, type: 'timeline_event', event: { kind: 'agent_message', source: 'basic_agent', message_id: 'm8', mailbox_seq: 8, assignment_id: 'job-2', dispatch_id: 'd1', call_id: 'c1', orchestration_id: 'o1', child_run_id: 'child-b', child_name: 'reader-b', direction: 'child_to_manager', message_kind: 'question', delivery_state: 'delivered', text: 'Should I verify legacy too?' } },
+    { event_sequence: 5, type: 'timeline_event', event: { kind: 'agent_message', source: 'manager_agent', message_id: 'm9', mailbox_seq: 9, assignment_id: 'job-2', dispatch_id: 'd1', call_id: 'c1', orchestration_id: 'o1', child_run_id: 'child-b', child_name: 'reader-b', direction: 'manager_to_child', message_kind: 'reply', delivery_state: 'queued', reply_to: 'm8', text: 'Yes include legacy.' } },
+    { event_sequence: 6, type: 'timeline_event', event: { kind: 'agent_message', source: 'manager_agent', message_id: 'm9', mailbox_seq: 9, assignment_id: 'job-2', dispatch_id: 'd1', call_id: 'c1', orchestration_id: 'o1', child_run_id: 'child-b', child_name: 'reader-b', direction: 'manager_to_child', message_kind: 'reply', delivery_state: 'delivered', reply_to: 'm8', text: 'Yes include legacy.' } },
+    { event_sequence: 7, type: 'timeline_event', event: { kind: 'manager_child_agent_update', dispatch_id: 'd1', call_id: 'c1', assignment_id: 'job-2', orchestration_id: 'o1', child_run_id: 'child-b', child_name: 'reader-b', status: 'completed', final_preview: 'Verified both protocols.' } },
+    { event_sequence: 8, type: 'content', content: 'manager-only-answer' },
+    { event_sequence: 9, type: 'done', session_id: 'session-mb' },
+  ];
+  globalThis.fetch = async () => responseFor(mailboxPayloads);
+
+  const client = new LLMClient('/api/backend');
+  const live = createHarness();
+  const liveRun = {
+    assistantMessageId: 'optimistic-mb-assistant',
+    projectedAssistantMessageIds: new Set<string>(),
+    stopWasClicked: false,
+    answerNowWasClicked: false,
+  };
+  live.environment.setMessages((prev) => [
+    ...prev,
+    { id: 'optimistic-mb-user', role: 'user', content: 'run parallel', timestamp: fixedNow },
+    { id: 'optimistic-mb-assistant', role: 'assistant', content: '', timestamp: fixedNow, isStreaming: true, agentSteps: [] },
+  ]);
+  live.activeRunRef.current = liveRun;
+  const liveRunRef: TextAgentSessionRunRef = { current: liveRun };
+  const liveHandlers = createTextAgentSessionHandlers(live.environment, liveRunRef);
+  await sendLiveTurn(client, liveHandlers, 'run parallel');
+
+  const replay = createHarness();
+  const replayRunRef: TextAgentSessionRunRef = { current: null };
+  const replayHandlers = createTextAgentSessionHandlers(replay.environment, replayRunRef);
+  await client.agentSessionEvents('session-mb', 0, replayHandlers);
+
+  assert.deepEqual(replay.getMessages(), live.getMessages());
+  const assistant = replay.getMessages().find((m) => m.id === 'session-mb-turn-1-assistant')!;
+  assert.equal(assistant.content, 'manager-only-answer');
+  const child = assistant.managerDispatches?.d1?.[0]!;
+  assert.deepEqual(child.messages?.map((m) => [m.messageId, m.deliveryState]), [
+    ['m8', 'delivered'],
+    ['m9', 'delivered'],
+  ]);
+});
+

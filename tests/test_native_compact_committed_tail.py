@@ -249,3 +249,86 @@ async def test_immediate_tool_image_compact_encodes_trusted_screenshot_without_r
     assert Image.open(io.BytesIO(base64.b64decode(url.split(',', 1)[1]))).size == (12, 8)
     assert session.last_compactable_llm_messages == snapshot
     assert step.observations_images == [image]
+
+
+@pytest.mark.asyncio
+async def test_compact_tail_preserves_new_mail_once(tmp_path):
+    from backend.agent.agent_mailbox import Envelope
+    from backend.agent.agent_messages import AgentMessageStep, format_notification
+
+    runner, session, agent, service = context(tmp_path)
+    step, _ = ordinary_step(agent)
+    snapshot = deepcopy(session.last_compactable_llm_messages)
+    tools = deepcopy(session.last_compactable_llm_tools)
+
+    env = Envelope(
+        message_id='m-compact-1',
+        seq=1,
+        assignment_id='asgn-compact-1',
+        kind='result',
+        sender='reader-a',
+        recipient='manager',
+        body='Unique compact child report payload',
+        dispatch_id='d-compact-1',
+        call_id='c-compact-1',
+        status='completed',
+    )
+    agent.memory.steps.append(
+        AgentMessageStep(
+            envelope=env,
+            content=format_notification(env),
+            timing=Timing(start_time=2.0, end_time=2.0),
+        )
+    )
+
+    request = await manual_request(runner, session, service)
+    tail = assert_prefix_and_schema(request, snapshot, tools)
+    assert len(tail) == 2
+    assert (tail[0].role, tail[0].tool_call_id, tail[0].name, tail[0].content) == (
+        'tool', step.tool_calls[0].id, 'literal_read', OBSERVATION
+    )
+    assert tail[1].role == 'user'
+    assert 'Unique compact child report payload' in str(tail[1].content)
+    combined = '\n'.join(str(m.content) for m in request['messages'])
+    assert combined.count('Unique compact child report payload') == 1
+
+    # Legacy protocol: stale snapshot missing newly committed mail is invalidated & reconstructed once.
+    legacy_cfg = deepcopy(get_config())
+    legacy_cfg.inference.tool_protocol = 'legacy_text'
+    legacy_cfg.model.model_type = 'text'
+    legacy_cfg.agent.entry_agent_name = 'basic_agent'
+    legacy_cfg.agent.session_temp_base_dir = str(tmp_path / 'legacy')
+    legacy_cfg.compact.prompt_shape = 'cache_first_tail_with_fallback'
+    legacy_cfg.compact.prompt_control_enabled = True
+    legacy_runner = AgentRunner(service, legacy_cfg)
+    legacy_sid = '41414141-4141-4141-8141-414141414141'
+    legacy_session = AgentSession(
+        session_id=legacy_sid,
+        agent=None,
+        mode='tool_calling',
+        tool_protocol='legacy_text',
+        current_agent_name='basic_agent',
+        tool_configuration_snapshot=legacy_runner.default_tool_configuration_snapshot,
+        capability=build_session_capability(legacy_cfg, session_id=legacy_sid, mode='tool_calling'),
+    )
+    legacy_agent = SmartToolCallingAgent(
+        tools=[LiteralRead()],
+        model=LocalLLMModel(service, session=legacy_session),
+        tool_protocol='legacy_text',
+    )
+    legacy_agent._agent_session = legacy_session
+    legacy_session.agent = legacy_session.active_agent = legacy_agent
+    legacy_agent.memory.steps.append(TaskStep(task='Legacy compact task.'))
+    legacy_session.last_compactable_llm_messages = list(legacy_agent.write_memory_to_messages())
+    legacy_agent.memory.steps.append(
+        AgentMessageStep(
+            envelope=env,
+            content=format_notification(env),
+            timing=Timing(start_time=3.0, end_time=3.0),
+        )
+    )
+    rebuilt = legacy_runner._build_cache_first_compact_body_messages(legacy_session)
+    assert rebuilt is not None
+    assert legacy_session.last_compactable_llm_messages is None
+    rebuilt_text = '\n'.join(str(m.content) for m in rebuilt)
+    assert rebuilt_text.count('Unique compact child report payload') == 1

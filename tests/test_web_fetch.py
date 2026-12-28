@@ -2830,3 +2830,191 @@ class TestWebFetchRobustness:
                     cookie_jar_path=None,
                     allow_private_network=True,
                 )
+
+    def test_looks_like_block_page_avoids_false_positives_on_normal_200_html(self):
+        from backend.tools.web_tools import _looks_like_block_page
+
+        cdn_and_scripts_html = (
+            "<html><head><title>Normal Docs</title>"
+            '<script src="https://cdnjs.cloudflare.com/ajax/libs/jquery/3.7.1/jquery.min.js"></script>'
+            '<script defer src="https://static.cloudflareinsights.com/beacon.min.js"></script>'
+            '<script src="https://www.google.com/recaptcha/api.js"></script>'
+            "</head><body>"
+            "<noscript>Please enable JavaScript to view this site.</noscript>"
+            "<article><h1>Documentation</h1><p>"
+            + ("This is a regular technical documentation page. " * 20)
+            + "</p></article></body></html>"
+        )
+        assert _looks_like_block_page(200, "text/html", cdn_and_scripts_html) is False
+
+        short_cloudflare_mention = (
+            "<html><head><title>Status</title></head>"
+            "<body><p>Our static assets are served via Cloudflare CDN globally.</p></body></html>"
+        )
+        assert _looks_like_block_page(200, "text/html", short_cloudflare_mention) is False
+
+        long_article_about_antibot = (
+            "<html><head><title>Understanding Cloudflare and CAPTCHA Systems</title></head>"
+            "<body><article><p>Many websites use Cloudflare and CAPTCHA challenges that say "
+            "Just a moment or Access Denied or Verify you are human when detecting bots. "
+            + ("Detailed engineering discussion of web security architecture and TLS handshakes. " * 40)
+            + "</p></article></body></html>"
+        )
+        assert _looks_like_block_page(200, "text/html", long_article_about_antibot) is False
+
+        long_markdown_about_antibot = (
+            "# How Cloudflare and CAPTCHA work\n\n"
+            + ("Comprehensive guide to bot check mechanisms and access denied responses. " * 40)
+        )
+        assert _looks_like_block_page(200, "text/markdown", long_markdown_about_antibot) is False
+
+        long_article_with_cloudflare_jsd = (
+            "<html><head><title>Long Engineering Post</title></head><body>"
+            '<script src="/cdn-cgi/challenge-platform/h/b/scripts/jsd/main.js"></script>'
+            "<article><h1>Production Postmortem</h1><p>"
+            + ("Substantive full article content served normally alongside Cloudflare JS Detection. " * 40)
+            + "</p></article></body></html>"
+        )
+        assert _looks_like_block_page(200, "text/html", long_article_with_cloudflare_jsd) is False
+
+        # Genuine short challenge pages and raw challenge fingerprints must still be flagged
+        assert _looks_like_block_page(
+            200,
+            "text/html",
+            '<html><head><title>Just a moment...</title></head><body><div id="cf-browser-verification">Checking...</div></body></html>',
+        ) is True
+        assert _looks_like_block_page(
+            200,
+            "text/html",
+            '<html><head><title>Attention Required! | Cloudflare</title></head><body>Sorry, you have been blocked. Ray ID: 12345</body></html>',
+        ) is True
+        assert _looks_like_block_page(
+            200,
+            "text/html",
+            '<html><body><script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script>Loading...</body></html>',
+        ) is True
+        assert _looks_like_block_page(
+            200,
+            "text/html",
+            "<html><body><p>Please verify you are human to proceed.</p></body></html>",
+        ) is True
+
+    @patch("backend.tools.web_tools._extract_text_with_readability")
+    @patch("backend.tools.web_tools._extract_text_with_trafilatura")
+    def test_extract_response_text_falls_back_from_short_trafilatura_stub_to_article(
+        self,
+        mock_trafilatura,
+        mock_readability,
+    ):
+        from backend.tools.web_tools import _extract_response_text_local
+
+        article_text = "Detailed engineering article paragraph. " * 60
+        html = f"<html><body><article><h1>Title</h1><p>{article_text}</p></article></body></html>"
+        mock_trafilatura.return_value = "Cookie stub!"
+        mock_readability.return_value = ""
+
+        result = _extract_response_text_local(
+            body=html,
+            content_type="text/html",
+            min_text_chars=200,
+            enable_readability_fallback=True,
+        )
+
+        assert "Detailed engineering article paragraph." in result
+        assert len(result) > 1000
+
+    @patch("backend.tools.web_tools._extract_text_with_readability")
+    @patch("backend.tools.web_tools._extract_text_with_trafilatura")
+    def test_extract_response_text_does_not_downgrade_longer_trafilatura_when_all_short(
+        self,
+        mock_trafilatura,
+        mock_readability,
+    ):
+        from backend.tools.web_tools import _extract_response_text_local
+
+        html = "<html><body><p>tiny</p></body></html>"
+        mock_trafilatura.return_value = "A" * 120
+        mock_readability.return_value = "B" * 30
+
+        result = _extract_response_text_local(
+            body=html,
+            content_type="text/html",
+            min_text_chars=200,
+            enable_readability_fallback=True,
+        )
+
+        assert result == "A" * 120
+
+    def test_extract_response_text_preserves_markdown_containing_html_tags(self):
+        from backend.tools.web_tools import _extract_response_text_local
+
+        markdown = (
+            "# HTML Tutorial\n\n"
+            "Example template:\n\n"
+            "```html\n<html><body><p>Hello</p></body></html>\n```\n"
+        )
+        result = _extract_response_text_local(
+            body=markdown,
+            content_type="text/markdown; charset=utf-8",
+            min_text_chars=200,
+            enable_readability_fallback=True,
+        )
+        assert result == markdown.strip()
+
+    def test_curl_decodes_gbk_and_meta_gb2312_without_mojibake(self):
+        from backend.tools import web_tools
+
+        chinese_header_text = "这是通过 Content-Type 声明 GBK 编码的中文正文内容。" * 5
+        chinese_meta_text = "这是通过 HTML meta charset 声明 GB2312 编码的中文新闻正文。" * 5
+        gbk_header_bytes = f"<html><body><p>{chinese_header_text}</p></body></html>".encode("gbk")
+        gb2312_meta_bytes = (
+            '<html><head><meta http-equiv="Content-Type" content="text/html; charset=gb2312"></head>'
+            f"<body><p>{chinese_meta_text}</p></body></html>"
+        ).encode("gb18030")
+
+        def gbk_header_route(request):
+            request.send_response(200)
+            request.send_header("Content-Type", "text/html; charset=gbk")
+            request.send_header("Content-Length", str(len(gbk_header_bytes)))
+            request.end_headers()
+            request.wfile.write(gbk_header_bytes)
+
+        def gb2312_meta_route(request):
+            request.send_response(200)
+            request.send_header("Content-Type", "text/html")
+            request.send_header("Content-Length", str(len(gb2312_meta_bytes)))
+            request.end_headers()
+            request.wfile.write(gb2312_meta_bytes)
+
+        with _LocalFetchServer(
+            {"/gbk": gbk_header_route, "/meta-gb2312": gb2312_meta_route}
+        ) as base_url:
+            resp_header = web_tools._fetch_with_curl(
+                url=f"{base_url}/gbk",
+                timeout=5,
+                proxy=None,
+                headers={},
+                cookie_jar_path=None,
+                allow_private_network=True,
+            )
+            resp_meta = web_tools._fetch_with_curl(
+                url=f"{base_url}/meta-gb2312",
+                timeout=5,
+                proxy=None,
+                headers={},
+                cookie_jar_path=None,
+                allow_private_network=True,
+            )
+
+        assert "这是通过 Content-Type 声明 GBK 编码的中文正文内容。" in resp_header["body"]
+        assert "\ufffd" not in resp_header["body"]
+        assert "这是通过 HTML meta charset 声明 GB2312 编码的中文新闻正文。" in resp_meta["body"]
+        assert "\ufffd" not in resp_meta["body"]
+
+    def test_decode_http_body_does_not_sniff_meta_charset_for_json_content_type(self):
+        from backend.tools.web_tools import _decode_http_body
+
+        payload = '{"example": "<meta charset=\\"gbk\\">", "text": "中文 UTF-8 内容保持原样"}'
+        decoded = _decode_http_body(payload.encode("utf-8"), "application/json")
+        assert decoded == payload
+        assert "\ufffd" not in decoded

@@ -589,3 +589,63 @@ test('message list keeps thinking steps expanded when an agent turn ends without
     r.unmount();
   }
 });
+
+test('manager dispatch card renders collapsible mailbox messages as plain text without composer', () => {
+  const ManagerParallelDispatchCard = require('../ManagerParallelDispatchCard.tsx').default;
+  const r = createRenderer(h(ManagerParallelDispatchCard, {
+    dispatchId: 'd1',
+    children: [{
+      dispatchId: 'd1',
+      callId: 'c2',
+      assignmentId: 'job-2',
+      orchestrationId: 'o1',
+      childRunId: 'child-b',
+      childName: 'reader-b',
+      status: 'running',
+      assignedTask: 'Check protocols',
+      messages: [
+        {
+          messageId: 'm8',
+          assignmentId: 'job-2',
+          dispatchId: 'd1',
+          callId: 'c2',
+          childRunId: 'child-b',
+          childName: 'reader-b',
+          orchestrationId: 'o1',
+          direction: 'child_to_manager',
+          messageKind: 'question',
+          deliveryState: 'delivered',
+          text: 'Should I verify <legacy>?',
+          mailboxSeq: 8,
+        },
+        {
+          messageId: 'm9',
+          assignmentId: 'job-2',
+          dispatchId: 'd1',
+          callId: 'c2',
+          childRunId: 'child-b',
+          childName: 'reader-b',
+          orchestrationId: 'o1',
+          direction: 'manager_to_child',
+          messageKind: 'reply',
+          deliveryState: 'queued',
+          replyTo: 'm8',
+          text: 'Yes verify both.',
+          mailboxSeq: 9,
+        },
+      ],
+    }],
+  }));
+  try {
+    const rendered = text(r);
+    assert.match(rendered, /Messages \(2\)/);
+    assert.match(rendered, /Should I verify <legacy>\?/);
+    assert.match(rendered, /reply to m8/);
+    assert.match(rendered, /已发送/);
+    assert.equal(r.findAll((n: any) => n.type === 'details').length, 1);
+    assert.equal(r.findAll((n: any) => n.type === 'textarea' || n.type === 'input').length, 0);
+  } finally {
+    r.unmount();
+  }
+});
+

@@ -646,3 +646,404 @@ def test_stop_during_context_close_waits_without_retiring_worker(browser_layer, 
             await runtime.close()
             await asyncio.gather(target, return_exceptions=True)
     asyncio.run(run())
+
+
+def test_crawl4ai_applies_stealth_and_aligns_ua_viewport_with_browser_version(monkeypatch):
+    import socket
+    import crawl4ai
+    import crawl4ai.async_dispatcher as dispatch_module
+    import crawl4ai.utils as utils
+    from crawl4ai.models import CrawlResult, MarkdownGenerationResult
+    from backend.tools.fetch_worker_runtime import CrawlRuntime
+
+    real_getaddrinfo = socket.getaddrinfo
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        if isinstance(host, str) and host.rstrip('.').lower().endswith('.example'):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('93.184.216.34', int(port or 443)))]
+        return real_getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, 'getaddrinfo', fake_getaddrinfo)
+    monkeypatch.setattr(utils, 'get_true_memory_usage_percent', lambda: 10)
+    monkeypatch.setattr(dispatch_module, 'get_true_memory_usage_percent', lambda: 10)
+    official_many = crawl4ai.AsyncWebCrawler.arun_many
+
+    stealth_calls = []
+    created_configs = []
+    created_adapters = []
+
+    class Context:
+        async def new_page(self):
+            return SimpleNamespace(context=self)
+
+        async def close(self):
+            pass
+
+    class FakeStealthAdapter:
+        def __init__(self):
+            self._stealth = object()
+
+    class Manager:
+        def __init__(self, browser_config):
+            self.sessions = {}
+            self.config = browser_config
+            self.browser = SimpleNamespace(version='153.0.8010.12')
+            self._stealth_adapter = FakeStealthAdapter()
+            created_adapters.append(self._stealth_adapter)
+
+        async def create_browser_context(self, config):
+            return Context()
+
+        async def setup_context(self, context, config):
+            pass
+
+        async def _apply_stealth_to_page(self, page):
+            stealth_calls.append(page)
+
+    class Crawler:
+        def __init__(self, **kwargs):
+            self.browser_config = kwargs['config']
+            created_configs.append(self.browser_config)
+            self.crawler_strategy = SimpleNamespace(browser_manager=Manager(self.browser_config))
+
+        async def start(self):
+            pass
+
+        async def close(self):
+            pass
+
+        async def arun_many(self, urls, config, dispatcher):
+            return await official_many(self, urls, config=config, dispatcher=dispatcher)
+
+        async def arun(self, url, config):
+            return CrawlResult(
+                url=url,
+                html='<p>ok</p>',
+                success=True,
+                markdown=MarkdownGenerationResult(
+                    raw_markdown='ok', markdown_with_citations='', references_markdown=''
+                ),
+                status_code=200,
+            )
+
+    monkeypatch.setattr(crawl4ai, 'AsyncWebCrawler', Crawler)
+
+    async def run():
+        runtime = CrawlRuntime()
+        try:
+            await runtime.fetch(payload('https://a.example/', crawl4ai_viewport_width=1440, crawl4ai_viewport_height=900))
+            await runtime.fetch(payload('https://b.example/', crawl4ai_viewport_width=1440, crawl4ai_viewport_height=900))
+            await runtime.fetch(payload('https://c.example/', crawl4ai_enable_stealth=False))
+        finally:
+            await runtime.close()
+
+    asyncio.run(run())
+
+    # Stealth called for both pages with enable_stealth=True, skipped when enable_stealth=False
+    assert len(stealth_calls) == 2
+    cfg0 = created_configs[0]
+    assert cfg0.viewport_width == 1440
+    assert cfg0.viewport_height == 900
+    assert 'Chrome/153.0.0.0' in cfg0.user_agent
+    assert '"153"' in cfg0.browser_hint
+    assert '"153"' in cfg0.headers['sec-ch-ua']
+    assert cfg0.headers['Accept-Language'] == 'en-US,en;q=0.9'
+    stealth_obj = created_adapters[0]._stealth
+    assert stealth_obj.navigator_platform_override == 'Linux x86_64'
+    assert stealth_obj.navigator_user_agent_override == cfg0.user_agent
+    assert stealth_obj.webgl_vendor is False
+
+
+def test_crawl4ai_custom_firefox_ua_omits_sec_ch_ua_and_disables_stealth_sec_ch_ua(monkeypatch):
+    import socket
+    import crawl4ai
+    import crawl4ai.async_dispatcher as dispatch_module
+    import crawl4ai.utils as utils
+    from crawl4ai.models import CrawlResult, MarkdownGenerationResult
+    from backend.tools.fetch_worker_runtime import CrawlRuntime
+
+    firefox_ua = 'Mozilla/5.0 (X11; Linux x86_64; rv:130.0) Gecko/20100101 Firefox/130.0'
+    real_getaddrinfo = socket.getaddrinfo
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        if isinstance(host, str) and host.rstrip('.').lower().endswith('.example'):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('93.184.216.34', int(port or 443)))]
+        return real_getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, 'getaddrinfo', fake_getaddrinfo)
+    monkeypatch.setattr(utils, 'get_true_memory_usage_percent', lambda: 10)
+    monkeypatch.setattr(dispatch_module, 'get_true_memory_usage_percent', lambda: 10)
+    official_many = crawl4ai.AsyncWebCrawler.arun_many
+
+    created_configs = []
+    created_adapters = []
+
+    class Context:
+        async def new_page(self):
+            return SimpleNamespace(context=self)
+
+        async def close(self):
+            pass
+
+    class FakeStealthAdapter:
+        def __init__(self):
+            self._stealth = object()
+
+    class Manager:
+        def __init__(self, browser_config):
+            self.sessions = {}
+            self.config = browser_config
+            self.browser = SimpleNamespace(version='153.0.8010.12')
+            self._stealth_adapter = FakeStealthAdapter()
+            created_adapters.append(self._stealth_adapter)
+
+        async def create_browser_context(self, config):
+            return Context()
+
+        async def setup_context(self, context, config):
+            pass
+
+        async def _apply_stealth_to_page(self, page):
+            pass
+
+    class Crawler:
+        def __init__(self, **kwargs):
+            self.browser_config = kwargs['config']
+            created_configs.append(self.browser_config)
+            self.crawler_strategy = SimpleNamespace(browser_manager=Manager(self.browser_config))
+
+        async def start(self):
+            pass
+
+        async def close(self):
+            pass
+
+        async def arun_many(self, urls, config, dispatcher):
+            return await official_many(self, urls, config=config, dispatcher=dispatcher)
+
+        async def arun(self, url, config):
+            return CrawlResult(
+                url=url,
+                html='<p>ok</p>',
+                success=True,
+                markdown=MarkdownGenerationResult(
+                    raw_markdown='ok', markdown_with_citations='', references_markdown=''
+                ),
+                status_code=200,
+            )
+
+    monkeypatch.setattr(crawl4ai, 'AsyncWebCrawler', Crawler)
+
+    async def run():
+        runtime = CrawlRuntime()
+        try:
+            await runtime.fetch(payload('https://firefox.example/', crawl4ai_user_agent=firefox_ua))
+        finally:
+            await runtime.close()
+
+    asyncio.run(run())
+
+    cfg = created_configs[0]
+    assert cfg.user_agent == firefox_ua
+    assert cfg.browser_hint == ''
+    assert 'sec-ch-ua' not in cfg.headers
+    assert cfg.headers['Accept-Language'] == 'en-US,en;q=0.9'
+    stealth_obj = created_adapters[0]._stealth
+    assert stealth_obj.sec_ch_ua is False
+    assert stealth_obj.navigator_user_agent_override == firefox_ua
+    assert stealth_obj.navigator_platform_override == 'Linux x86_64'
+
+
+def test_response_falls_back_to_html_when_markdown_generation_result_is_empty():
+    from crawl4ai.models import CrawlResult, MarkdownGenerationResult
+    from backend.tools.fetch_worker_runtime import _response
+
+    empty_md = MarkdownGenerationResult(
+        raw_markdown='', markdown_with_citations='', references_markdown='', fit_markdown='   '
+    )
+    res_cleaned = CrawlResult(
+        url='https://example.com/a',
+        html='<html><body>raw</body></html>',
+        cleaned_html='<article>cleaned content</article>',
+        success=True,
+        markdown=empty_md,
+        status_code=200,
+    )
+    out = _response(res_cleaned, 'https://example.com/a', 'chromium')
+    assert out['content_type'] == 'text/html'
+    assert out['body'] == '<article>cleaned content</article>'
+
+    res_html = CrawlResult(
+        url='https://example.com/b',
+        html='<html><body>raw html body</body></html>',
+        cleaned_html='',
+        success=True,
+        markdown=empty_md,
+        status_code=200,
+    )
+    out_html = _response(res_html, 'https://example.com/b', 'chromium')
+    assert out_html['content_type'] == 'text/html'
+    assert out_html['body'] == '<html><body>raw html body</body></html>'
+
+    res_text = SimpleNamespace(
+        url='https://example.com/c',
+        html='',
+        cleaned_html='',
+        text='plain fallback text',
+        markdown=empty_md,
+        status_code=200,
+    )
+    out_text = _response(res_text, 'https://example.com/c', 'chromium')
+    assert out_text['content_type'] == 'text/plain'
+    assert out_text['body'] == 'plain fallback text'
+
+
+def test_post_crawl_ssrf_deduplicates_hosts_and_tolerates_unresolvable_subresource_dns(monkeypatch):
+    import socket
+    import crawl4ai
+    import crawl4ai.async_dispatcher as dispatch_module
+    import crawl4ai.utils as utils
+    from crawl4ai.models import CrawlResult, MarkdownGenerationResult
+    from backend.tools.fetch_worker_runtime import CrawlRuntime
+    from backend.tools.web_tools import FetchSecurityError
+
+    dns_calls = []
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        clean = str(host).rstrip('.').lower()
+        dns_calls.append((clean, int(port or 0)))
+        if clean == 'dead-tracker.example':
+            raise socket.gaierror(-2, 'Name or service not known')
+        if clean == 'dead-doc.example':
+            raise socket.gaierror(-2, 'Name or service not known')
+        if clean.endswith('.example'):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('93.184.216.34', int(port or 443)))]
+        raise AssertionError(f'Unexpected DNS lookup for {host}')
+
+    monkeypatch.setattr(socket, 'getaddrinfo', fake_getaddrinfo)
+    monkeypatch.setattr(utils, 'get_true_memory_usage_percent', lambda: 10)
+    monkeypatch.setattr(dispatch_module, 'get_true_memory_usage_percent', lambda: 10)
+    official_many = crawl4ai.AsyncWebCrawler.arun_many
+
+    mode = {'scenario': 'subresources'}
+
+    class Context:
+        def __init__(self):
+            self.listeners = {}
+
+        async def route(self, pattern, handler):
+            pass
+
+        def on(self, event, handler):
+            self.listeners.setdefault(event, []).append(handler)
+
+        async def new_page(self):
+            return SimpleNamespace(context=self)
+
+        async def close(self):
+            pass
+
+    class Manager:
+        def __init__(self):
+            self.sessions = {}
+
+        async def create_browser_context(self, config):
+            return Context()
+
+        async def setup_context(self, context, config):
+            pass
+
+    class Crawler:
+        def __init__(self, **kwargs):
+            self.crawler_strategy = SimpleNamespace(browser_manager=Manager())
+
+        async def start(self):
+            pass
+
+        async def close(self):
+            pass
+
+        async def arun_many(self, urls, config, dispatcher):
+            return await official_many(self, urls, config=config, dispatcher=dispatcher)
+
+        async def arun(self, url, config):
+            ctx = self.crawler_strategy.browser_manager.sessions[config.session_id][0]
+            listeners = ctx.listeners.get('response', [])
+            if mode['scenario'] == 'subresources':
+                responses = [
+                    SimpleNamespace(
+                        url='https://public.example/',
+                        status=200,
+                        headers={},
+                        request=SimpleNamespace(resource_type='document'),
+                    ),
+                    SimpleNamespace(
+                        url='https://cdn.example/a.js',
+                        status=200,
+                        headers={},
+                        request=SimpleNamespace(resource_type='script'),
+                    ),
+                    SimpleNamespace(
+                        url='https://cdn.example/b.js',
+                        status=200,
+                        headers={},
+                        request=SimpleNamespace(resource_type='script'),
+                    ),
+                    SimpleNamespace(
+                        url='https://cdn.example/c.css',
+                        status=200,
+                        headers={},
+                        request=SimpleNamespace(resource_type='stylesheet'),
+                    ),
+                    SimpleNamespace(
+                        url='https://dead-tracker.example/pixel.gif',
+                        status=200,
+                        headers={},
+                        request=SimpleNamespace(resource_type='image'),
+                    ),
+                ]
+            else:
+                responses = [
+                    SimpleNamespace(
+                        url='https://public.example/',
+                        status=302,
+                        headers={'Location': 'https://dead-doc.example/landing'},
+                        request=SimpleNamespace(resource_type='document'),
+                    ),
+                ]
+            for resp in responses:
+                for listener in listeners:
+                    listener(resp)
+            return CrawlResult(
+                url='https://public.example/',
+                html='<p>article content</p>',
+                success=True,
+                markdown=MarkdownGenerationResult(
+                    raw_markdown='article content',
+                    markdown_with_citations='',
+                    references_markdown='',
+                ),
+                status_code=200,
+            )
+
+    monkeypatch.setattr(crawl4ai, 'AsyncWebCrawler', Crawler)
+
+    async def run():
+        runtime = CrawlRuntime()
+        try:
+            # 1. Multiple subresources on cdn.example deduplicate to 1 DNS check,
+            # and unresolvable non-document subresource DNS does not kill the main page.
+            value = await runtime.fetch(payload('https://public.example/'))
+            assert value['status_code'] == 200
+            assert 'article content' in value['body']
+            assert dns_calls.count(('cdn.example', 443)) == 1
+            assert dns_calls.count(('dead-tracker.example', 443)) == 1
+
+            # 2. Main-document DNS failure MUST still raise FetchSecurityError.
+            mode['scenario'] = 'dead_doc'
+            with pytest.raises(FetchSecurityError, match='unable to resolve public network target via DNS'):
+                await runtime.fetch(payload('https://public.example/'))
+        finally:
+            await runtime.close()
+
+    asyncio.run(run())

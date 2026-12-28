@@ -72,8 +72,38 @@ def _tool_json_schema(tool: Any) -> dict[str, Any]:
     schema = (tool.mcp_gateway_schema if isinstance(tool, MCPGatewayTool) else
               deepcopy(tool) if isinstance(tool, dict) else get_tool_json_schema(tool))
     tool_name = getattr(tool, "name", None)
-    if tool_name in {"dispatching_parallel_agent", "final_answer"}:
-        schema["function"]["parameters"]["additionalProperties"] = False
+    if tool_name is None and isinstance(schema, dict):
+        tool_name = (schema.get("function") or {}).get("name")
+    if tool_name in {
+        "dispatching_parallel_agent",
+        "send_child_message",
+        "send_manager_message",
+        "final_answer",
+    }:
+        parameters = schema.setdefault("function", {}).setdefault("parameters", {})
+        parameters["additionalProperties"] = False
+        properties = parameters.setdefault("properties", {})
+        if tool_name == "send_child_message":
+            parameters["required"] = ["assignment_id", "message"]
+            assignment_prop = properties.setdefault("assignment_id", {})
+            if isinstance(assignment_prop, dict):
+                assignment_prop["type"] = "string"
+            message_prop = properties.setdefault("message", {})
+            if isinstance(message_prop, dict):
+                message_prop["type"] = "string"
+            reply_prop = properties.setdefault("reply_to", {})
+            if isinstance(reply_prop, dict):
+                reply_prop["type"] = "string"
+                reply_prop["nullable"] = True
+        elif tool_name == "send_manager_message":
+            parameters["required"] = ["kind", "message"]
+            kind_prop = properties.setdefault("kind", {})
+            if isinstance(kind_prop, dict):
+                kind_prop["type"] = "string"
+                kind_prop["enum"] = ["progress", "question"]
+            message_prop = properties.setdefault("message", {})
+            if isinstance(message_prop, dict):
+                message_prop["type"] = "string"
     if tool_name == "final_answer":
         schema["function"]["description"] = (
             "REQUIRED to deliver the final user-facing answer or report. "
@@ -1511,6 +1541,25 @@ class LocalLLMModel(Model):
                         (
                             f"Tool call {call_index} ({name}) argument {key!r} "
                             f"must have JSON type {expected_type!r}."
+                        ),
+                        block_index=call_index,
+                    )
+                allowed_enum = metadata.get("enum")
+                if (
+                    allowed_enum is None
+                    and name == "send_manager_message"
+                    and key == "kind"
+                ):
+                    allowed_enum = ["progress", "question"]
+                if (
+                    isinstance(allowed_enum, (list, tuple, set))
+                    and value not in allowed_enum
+                ):
+                    raise TextToolProtocolError(
+                        "argument_schema",
+                        (
+                            f"Tool call {call_index} ({name}) argument {key!r} "
+                            f"must be one of {list(allowed_enum)!r}."
                         ),
                         block_index=call_index,
                     )

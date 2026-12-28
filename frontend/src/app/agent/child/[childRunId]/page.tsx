@@ -14,10 +14,23 @@ import {
   markChildTranscriptFailed,
   ChildTranscriptState,
 } from '@/lib/child-agent-transcript';
+import type { AgentMessageView } from '@/lib/message-types';
 import {
   getWebUIBubbleCharacterLimit,
   type WebUIConfig,
 } from '@/lib/web-ui-config';
+
+const DELIVERY_STATE_LABELS: Record<AgentMessageView['deliveryState'], string> = {
+  queued: '已发送',
+  delivered: 'delivered',
+  delivery_failed: 'delivery_failed',
+};
+
+const DELIVERY_STATE_STYLES: Record<AgentMessageView['deliveryState'], string> = {
+  queued: 'bg-slate-800 text-slate-300',
+  delivered: 'bg-emerald-950/80 text-emerald-200',
+  delivery_failed: 'bg-red-950/80 text-red-200',
+};
 
 interface ChildAgentPageProps {
   params: {
@@ -194,6 +207,55 @@ export default function ChildAgentTranscriptPage({ params }: ChildAgentPageProps
                 )}
               </CollapsibleBubbleContent>
             </div>
+
+            {turn.messages && turn.messages.length > 0 && (
+              <details className="rounded-xl border border-slate-800 bg-slate-950/60 px-4 py-3">
+                <summary className="cursor-pointer select-none text-sm font-semibold text-slate-200">
+                  Messages ({turn.messages.length})
+                </summary>
+                <div className="mt-3 space-y-2">
+                  {turn.messages.map((msg) => (
+                    <div
+                      key={msg.messageId}
+                      className="rounded-lg border border-slate-800 bg-slate-900/80 px-3 py-2 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-medium text-slate-200">
+                          {msg.direction === 'manager_to_child'
+                            ? `Manager → ${msg.childName || turn.childName}`
+                            : `${msg.childName || turn.childName} → Manager`}
+                        </span>
+                        <span className="rounded-full bg-indigo-950/80 px-2 py-0.5 text-[11px] font-medium text-indigo-200">
+                          {msg.messageKind}
+                        </span>
+                        <span
+                          data-delivery-state={msg.deliveryState}
+                          title={msg.deliveryState}
+                          className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${DELIVERY_STATE_STYLES[msg.deliveryState]}`}
+                        >
+                          {DELIVERY_STATE_LABELS[msg.deliveryState]}
+                        </span>
+                        {msg.replyTo && (
+                          <span className="text-[11px] text-slate-400">
+                            reply to {msg.replyTo}
+                          </span>
+                        )}
+                      </div>
+                      {msg.text && (
+                        <p className="mt-1.5 whitespace-pre-wrap break-words text-xs leading-relaxed text-slate-100">
+                          {msg.text}
+                        </p>
+                      )}
+                      {msg.failureReason && (
+                        <p className="mt-1 text-[11px] text-red-300">
+                          {msg.failureReason}
+                        </p>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </details>
+            )}
 
             {turn.steps.length > 0 && (
               <div>

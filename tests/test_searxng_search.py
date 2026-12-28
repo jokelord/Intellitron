@@ -244,3 +244,105 @@ class TestSearXNGWebSearch:
             result = web_tools.web_search("llm deployment")
 
         assert result == "No search results found. SearXNG returned no usable results."
+
+    def test_web_search_surfaces_unresponsive_engines_on_empty_results(self, caplog):
+        get = AsyncMock()
+        get.return_value = _response(
+            '{"results": [], "unresponsive_engines": [["google", "CAPTCHA"], ["duckduckgo", "Too Many Requests"], ["google", "CAPTCHA"]]}'
+        )
+        with caplog.at_level("WARNING", logger=web_tools.__name__), patch.object(
+            web_tools,
+            "get_config",
+            return_value=SimpleNamespace(web_tools=_make_web_tools_config()),
+        ), patch.object(httpx.AsyncClient, "get", get):
+            result = web_tools.web_search("llm deployment")
+
+        assert result.startswith("No search results found. SearXNG returned no usable results.")
+        assert "Unresponsive engines: google (CAPTCHA), duckduckgo (Too Many Requests)." in result
+        assert "avoid repeated retries" in result
+        assert any("google (CAPTCHA)" in record.message for record in caplog.records)
+
+    def test_web_search_max_results_none_falls_back_to_twenty_five(self):
+        captured = {}
+
+        def fake_search(query, timeout, cfg, *, max_results, check_abort=None):
+            captured["max_results"] = max_results
+            return [{"title": "A", "url": "https://a.example.com", "description": "desc"}]
+
+        with patch.object(
+            web_tools,
+            "get_config",
+            return_value=SimpleNamespace(web_tools=_make_web_tools_config()),
+        ), patch.object(web_tools, "_search_with_searxng", side_effect=fake_search):
+            result = web_tools.web_search("llm deployment", max_results=None)
+
+        assert captured["max_results"] == 25
+        assert "[A](https://a.example.com)" in result
+
+    def test_searxng_concurrency_cap_limits_parallel_searches(self):
+        import asyncio
+        import threading
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+
+        with web_tools._searxng_sem_condition:
+            web_tools._searxng_active = 0
+
+        tracker = {"active": 0, "max_active": 0, "lock": threading.Lock()}
+
+        async def slow_page(query, timeout, cfg, client, pageno):
+            with tracker["lock"]:
+                tracker["active"] += 1
+                tracker["max_active"] = max(tracker["max_active"], tracker["active"])
+            try:
+                await asyncio.sleep(0.06)
+                return web_tools._SearXNGResults(
+                    [{"title": f"{query}-{pageno}", "url": f"https://{query}.example/{pageno}", "description": ""}]
+                )
+            finally:
+                with tracker["lock"]:
+                    tracker["active"] -= 1
+
+        cfg = {
+            "searxng_max_pages": 1,
+            "searxng_max_concurrency": 2,
+            "searxng_page_delay_seconds": 0.0,
+        }
+        with patch.object(web_tools, "_fetch_searxng_page", side_effect=slow_page):
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                results = list(
+                    pool.map(
+                        lambda idx: web_tools._search_with_searxng(f"q{idx}", 5, cfg, 5),
+                        range(6),
+                    )
+                )
+
+        assert len(results) == 6
+        assert all(len(r) == 1 for r in results)
+        assert tracker["max_active"] <= 2
+        with web_tools._searxng_sem_condition:
+            assert web_tools._searxng_active == 0
+
+    def test_searxng_page_delay_spaces_consecutive_pages(self):
+        import time
+
+        timestamps = []
+
+        async def record_page(query, timeout, cfg, client, pageno):
+            timestamps.append((pageno, time.monotonic()))
+            return [
+                {"title": f"Item {pageno}", "url": f"https://example.com/{pageno}", "description": ""}
+            ]
+
+        cfg = {
+            "searxng_max_pages": 2,
+            "searxng_max_concurrency": 2,
+            "searxng_page_delay_seconds": 0.15,
+        }
+        with patch.object(web_tools, "_fetch_searxng_page", side_effect=record_page):
+            results = web_tools._search_with_searxng("pacing query", 5, cfg, 10)
+
+        assert len(results) == 2
+        assert len(timestamps) == 2
+        assert timestamps[0][0] == 1 and timestamps[1][0] == 2
+        assert timestamps[1][1] - timestamps[0][1] >= 0.12

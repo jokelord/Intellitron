@@ -541,7 +541,9 @@ def test_real_manager_agent_prompt_contains_parallel_dispatch_constraints():
     assert "child_id" in prompt_text
     assert "future turn" in prompt_text
     assert "run concurrently" in prompt_text
-    assert "blackboard observation" in prompt_text
+    assert "agent mailbox" in prompt_text
+    assert "dispatch receipt" in prompt_text
+    assert "send_child_message" in prompt_text
     assert (
         "synthesize reports" in prompt_text
         or "synthesize child reports" in prompt_text

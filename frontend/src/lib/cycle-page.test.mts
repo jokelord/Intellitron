@@ -251,3 +251,51 @@ test('Cycle coordinator_2 -> basic_agent handoff does not duplicate finalContent
     assert.equal(bubble.metadata?.cycle_stopped, true);
   }
 });
+
+test('cycle agent mail stays out of final content', async () => {
+  const harness = createProjectionHarness();
+  const { assistantMessageId } = harness.projection.beginMessageTurn('Run cycle manager', true);
+  assert.ok(assistantMessageId);
+
+  await harness.projection.dispatch({
+    type: 'timeline_event',
+    event: {
+      kind: 'manager_child_agent_update',
+      dispatch_id: 'd1',
+      call_id: 'c1',
+      assignment_id: 'job-1',
+      orchestration_id: 'o1',
+      child_run_id: 'child-1',
+      child_name: 'reader-a',
+      status: 'running',
+    },
+    event_sequence: 1,
+  }, true);
+  await harness.projection.dispatch({
+    type: 'timeline_event',
+    event: {
+      kind: 'agent_message',
+      source: 'basic_agent',
+      message_id: 'm1',
+      mailbox_seq: 1,
+      assignment_id: 'job-1',
+      dispatch_id: 'd1',
+      call_id: 'c1',
+      orchestration_id: 'o1',
+      child_run_id: 'child-1',
+      child_name: 'reader-a',
+      direction: 'child_to_manager',
+      message_kind: 'progress',
+      delivery_state: 'delivered',
+      text: 'Internal child progress — must stay out of final content',
+    },
+    event_sequence: 2,
+  }, true);
+  await harness.projection.dispatch({ type: 'llm_chunk', content: 'manager-only-answer', event_sequence: 3 }, true);
+  await harness.projection.dispatch({ type: 'llm_done', content: 'manager-only-answer', event_sequence: 4 }, true);
+
+  const assistant = harness.getMessages().find((m) => m.id === assistantMessageId)!;
+  assert.equal(assistant.content, 'manager-only-answer');
+  assert.deepEqual(assistant.managerDispatches?.d1?.[0]?.messages?.map((m) => m.messageId), ['m1']);
+});
+

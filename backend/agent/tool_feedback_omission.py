@@ -9,10 +9,24 @@ from dataclasses import replace
 
 from smolagents.memory import ActionStep
 
+from backend.agent.agent_messages import (
+    AgentMessageStep,
+    format_notification,
+    projected_agent_message,
+)
 from backend.agent.async_tool_manager import AsyncToolResultStep
 
 PLACEHOLDER = '[Tool feedback omitted by configuration; this placeholder is not a summary.]'
 BOUNDARY_REASON = 'tool_feedback_historical_text_omission'
+PROTECTED_CONTROL_TOOL_NAMES = frozenset(
+    {
+        'dispatching_parallel_agent',
+        'send_child_message',
+        'send_manager_message',
+        'final_answer',
+        'switch_agent',
+    }
+)
 
 
 def projected_observations(step):
@@ -50,6 +64,18 @@ def _omit_content(content, threshold):
     return result
 
 
+def _step_has_protected_control_tool(step: ActionStep) -> bool:
+    for call in step.tool_calls or ():
+        name = getattr(call, 'name', None)
+        if name is None and isinstance(call, dict):
+            name = call.get('name')
+            if name is None and isinstance(call.get('function'), dict):
+                name = call['function'].get('name')
+        if name in PROTECTED_CONTROL_TOOL_NAMES:
+            return True
+    return False
+
+
 def commit_historical_tool_feedback(session, settings) -> int:
     """Commit eligible completed tool results already present at user admission.
 
@@ -72,6 +98,23 @@ def commit_historical_tool_feedback(session, settings) -> int:
                 replacements.append((step, '_tool_feedback_content', PLACEHOLDER))
                 count += 1
             continue
+        if isinstance(step, AgentMessageStep):
+            if (
+                step.envelope.kind != 'result'
+                or step.envelope.status != 'completed'
+                or getattr(step, '_tool_feedback_omitted', False)
+            ):
+                continue
+            if isinstance(step.envelope.body, str) and len(step.envelope.body) > threshold:
+                projected_text = format_notification(
+                    step.envelope,
+                    step.capacity_snapshot,
+                    body_override=PLACEHOLDER,
+                )
+                replacements.append((step, '_tool_feedback_content', projected_text))
+                replacements.append((step, '_tool_feedback_omitted', True))
+                count += 1
+            continue
         if not isinstance(step, ActionStep) or not step.tool_calls or step.error is not None:
             continue
         records = projected_tool_results(step) if native else None
@@ -79,10 +122,15 @@ def commit_historical_tool_feedback(session, settings) -> int:
             projected = []
             changed = False
             for record in records:
-                replacement = (_omit_content(record.content, threshold)
-                               if record.status == 'completed' and record.content != PLACEHOLDER
-                               and record.call_id not in getattr(step, '_tool_feedback_error_result_ids', ())
-                               else None)
+                replacement = (
+                    _omit_content(record.content, threshold)
+                    if (
+                        record.status == 'completed'
+                        and record.name not in PROTECTED_CONTROL_TOOL_NAMES
+                        and record.content != PLACEHOLDER
+                    )
+                    else None
+                )
                 if replacement is not None:
                     projected.append(replace(record, content=replacement))
                     changed = True
@@ -94,7 +142,10 @@ def commit_historical_tool_feedback(session, settings) -> int:
         else:
             # Legacy preserves its combined block. Native parent single-tool
             # execution also keeps its exact observation in this field.
-            if getattr(step, '_tool_feedback_contains_unsuccessful_result', False):
+            if (
+                getattr(step, '_tool_feedback_contains_unsuccessful_result', False)
+                or _step_has_protected_control_tool(step)
+            ):
                 continue
             observation = projected_observations(step)
             if isinstance(observation, str) and observation != PLACEHOLDER and len(observation) > threshold:

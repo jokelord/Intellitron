@@ -9,7 +9,12 @@ import { getChatMessageTransportRef, isChatHistoryStartRef } from './local-memor
  */
 import type { ChatMessage, AgentStep } from "./api";
 import type { AssistantReasoningFields } from "./assistant-reasoning";
-import type { ManagerChildStatus, TimelineProjection } from "./timeline-projection";
+import type {
+  AgentMessageDeliveryState,
+  AgentMessageDirection,
+  ManagerChildStatus,
+  TimelineProjection,
+} from "./timeline-projection";
 import type { VoiceReplayAudio } from "./voice-input-state";
 
 export type BubbleKind = "default" | "execution" | "compact_summary" | "cycle";
@@ -45,16 +50,37 @@ export interface CompactMetadata {
   failureReason?: string;
 }
 
+export interface AgentMessageView {
+  messageId: string;
+  assignmentId: string;
+  dispatchId: string;
+  callId: string;
+  childRunId: string;
+  childName?: string;
+  orchestrationId: string;
+  direction: AgentMessageDirection;
+  messageKind: string;
+  deliveryState: AgentMessageDeliveryState;
+  text: string;
+  mailboxSeq: number;
+  replyTo?: string;
+  failedMessageIds?: string[];
+  failureReason?: string;
+}
+
 export interface ManagerParallelChildView {
   dispatchId: string;
   callId: string;
   childRunId: string;
   childName: string;
   status: ManagerChildStatus;
+  assignmentId?: string;
+  orchestrationId?: string;
   assignedTask?: string;
   href?: string;
   finalPreview?: string;
   error?: string;
+  messages?: AgentMessageView[];
 }
 
 export type ManagerChildAgentProjection = Extract<
@@ -84,10 +110,217 @@ export type Message = ChatMessage &
     compactStatus?: CompactStatus;
     compactMetadata?: CompactMetadata;
     managerDispatches?: Record<string, ManagerParallelChildView[]>;
+    pendingAgentMessages?: AgentMessageView[];
     metadata?: Record<string, unknown>;
     /** 普通聊天 Hub journal 指针：流式中断后据此恢复重放；完成后清除。 */
     chatResume?: { sessionId: string };
   };
+
+const DELIVERY_STATE_RANK: Record<AgentMessageDeliveryState, number> = {
+  queued: 0,
+  delivered: 1,
+  delivery_failed: 1,
+};
+
+export function advanceDeliveryState(
+  current: AgentMessageDeliveryState,
+  incoming: AgentMessageDeliveryState,
+): AgentMessageDeliveryState {
+  return DELIVERY_STATE_RANK[incoming] > DELIVERY_STATE_RANK[current]
+    ? incoming
+    : current;
+}
+
+export function isTerminalManagerChildStatus(status: ManagerChildStatus): boolean {
+  return status === 'completed' || status === 'failed' || status === 'aborted' || status === 'timeout';
+}
+
+function normalizeAgentMessageView(item: AgentMessageView): AgentMessageView {
+  return {
+    messageId: item.messageId,
+    assignmentId: item.assignmentId,
+    dispatchId: item.dispatchId,
+    callId: item.callId,
+    childRunId: item.childRunId,
+    ...(item.childName ? { childName: item.childName } : {}),
+    orchestrationId: item.orchestrationId,
+    direction: item.direction,
+    messageKind: item.messageKind,
+    deliveryState: item.deliveryState,
+    text: item.text,
+    mailboxSeq: item.mailboxSeq,
+    ...(item.replyTo ? { replyTo: item.replyTo } : {}),
+    ...(item.failedMessageIds && item.failedMessageIds.length > 0
+      ? { failedMessageIds: [...item.failedMessageIds] }
+      : {}),
+    ...(item.failureReason ? { failureReason: item.failureReason } : {}),
+  };
+}
+
+function mergeTwoAgentMessages(
+  existing: AgentMessageView,
+  incoming: AgentMessageView,
+): AgentMessageView {
+  const nextDeliveryState = advanceDeliveryState(existing.deliveryState, incoming.deliveryState);
+  const preferIncomingBody = existing.messageKind === 'delivery_failed' && incoming.messageKind !== 'delivery_failed';
+  const nextChildName = existing.childName || incoming.childName;
+  const nextReplyTo = existing.replyTo || incoming.replyTo;
+  const nextFailureReason = incoming.failureReason || existing.failureReason;
+  const nextFailedMessageIds = incoming.failedMessageIds && incoming.failedMessageIds.length > 0
+    ? [...incoming.failedMessageIds]
+    : (existing.failedMessageIds && existing.failedMessageIds.length > 0
+      ? [...existing.failedMessageIds]
+      : undefined);
+
+  return {
+    messageId: existing.messageId,
+    assignmentId: existing.assignmentId || incoming.assignmentId,
+    dispatchId: existing.dispatchId || incoming.dispatchId,
+    callId: existing.callId || incoming.callId,
+    childRunId: existing.childRunId || incoming.childRunId,
+    ...(nextChildName ? { childName: nextChildName } : {}),
+    orchestrationId: existing.orchestrationId || incoming.orchestrationId,
+    direction: preferIncomingBody ? incoming.direction : existing.direction,
+    messageKind: preferIncomingBody ? incoming.messageKind : existing.messageKind,
+    deliveryState: nextDeliveryState,
+    text: preferIncomingBody && incoming.text ? incoming.text : (existing.text || incoming.text),
+    mailboxSeq: existing.mailboxSeq,
+    ...(nextReplyTo ? { replyTo: nextReplyTo } : {}),
+    ...(nextFailedMessageIds ? { failedMessageIds: nextFailedMessageIds } : {}),
+    ...(nextFailureReason ? { failureReason: nextFailureReason } : {}),
+  };
+}
+
+export function mergeAgentMessageIntoList(
+  existingMessages: AgentMessageView[],
+  rawItem: AgentMessageView,
+): AgentMessageView[] {
+  if (!rawItem.messageId) {
+    return existingMessages;
+  }
+
+  const incoming = normalizeAgentMessageView(rawItem);
+  const failedIds = incoming.failedMessageIds && incoming.failedMessageIds.length > 0
+    ? new Set(incoming.failedMessageIds)
+    : null;
+
+  let working = existingMessages;
+  let matchedFailedIds = 0;
+
+  if (failedIds) {
+    let updatedAny = false;
+    const advanced = working.map((msg) => {
+      if (!failedIds.has(msg.messageId)) {
+        return msg;
+      }
+      matchedFailedIds += 1;
+      const nextDeliveryState = advanceDeliveryState(msg.deliveryState, 'delivery_failed');
+      const nextFailureReason = incoming.failureReason || msg.failureReason;
+      if (nextDeliveryState === msg.deliveryState && nextFailureReason === msg.failureReason) {
+        return msg;
+      }
+      updatedAny = true;
+      return {
+        ...msg,
+        deliveryState: nextDeliveryState,
+        ...(nextFailureReason ? { failureReason: nextFailureReason } : {}),
+      };
+    });
+    if (updatedAny) {
+      working = advanced;
+    }
+  }
+
+  const existingIndex = working.findIndex((msg) => msg.messageId === incoming.messageId);
+  if (existingIndex !== -1) {
+    const merged = mergeTwoAgentMessages(working[existingIndex], incoming);
+    return working.map((msg, index) => (index === existingIndex ? merged : msg));
+  }
+
+  // If this is a separate delivery_failed notification whose referenced failedMessageIds
+  // were all already updated in place, avoid duplicating a redundant failure row.
+  if (
+    incoming.messageKind === 'delivery_failed'
+    && failedIds
+    && matchedFailedIds === failedIds.size
+  ) {
+    return working;
+  }
+
+  // Check if an earlier out-of-order delivery_failed notification already marked this messageId as failed.
+  let entryToAppend = incoming;
+  const matchingPriorFailure = working.find(
+    (msg) => msg.messageKind === 'delivery_failed'
+      && msg.failedMessageIds?.includes(incoming.messageId),
+  );
+  if (matchingPriorFailure) {
+    entryToAppend = {
+      ...incoming,
+      deliveryState: advanceDeliveryState(incoming.deliveryState, 'delivery_failed'),
+      ...(matchingPriorFailure.failureReason && !incoming.failureReason
+        ? { failureReason: matchingPriorFailure.failureReason }
+        : {}),
+    };
+  }
+
+  const appended = [...working, entryToAppend];
+  if (!matchingPriorFailure) {
+    return appended;
+  }
+
+  const presentIds = new Set(appended.map((msg) => msg.messageId));
+  return appended.filter((msg) => {
+    if (
+      msg.messageKind === 'delivery_failed'
+      && msg.failedMessageIds
+      && msg.failedMessageIds.length > 0
+      && !msg.failedMessageIds.includes(msg.messageId)
+      && msg.failedMessageIds.every((id) => presentIds.has(id))
+    ) {
+      return false;
+    }
+    return true;
+  });
+}
+
+function agentMessageMatchesChild(
+  item: AgentMessageView,
+  child: ManagerParallelChildView,
+): boolean {
+  if (item.assignmentId && child.assignmentId) {
+    return item.assignmentId === child.assignmentId;
+  }
+  if (item.dispatchId && child.dispatchId && item.dispatchId !== child.dispatchId) {
+    return false;
+  }
+  if (item.orchestrationId && child.orchestrationId && item.orchestrationId !== child.orchestrationId) {
+    return false;
+  }
+  if (item.callId && child.callId && item.callId !== child.callId) {
+    return false;
+  }
+  if (!item.dispatchId || !item.callId || !item.childRunId) {
+    return false;
+  }
+  return (
+    child.dispatchId === item.dispatchId
+    && child.callId === item.callId
+    && child.childRunId === item.childRunId
+  );
+}
+
+function nextManagerChildStatus(
+  current: ManagerChildStatus,
+  incoming: ManagerChildStatus,
+): ManagerChildStatus {
+  if (isTerminalManagerChildStatus(current)) {
+    return current;
+  }
+  if (current === 'running' && incoming === 'pending') {
+    return current;
+  }
+  return incoming;
+}
 
 export function mergeManagerChildAgentUpdate(
   message: Message,
@@ -106,37 +339,158 @@ export function mergeManagerChildAgentUpdate(
     childRunId: projection.childRunId,
     childName: projection.childName || projection.childRunId,
     status: projection.status,
+    ...(projection.assignmentId ? { assignmentId: projection.assignmentId } : {}),
+    ...(projection.orchestrationId ? { orchestrationId: projection.orchestrationId } : {}),
     assignedTask: projection.assignedTask,
     href: projection.href,
     finalPreview: projection.finalPreview,
     error: projection.error,
   };
-  const childIndex = existingChildren.findIndex(
-    (child) => child.childRunId === projection.childRunId
-  );
-  const nextChildren = childIndex === -1
-    ? [...existingChildren, nextChild]
-    : existingChildren.map((child, index) => (
-        index === childIndex
-          ? {
-              ...child,
-              ...nextChild,
-              callId: nextChild.callId || child.callId,
-              assignedTask: nextChild.assignedTask ?? child.assignedTask,
-              href: nextChild.href ?? child.href,
-              finalPreview: nextChild.finalPreview ?? child.finalPreview,
-              error: nextChild.error ?? child.error,
-            }
-          : child
-      ));
+  const childIndex = existingChildren.findIndex((child) => {
+    if (projection.assignmentId && child.assignmentId) {
+      return child.assignmentId === projection.assignmentId;
+    }
+    if (projection.callId && child.callId && child.callId !== projection.callId) {
+      return false;
+    }
+    return child.childRunId === projection.childRunId;
+  });
 
+  let targetChild: ManagerParallelChildView = childIndex === -1
+    ? nextChild
+    : {
+        ...existingChildren[childIndex],
+        ...nextChild,
+        status: nextManagerChildStatus(existingChildren[childIndex].status, nextChild.status),
+        callId: nextChild.callId || existingChildren[childIndex].callId,
+        assignedTask: nextChild.assignedTask ?? existingChildren[childIndex].assignedTask,
+        href: nextChild.href ?? existingChildren[childIndex].href,
+        finalPreview: nextChild.finalPreview ?? existingChildren[childIndex].finalPreview,
+        error: nextChild.error ?? existingChildren[childIndex].error,
+      };
+
+  const pendingMessages = message.pendingAgentMessages ?? [];
+  let remainingPending = pendingMessages;
+  if (pendingMessages.length > 0) {
+    const matched: AgentMessageView[] = [];
+    remainingPending = [];
+    for (const pending of pendingMessages) {
+      if (agentMessageMatchesChild(pending, targetChild)) {
+        matched.push(pending);
+      } else {
+        remainingPending.push(pending);
+      }
+    }
+    if (matched.length > 0) {
+      let mergedMessages = targetChild.messages ?? [];
+      for (const item of matched) {
+        mergedMessages = mergeAgentMessageIntoList(mergedMessages, item);
+      }
+      targetChild = {
+        ...targetChild,
+        messages: mergedMessages,
+      };
+    }
+  }
+
+  const nextChildren = childIndex === -1
+    ? [...existingChildren, targetChild]
+    : existingChildren.map((child, index) => (index === childIndex ? targetChild : child));
+
+  const { pendingAgentMessages: _previousPending, ...messageWithoutPending } = message;
   return {
-    ...message,
+    ...messageWithoutPending,
+    ...(remainingPending.length > 0 ? { pendingAgentMessages: remainingPending } : {}),
     managerDispatches: {
       ...existingDispatches,
       [dispatchId]: nextChildren,
     },
   };
+}
+
+export function mergeAgentMessage(
+  message: Message,
+  item: AgentMessageView,
+): Message {
+  if (!item.messageId) {
+    return message;
+  }
+
+  const existingDispatches = message.managerDispatches ?? {};
+  let matchedDispatchId: string | null = null;
+  let matchedChildIndex = -1;
+
+  if (item.dispatchId && existingDispatches[item.dispatchId]) {
+    const index = existingDispatches[item.dispatchId].findIndex((child) =>
+      agentMessageMatchesChild(item, child),
+    );
+    if (index !== -1) {
+      matchedDispatchId = item.dispatchId;
+      matchedChildIndex = index;
+    }
+  }
+
+  if (matchedDispatchId === null) {
+    for (const [dispatchId, children] of Object.entries(existingDispatches)) {
+      if (dispatchId === item.dispatchId) continue;
+      const index = children.findIndex((child) => agentMessageMatchesChild(item, child));
+      if (index !== -1) {
+        matchedDispatchId = dispatchId;
+        matchedChildIndex = index;
+        break;
+      }
+    }
+  }
+
+  if (matchedDispatchId !== null && matchedChildIndex !== -1) {
+    const bucket = existingDispatches[matchedDispatchId];
+    const targetChild = bucket[matchedChildIndex];
+    const nextMessages = mergeAgentMessageIntoList(targetChild.messages ?? [], item);
+    const nextBucket = bucket.map((child, index) => (
+      index === matchedChildIndex
+        ? { ...child, messages: nextMessages }
+        : child
+    ));
+    return {
+      ...message,
+      managerDispatches: {
+        ...existingDispatches,
+        [matchedDispatchId]: nextBucket,
+      },
+    };
+  }
+
+  const nextPending = mergeAgentMessageIntoList(message.pendingAgentMessages ?? [], item);
+  return {
+    ...message,
+    pendingAgentMessages: nextPending,
+  };
+}
+
+export function mergeAgentMessageIntoMessages(
+  messages: Message[],
+  messageId: string | null | undefined,
+  item: AgentMessageView,
+): Message[] {
+  if (!messageId) {
+    return messages;
+  }
+
+  const targetIndex = messages.findIndex(
+    (message) => message.id === messageId && message.role === "assistant"
+  );
+  if (targetIndex === -1) {
+    return messages;
+  }
+
+  const nextMessage = mergeAgentMessage(messages[targetIndex], item);
+  if (nextMessage === messages[targetIndex]) {
+    return messages;
+  }
+
+  const updated = [...messages];
+  updated[targetIndex] = nextMessage;
+  return updated;
 }
 
 export function getManagerDispatchesAfterOrchestrationStep(
@@ -159,9 +513,25 @@ export function getManagerDispatchesAfterOrchestrationStep(
         .map((tool) => tool.call_id)
     )
   );
-  return Object.entries(managerDispatches).filter(([, children]) =>
-    children.some((child) => dispatchCallIds.has(child.callId))
-  );
+  return Object.entries(managerDispatches).filter(([, children]) => {
+    const entryOrchestrationIds = new Set(
+      children
+        .map((child) => child.orchestrationId)
+        .filter((id): id is string => typeof id === 'string' && id.length > 0),
+    );
+    if (step.orchestration_id && entryOrchestrationIds.size > 0 && !entryOrchestrationIds.has(step.orchestration_id)) {
+      return false;
+    }
+    return children.some((child) => {
+      if (!dispatchCallIds.has(child.callId)) {
+        return false;
+      }
+      if (step.orchestration_id && child.orchestrationId) {
+        return child.orchestrationId === step.orchestration_id;
+      }
+      return true;
+    });
+  });
 }
 
 export function mergeManagerChildAgentUpdateIntoMessages(

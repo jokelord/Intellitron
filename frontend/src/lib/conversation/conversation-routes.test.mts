@@ -663,3 +663,59 @@ for (const pageMode of ['text', 'vision'] as const) {
     });
   }
 }
+
+for (const pageMode of ['text', 'vision'] as const) {
+  test(`text and vision routes resume a live mailbox (${pageMode})`, async (t) => {
+    const h = routeHarness(t, pageMode, true, pageMode, { recover: true });
+    await h.settle();
+    await h.restore();
+    h.emitRecoveredDomain({
+      type: 'orchestration_plan',
+      orchestration_id: 'o-live-1',
+      stages: [{ stage_id: 0, parallel: true, tools: [{ call_id: 'c-live-1', name: 'dispatching_parallel_agent', args: { child_id: 'reader-b' }, status: 'running' }] }],
+    });
+    h.emitRecoveredDomain({
+      type: 'timeline_event',
+      event: {
+        kind: 'manager_child_agent_update',
+        dispatch_id: 'd-live-1',
+        call_id: 'c-live-1',
+        assignment_id: 'job-live-1',
+        orchestration_id: 'o-live-1',
+        child_run_id: 'child-live-1',
+        child_name: 'reader-b',
+        status: 'running',
+        assigned_task: 'Inspect protocols live',
+      },
+    });
+    h.emitRecoveredDomain({
+      type: 'timeline_event',
+      event: {
+        kind: 'agent_message',
+        source: 'basic_agent',
+        message_id: 'm-live-1',
+        mailbox_seq: 1,
+        assignment_id: 'job-live-1',
+        dispatch_id: 'd-live-1',
+        call_id: 'c-live-1',
+        orchestration_id: 'o-live-1',
+        child_run_id: 'child-live-1',
+        child_name: 'reader-b',
+        direction: 'child_to_manager',
+        message_kind: 'question',
+        delivery_state: 'delivered',
+        text: 'Live resumed question from reader-b',
+      },
+    });
+    await h.settle();
+    const liveRendered = h.text();
+    assert.match(liveRendered, /reader-b/);
+    assert.match(liveRendered, /Messages \(1\)/);
+    assert.match(liveRendered, /Live resumed question from reader-b/);
+    h.emitRecoveredDomain({ type: 'content', content: 'Final live mailbox answer' });
+    h.emitRecoveredDomain({ type: 'done', request_id: h.recoveredRequestId, session_id: h.recoveredSessionId });
+    await h.settle();
+    assert.match(h.text(), /Final live mailbox answer/);
+  });
+}
+

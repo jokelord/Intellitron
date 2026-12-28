@@ -28,6 +28,7 @@ BUSINESS_TOOL_NAMES: tuple[str, ...] = (
 )
 SPECIAL_TOOL_NAMES = frozenset({
     "final_answer", "switch_agent", "dispatching_parallel_agent",
+    "send_child_message", "send_manager_message",
     "wikipedia_search", "wikipedia_fetch", "wikipedia_summary",
 })
 PROFILE_NAMES = frozenset({"manager_agent", "basic_agent"})

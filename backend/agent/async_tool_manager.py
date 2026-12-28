@@ -13,7 +13,6 @@ import contextvars
 import threading
 import time
 import uuid
-from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable, Sequence
 
@@ -22,6 +21,7 @@ from smolagents.models import ChatMessage, MessageRole
 from smolagents.monitoring import Timing
 
 from backend.agent.orchestrator import OrchestrationProgress
+from backend.agent.run_inbox import RunInbox, WAIT_POLL_SECONDS
 
 
 _ABORTED_EXACT_MESSAGES = frozenset(
@@ -229,6 +229,7 @@ class AsyncToolManager:
         abort_scope_id: str | None = None,
         *,
         fallback_abort_scope_factory: Callable[[], str] | None = None,
+        inbox: RunInbox | None = None,
     ) -> None:
         self._session_id = session_id
         self._abort_scope_id = abort_scope_id
@@ -238,13 +239,18 @@ class AsyncToolManager:
         if abort_scope_id:
             self._used_abort_scopes.add(abort_scope_id)
 
-        self._lock = threading.RLock()
-        self._condition = threading.Condition(self._lock)
+        self._inbox = inbox if inbox is not None else RunInbox()
+        self._owns_inbox = inbox is None
+        self._lock = self._inbox.lock
+        self._condition = self._inbox.condition
         self._job_counter = 0
         self._running_jobs: dict[str, AsyncToolJob] = {}
-        self._completed_queue: deque[AsyncToolJob] = deque()
         self._threads: list[threading.Thread] = []
         self._cancelled = False
+
+    @property
+    def inbox(self) -> RunInbox:
+        return self._inbox
 
     @property
     def abort_scope_id(self) -> str | None:
@@ -356,8 +362,8 @@ class AsyncToolManager:
                         job.error = error_text
                         job.status = status
                         self._running_jobs.pop(job_id, None)
-                        self._completed_queue.append(job)
-                        self._condition.notify_all()
+                        self._inbox.end_work()
+                        self._inbox.publish("tool_result", job, ordinary=False)
 
             thread = threading.Thread(
                 target=ctx.run,
@@ -367,11 +373,13 @@ class AsyncToolManager:
             )
             self._running_jobs[job_id] = job
             self._threads.append(thread)
+            self._inbox.begin_work()
             try:
                 thread.start()
             except Exception:
                 self._running_jobs.pop(job_id, None)
                 self._threads.pop()
+                self._inbox.end_work()
                 raise
 
         return job
@@ -381,28 +389,26 @@ class AsyncToolManager:
             return bool(self._running_jobs)
 
     def has_undelivered_completions(self) -> bool:
-        with self._lock:
-            return bool(self._completed_queue)
+        return self._inbox.has_pending(kind="tool_result")
 
     def running_jobs_snapshot(self) -> list[AsyncToolJob]:
         with self._lock:
             return list(self._running_jobs.values())
 
     def pending_completed_count(self) -> int:
-        with self._lock:
-            return len(self._completed_queue)
+        return self._inbox.pending_count(kind="tool_result")
 
     def drain_completed(self) -> list[AsyncToolJob]:
         """Drain and return all completed jobs currently queued in FIFO order."""
-        with self._lock:
-            items = list(self._completed_queue)
-            self._completed_queue.clear()
-            return items
+        return [
+            item.payload  # type: ignore[misc]
+            for item in self._inbox.take_by_kind("tool_result")
+        ]
 
     def wait_for_next_completion(
         self,
         check_abort: Callable[[], bool] | None = None,
-        poll_interval: float = 0.1,
+        poll_interval: float = WAIT_POLL_SECONDS,
     ) -> list[AsyncToolJob]:
         """Block until at least one job completes, all finish, or abort triggers."""
         interval = max(0.001, float(poll_interval))
@@ -412,10 +418,9 @@ class AsyncToolManager:
             with self._condition:
                 if self._cancelled:
                     return []
-                if self._completed_queue:
-                    items = list(self._completed_queue)
-                    self._completed_queue.clear()
-                    return items
+                items = self._inbox.take_by_kind("tool_result")
+                if items:
+                    return [item.payload for item in items]  # type: ignore[misc]
                 if not self._running_jobs:
                     return []
                 self._condition.wait(timeout=interval)
@@ -430,7 +435,7 @@ class AsyncToolManager:
             if fallback_scope is not None:
                 scopes_to_abort.add(fallback_scope)
             threads = list(self._threads)
-            self._condition.notify_all()
+            self._inbox.wake()
 
         if scopes_to_abort:
             from backend.agent.agent_runner import run_abort_manager

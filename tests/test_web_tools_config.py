@@ -320,6 +320,79 @@ class TestParseWebToolsConfig:
 
         assert config["web_tools"]["search_timeout"] == 45
 
+    def test_parse_searxng_pacing_and_crawl4ai_fingerprint_settings(self):
+        loader = self._make_loader_with_data(
+            {
+                "provider": "searxng",
+                "searxng": {
+                    "max_concurrency": "4",
+                    "page_delay_seconds": "0.5",
+                },
+                "crawl4ai_viewport_width": "1920",
+                "crawl4ai_viewport_height": 1080,
+                "crawl4ai_user_agent": "  Mozilla/5.0 CustomAgent/1.0  ",
+            }
+        )
+        cfg = loader._parse_web_tools_config()
+        assert cfg.searxng_max_concurrency == 4
+        assert cfg.searxng_page_delay_seconds == 0.5
+        assert cfg.crawl4ai_viewport_width == 1920
+        assert cfg.crawl4ai_viewport_height == 1080
+        assert cfg.crawl4ai_user_agent == "Mozilla/5.0 CustomAgent/1.0"
+
+    def test_searxng_pacing_and_crawl4ai_fingerprint_defaults_and_validation(self):
+        default_cfg = WebToolsConfig()
+        assert default_cfg.searxng_max_pages == 3
+        assert default_cfg.searxng_max_concurrency == 2
+        assert default_cfg.searxng_page_delay_seconds == 0.3
+        assert default_cfg.crawl4ai_viewport_width == 1366
+        assert default_cfg.crawl4ai_viewport_height == 768
+        assert default_cfg.crawl4ai_user_agent is None
+
+        loader = self._make_loader_with_data(
+            {
+                "provider": "searxng",
+                "searxng": {
+                    "max_concurrency": 0,
+                    "page_delay_seconds": -0.5,
+                },
+                "crawl4ai_viewport_width": -100,
+                "crawl4ai_viewport_height": True,
+                "crawl4ai_user_agent": "   ",
+            }
+        )
+        cfg = loader._parse_web_tools_config()
+        assert cfg.searxng_max_concurrency == 2
+        assert cfg.searxng_page_delay_seconds == 0.3
+        assert cfg.crawl4ai_viewport_width == 1366
+        assert cfg.crawl4ai_viewport_height == 768
+        assert cfg.crawl4ai_user_agent is None
+
+        # page_delay_seconds allows explicit zero
+        zero_loader = self._make_loader_with_data(
+            {"provider": "searxng", "searxng": {"page_delay_seconds": 0}}
+        )
+        assert zero_loader._parse_web_tools_config().searxng_page_delay_seconds == 0.0
+
+        # Non-string crawl4ai_user_agent values must fall back to None
+        for bad_ua in (True, False, 123, ["Mozilla/5.0"]):
+            ua_loader = self._make_loader_with_data(
+                {"provider": "searxng", "crawl4ai_user_agent": bad_ua}
+            )
+            assert ua_loader._parse_web_tools_config().crawl4ai_user_agent is None
+
+    def test_config_agent_operation_includes_searxng_pacing_and_crawl4ai_fingerprint(self):
+        config_path = PROJECT_ROOT / "config" / "config-agent-operation.yaml"
+        config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        web_tools = config["web_tools"]
+        searxng = web_tools["searxng"]
+        assert searxng["max_pages"] == 2
+        assert searxng["max_concurrency"] == 2
+        assert searxng["page_delay_seconds"] == 0.3
+        assert web_tools["crawl4ai_viewport_width"] == 1366
+        assert web_tools["crawl4ai_viewport_height"] == 768
+        assert web_tools["crawl4ai_user_agent"] is None
+
 
 class TestParseAgentConfig:
     def _make_loader_with_data(self, agent_data: dict) -> ConfigLoader:

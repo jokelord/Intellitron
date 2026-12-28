@@ -19,7 +19,7 @@ import stat
 import threading
 import time
 import uuid
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Sequence
 from contextlib import aclosing
 from copy import copy, deepcopy
 from dataclasses import dataclass, field, replace
@@ -470,6 +470,23 @@ from smolagents.models import (
 )
 from smolagents.monitoring import LogLevel, TokenUsage, Timing
 
+from backend.agent.agent_mailbox import (
+    AgentMailbox,
+    Capacity,
+    Endpoint,
+    Envelope,
+    Reservation,
+    SendReceipt,
+)
+from backend.agent.agent_messages import (
+    AgentMessageStep,
+    format_final_answer_blocked_mailbox_message,
+    format_notification,
+    format_receipt,
+    format_send_receipt,
+    message_timeline_event,
+    projected_agent_message,
+)
 from backend.agent.async_tool_manager import (
     AsyncToolJob,
     AsyncToolManager,
@@ -479,8 +496,9 @@ from backend.agent.async_tool_manager import (
     format_final_answer_blocked_message,
     format_timeout_seconds,
 )
+from backend.agent.run_inbox import ReadyItem, RunInbox
 from backend.agent.local_llm_model import LocalLLMModel, AssistantControlResolution
-from backend.config import AppConfig, normalize_agent_mode
+from backend.config import AgentMailboxConfig, AppConfig, normalize_agent_mode
 from backend.agent.tool_feedback_omission import (
     BOUNDARY_REASON as TOOL_FEEDBACK_OMISSION_REASON,
     commit_historical_tool_feedback,
@@ -1156,6 +1174,7 @@ PROFILE_TOOL_ALLOWLIST: dict[str, set[str] | None] = {
         "list_skills",
         "read_skill",
         "dispatching_parallel_agent",
+        "send_child_message",
     },
     "basic_agent": None,
     "explorer_agent": set(),
@@ -1249,6 +1268,13 @@ class SmartToolCallingAgent(ToolCallingAgent):
         self._async_tool_timeout_threshold_seconds = float(
             kwargs.pop("async_tool_timeout_threshold_seconds", 120.0)
         )
+        mailbox_config = kwargs.pop("mailbox_config", None)
+        self._mailbox_config = (
+            mailbox_config
+            if isinstance(mailbox_config, AgentMailboxConfig)
+            else AgentMailboxConfig()
+        )
+        self._agent_runner = kwargs.pop("agent_runner", None)
         super().__init__(*args, **kwargs)
         from backend.agent.orchestrator import ToolOrchestrator
 
@@ -1260,9 +1286,20 @@ class SmartToolCallingAgent(ToolCallingAgent):
         self._cli_live = None
         self._wrap_handoff_as_final_answer = False
         self._active_async_tool_manager: AsyncToolManager | None = None
+        self._active_mailbox: AgentMailbox | None = None
+        self._active_mailbox_endpoint: Endpoint | None = None
+        self._assignments_pending_receipt: set[str] = set()
+        self._assignment_receipt_recorded: set[str] = set()
+        self._assignment_progress: dict[str, tuple[Any, str]] = {}
+        self._dispatch_groups: dict[str, dict[str, Any]] = {}
+        self._active_child_workers: dict[str, Any] = {}
+        self._run_step_baseline: int = 0
 
     def _is_run_aborted(self) -> bool:
         if getattr(self, "interrupt_switch", False):
+            return True
+        mailbox = getattr(self, "_active_mailbox", None)
+        if mailbox is not None and mailbox.closed_for_stop:
             return True
         session = getattr(self, "_agent_session", None)
         if session is not None:
@@ -1305,6 +1342,8 @@ class SmartToolCallingAgent(ToolCallingAgent):
         if tool_name in {
             "final_answer",
             "dispatching_parallel_agent",
+            "send_child_message",
+            "send_manager_message",
             "basic_agent",
             "switch_agent",
         }:
@@ -1484,29 +1523,440 @@ class SmartToolCallingAgent(ToolCallingAgent):
             ),
         )
 
-    def _commit_async_results(self, jobs: list[AsyncToolJob]) -> list:
-        # Commit the whole drain before yielding. A Stop between two deliveries
-        # must retain each terminal result in canonical history.
-        outputs = []
-        for job in jobs:
-            if not job.receipt_recorded:
-                continue
-            result_step = self._make_async_result_step(job)
-            self.memory.steps.append(result_step)
-            progress = job.orchestration
-            if progress is not None:
-                progress.statuses[job.call_id] = job.status
-                outputs.append(progress.event(
+    def _reconcile_async_job_progress(
+        self,
+        job: AsyncToolJob,
+        outputs: list[object],
+    ) -> None:
+        progress = job.orchestration
+        job.orchestration = None
+        if progress is not None:
+            progress.statuses[job.call_id] = job.status
+            outputs.append(
+                progress.event(
                     "orchestration_update",
                     call_id=job.call_id,
                     status=job.status,
                     result_preview=job.raw_observation,
                     error=job.error,
                     duration_ms=job.elapsed_seconds * 1000,
-                ))
-                outputs.extend(progress.done_if_settled())
+                )
+            )
+            outputs.extend(progress.done_if_settled())
+
+    def _commit_async_results(self, jobs: list[AsyncToolJob]) -> list:
+        # Commit the whole drain before yielding. A Stop between two deliveries
+        # must retain each terminal result in canonical history.
+        baseline = getattr(self, "_run_step_baseline", 0)
+        committed_job_keys = {
+            (step.job_id, step.call_id)
+            for step in self.memory.steps[baseline:]
+            if isinstance(step, AsyncToolResultStep)
+        }
+        outputs = []
+        for job in jobs:
+            if not job.receipt_recorded:
+                continue
+            job_key = (job.job_id, job.call_id)
+            if job_key in committed_job_keys:
+                self._reconcile_async_job_progress(job, outputs)
+                continue
+            result_step = self._make_async_result_step(job)
+            self.memory.steps.append(result_step)
+            committed_job_keys.add(job_key)
+            self._reconcile_async_job_progress(job, outputs)
             outputs.append(result_step)
         return outputs
+
+    def _get_active_inbox(self) -> RunInbox | None:
+        endpoint = getattr(self, "_active_mailbox_endpoint", None)
+        if endpoint is not None:
+            return endpoint.inbox
+        async_manager = getattr(self, "_active_async_tool_manager", None)
+        if async_manager is not None:
+            return async_manager.inbox
+        return None
+
+    def _is_assignment_receipt_recorded(self, assignment_id: str | None) -> bool:
+        if not assignment_id:
+            return True
+        recorded = getattr(self, "_assignment_receipt_recorded", None)
+        if recorded and assignment_id in recorded:
+            return True
+        pending = getattr(self, "_assignments_pending_receipt", None)
+        if pending and assignment_id in pending:
+            return False
+        workers = getattr(self, "_active_child_workers", None)
+        if workers and assignment_id in workers:
+            return False
+        return True
+
+    def _reconcile_manager_result_settlement(
+        self,
+        envelope: Envelope,
+        outputs: list[object],
+    ) -> None:
+        """Update originating OrchestrationProgress and dispatch group once per assignment."""
+        terminal_status = envelope.status or "failed"
+        progress_entry = self._assignment_progress.pop(envelope.assignment_id, None)
+        if progress_entry is not None:
+            progress, orig_call_id = progress_entry
+            progress.statuses[orig_call_id] = terminal_status
+            update_fields: dict[str, Any] = {
+                "call_id": orig_call_id,
+                "status": terminal_status,
+            }
+            if terminal_status == "completed":
+                update_fields["result_preview"] = envelope.body
+            elif envelope.error:
+                update_fields["error"] = envelope.error
+            outputs.append(progress.event("orchestration_update", **update_fields))
+            outputs.extend(progress.done_if_settled())
+
+        dispatch_id = envelope.dispatch_id
+        if dispatch_id:
+            group = self._dispatch_groups.get(dispatch_id)
+            if group is not None and envelope.assignment_id in group["pending_assignments"]:
+                group["pending_assignments"].discard(envelope.assignment_id)
+                group["status_counts"][terminal_status] = (
+                    group["status_counts"].get(terminal_status, 0) + 1
+                )
+                if not group["pending_assignments"] and not group["completed_emitted"]:
+                    group["completed_emitted"] = True
+                    self._dispatch_groups.pop(dispatch_id, None)
+                    dispatch_runner = group.get("dispatch_runner")
+                    manager_session = group.get("manager_session")
+                    if dispatch_runner is not None and manager_session is not None:
+                        try:
+                            dispatch_runner._append_manager_dispatch_timeline_event(
+                                manager_session,
+                                "manager_dispatch_completed",
+                                dispatch_id=dispatch_id,
+                                child_count=group["accepted_count"],
+                                status_counts=dict(group["status_counts"]),
+                            )
+                        except Exception as exc:
+                            logger.warning(
+                                "manager_dispatch_completed projection failed dispatch_id=%s: %s",
+                                dispatch_id,
+                                exc,
+                            )
+
+    def _resolve_mailbox_message_context(
+        self,
+        mailbox: AgentMailbox,
+        assignment_id: str,
+    ) -> tuple[Any, "AgentSession | None", "ChildAgentRun | None", str, str, str]:
+        """Resolve (runner, manager_session, child_run, child_run_id, child_name, orchestration_id)."""
+        runner = getattr(self, "_agent_runner", None)
+        info = mailbox.get_assignment_info(assignment_id)
+        child_run = (
+            info.child_run
+            if info is not None and isinstance(info.child_run, ChildAgentRun)
+            else None
+        )
+        if child_run is None:
+            endpoint = getattr(self, "_active_mailbox_endpoint", None)
+            if (
+                endpoint is not None
+                and isinstance(endpoint.owner, ChildAgentRun)
+                and endpoint.assignment_id == assignment_id
+            ):
+                child_run = endpoint.owner
+        if child_run is None:
+            worker = getattr(self, "_active_child_workers", {}).get(assignment_id)
+            if worker is not None and isinstance(
+                getattr(worker, "child_run", None), ChildAgentRun
+            ):
+                child_run = worker.child_run
+
+        manager_session: AgentSession | None = None
+        if isinstance(mailbox.manager.owner, AgentSession):
+            manager_session = mailbox.manager.owner
+        elif (
+            child_run is not None
+            and runner is not None
+            and hasattr(runner, "sessions")
+        ):
+            manager_session = runner.sessions.get(child_run.manager_session_id)
+        elif (
+            getattr(self, "_agent_session", None) is not None
+            and not getattr(self._agent_session, "is_child_context", False)
+        ):
+            manager_session = self._agent_session
+
+        child_run_id = child_run.child_run_id if child_run is not None else ""
+        child_name = (
+            child_run.child_name
+            if child_run is not None
+            else (info.child_id if info is not None else "")
+        )
+        orchestration_id = ""
+        if child_run is not None and child_run.orchestration_id:
+            orchestration_id = child_run.orchestration_id
+        else:
+            progress_entry = getattr(self, "_assignment_progress", {}).get(assignment_id)
+            if progress_entry is not None:
+                orchestration_id = str(
+                    getattr(progress_entry[0], "orchestration_id", "") or ""
+                )
+        return (
+            runner,
+            manager_session,
+            child_run,
+            child_run_id,
+            child_name,
+            orchestration_id,
+        )
+
+    def _publish_committed_envelope_timeline(
+        self,
+        envelope: Envelope,
+        *,
+        is_manager: bool,
+        endpoint: Endpoint | None,
+        mailbox: AgentMailbox | None,
+    ) -> None:
+        """Publish point-to-point agent_message timeline updates after commit and ack."""
+        if mailbox is None or endpoint is None:
+            return
+        if envelope.kind == "result":
+            # Terminal reports stay on manager_child_agent_update & child terminal records.
+            return
+
+        if is_manager and envelope.kind in {"progress", "question"}:
+            (
+                runner,
+                manager_session,
+                _child_run,
+                child_run_id,
+                child_name,
+                orchestration_id,
+            ) = self._resolve_mailbox_message_context(mailbox, envelope.assignment_id)
+            if runner is not None and manager_session is not None:
+                runner._publish_manager_agent_message_event(
+                    manager_session,
+                    envelope,
+                    delivery_state="delivered",
+                    child_run_id=child_run_id,
+                    child_name=child_name,
+                    orchestration_id=orchestration_id,
+                )
+            return
+
+        if (
+            not is_manager
+            and endpoint.role == "child"
+            and envelope.kind in {"instruction", "reply"}
+        ):
+            (
+                runner,
+                manager_session,
+                child_run,
+                child_run_id,
+                child_name,
+                orchestration_id,
+            ) = self._resolve_mailbox_message_context(mailbox, envelope.assignment_id)
+            if runner is not None and child_run is not None:
+                # Published on the child's own thread so it precedes child terminalization.
+                runner._publish_child_agent_message_event(
+                    child_run,
+                    envelope,
+                    delivery_state="delivered",
+                    orchestration_id=orchestration_id,
+                )
+            if runner is not None and manager_session is not None:
+                runner._publish_manager_agent_message_event(
+                    manager_session,
+                    envelope,
+                    delivery_state="delivered",
+                    child_run_id=child_run_id,
+                    child_name=child_name,
+                    orchestration_id=orchestration_id,
+                )
+            return
+
+        if is_manager and envelope.kind == "delivery_failed":
+            (
+                runner,
+                manager_session,
+                _child_run,
+                child_run_id,
+                child_name,
+                orchestration_id,
+            ) = self._resolve_mailbox_message_context(mailbox, envelope.assignment_id)
+            if runner is not None and manager_session is not None:
+                for failed_id in envelope.failed_message_ids:
+                    orig_env = mailbox.get_envelope(failed_id)
+                    if orig_env is None:
+                        continue
+                    runner._publish_manager_agent_message_event(
+                        manager_session,
+                        orig_env,
+                        delivery_state="delivery_failed",
+                        child_run_id=child_run_id,
+                        child_name=child_name,
+                        orchestration_id=orchestration_id,
+                        failure_reason=envelope.failure_reason,
+                        failed_message_ids=envelope.failed_message_ids,
+                    )
+
+    def _commit_ready_items(
+        self,
+        items: tuple[ReadyItem, ...],
+        *,
+        terminal_only: bool = False,
+    ) -> list[object]:
+        """Commit claimed inbox items in exact receive seq order before yielding."""
+        if not items:
+            return []
+        inbox = self._get_active_inbox()
+        endpoint = getattr(self, "_active_mailbox_endpoint", None)
+        mailbox = getattr(self, "_active_mailbox", None)
+        is_manager = bool(
+            endpoint is not None
+            and mailbox is not None
+            and endpoint.role == "manager"
+        )
+
+        # Reconcile BEFORE appending so retries after append-then-fault are
+        # idempotent for both mailbox messages and async tool results.
+        baseline = getattr(self, "_run_step_baseline", 0)
+        committed_message_keys = {
+            (step.envelope.assignment_id, step.envelope.message_id)
+            for step in self.memory.steps[baseline:]
+            if isinstance(step, AgentMessageStep)
+        }
+        committed_job_keys = {
+            (step.job_id, step.call_id)
+            for step in self.memory.steps[baseline:]
+            if isinstance(step, AsyncToolResultStep)
+        }
+
+        last_manager_envelope_item: ReadyItem | None = None
+        if is_manager:
+            for item in items:
+                payload = item.payload
+                if not isinstance(payload, Envelope):
+                    continue
+                if terminal_only and payload.kind not in {"result", "delivery_failed"}:
+                    continue
+                if not self._is_assignment_receipt_recorded(payload.assignment_id):
+                    continue
+                if (payload.assignment_id, payload.message_id) in committed_message_keys:
+                    continue
+                last_manager_envelope_item = item
+
+        outputs: list[object] = []
+        for item in items:
+            if item.kind == "tool_result" and isinstance(item.payload, AsyncToolJob):
+                job = item.payload
+                if not job.receipt_recorded:
+                    continue
+                job_key = (job.job_id, job.call_id)
+                if job_key not in committed_job_keys:
+                    outputs.extend(self._commit_async_results([job]))
+                    committed_job_keys.add(job_key)
+                else:
+                    self._reconcile_async_job_progress(job, outputs)
+                if inbox is not None:
+                    inbox.ack(item.seq)
+                continue
+
+            if isinstance(item.payload, Envelope):
+                envelope = item.payload
+                if terminal_only and envelope.kind not in {"result", "delivery_failed"}:
+                    if inbox is not None:
+                        inbox.ack(item.seq)
+                    continue
+                if is_manager and not self._is_assignment_receipt_recorded(
+                    envelope.assignment_id
+                ):
+                    continue
+                msg_key = (envelope.assignment_id, envelope.message_id)
+                if msg_key not in committed_message_keys:
+                    cap = (
+                        mailbox.snapshot()
+                        if (
+                            is_manager
+                            and mailbox is not None
+                            and item is last_manager_envelope_item
+                        )
+                        else None
+                    )
+                    text = format_notification(envelope, cap)
+                    now = time.time()
+                    msg_step = AgentMessageStep(
+                        envelope=envelope,
+                        content=text,
+                        timing=Timing(start_time=now, end_time=now),
+                        capacity_snapshot=cap,
+                    )
+                    self.memory.steps.append(msg_step)
+                    committed_message_keys.add(msg_key)
+                    if is_manager and envelope.kind == "result":
+                        self._reconcile_manager_result_settlement(envelope, outputs)
+                    outputs.append(msg_step)
+                elif is_manager and envelope.kind == "result":
+                    self._reconcile_manager_result_settlement(envelope, outputs)
+                if inbox is not None:
+                    inbox.ack(item.seq)
+                self._publish_committed_envelope_timeline(
+                    envelope,
+                    is_manager=is_manager,
+                    endpoint=endpoint,
+                    mailbox=mailbox,
+                )
+                continue
+
+            if inbox is not None:
+                inbox.ack(item.seq)
+
+        return outputs
+
+    def _collect_ready(self, *, paused: bool, can_infer: bool) -> list[object]:
+        inbox = self._get_active_inbox()
+        if inbox is None:
+            return []
+        outputs = self._commit_ready_items(inbox.take_ready())
+        if (
+            paused
+            and not outputs
+            and can_infer
+            and not self._is_run_aborted()
+            and inbox.has_active_work()
+        ):
+            inbox.wait(check_abort=self._is_run_aborted)
+            if self._is_run_aborted():
+                return outputs
+            outputs = self._commit_ready_items(inbox.take_ready())
+        return outputs
+
+    def _close_owned_mailbox(
+        self,
+        mailbox: AgentMailbox,
+        *,
+        cancel: bool = True,
+    ) -> None:
+        runner = getattr(self, "_agent_runner", None)
+        if runner is not None and hasattr(runner, "_close_mailbox_run"):
+            runner._close_mailbox_run(
+                mailbox,
+                workers=self._active_child_workers,
+                cancel=cancel,
+            )
+            return
+        mailbox.close_for_stop()
+        for worker in list(self._active_child_workers.values()):
+            worker.release_start_gate()
+        for view in mailbox.active_assignments_snapshot():
+            if view.phase == "reserved" and view.assignment_id not in self._active_child_workers:
+                mailbox.rollback(view.assignment_id, count_as_rejected=False)
+        current = threading.current_thread()
+        for worker in list(self._active_child_workers.values()):
+            thread = getattr(worker, "thread", None)
+            if thread is not None and thread is not current and thread.is_alive():
+                thread.join()
 
     def _run_stream(
         self,
@@ -1528,21 +1978,82 @@ class SmartToolCallingAgent(ToolCallingAgent):
         if block and self.memory.steps and isinstance(self.memory.steps[-1], TaskStep):
             self.memory.steps[-1]._turn_context_block = block
 
+        session = getattr(self, "_agent_session", None)
         previous = getattr(self, "_wrap_handoff_as_final_answer", False)
         previous_async_manager = getattr(self, "_active_async_tool_manager", None)
+        previous_mailbox = getattr(self, "_active_mailbox", None)
+        previous_mailbox_endpoint = getattr(self, "_active_mailbox_endpoint", None)
+        previous_session_mailbox = (
+            getattr(session, "_active_mailbox", None) if session is not None else None
+        )
+        previous_assignments_pending = getattr(self, "_assignments_pending_receipt", set())
+        previous_assignment_receipts = getattr(self, "_assignment_receipt_recorded", set())
+        previous_assignment_progress = getattr(self, "_assignment_progress", {})
+        previous_dispatch_groups = getattr(self, "_dispatch_groups", {})
+        previous_child_workers = getattr(self, "_active_child_workers", {})
+        previous_run_step_baseline = getattr(self, "_run_step_baseline", 0)
+
         self._wrap_handoff_as_final_answer = True
+        self._assignments_pending_receipt = set()
+        self._assignment_receipt_recorded = set()
+        self._assignment_progress = {}
+        self._dispatch_groups = {}
+        self._active_child_workers = {}
+        self._run_step_baseline = len(self.memory.steps)
+
+        session_id = (
+            getattr(session, "session_id", None)
+            or current_session_context.get()
+        )
+        abort_scope_id = current_session_context.get_abort_scope()
+
+        is_manager = (
+            isinstance(self.tools, dict) and "dispatching_parallel_agent" in self.tools
+        ) or (
+            not isinstance(self.tools, dict)
+            and any(
+                getattr(tool, "name", None) == "dispatching_parallel_agent"
+                for tool in self.tools
+            )
+        )
+        child_endpoint = (
+            getattr(session, "_active_child_mailbox_endpoint", None)
+            if session is not None
+            else None
+        )
+
+        owned_mailbox: AgentMailbox | None = None
+        active_mailbox: AgentMailbox | None = None
+        active_endpoint: Endpoint | None = None
+        if is_manager:
+            limit = self._manager_agent_max_parallel_children
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+                limit = 4
+            owned_mailbox = AgentMailbox(
+                owner=session if session is not None else self,
+                run_id=abort_scope_id or uuid.uuid4().hex,
+                limit=limit,
+                config=self._mailbox_config,
+            )
+            active_mailbox = owned_mailbox
+            active_endpoint = owned_mailbox.manager
+            if session is not None:
+                session._active_mailbox = owned_mailbox
+        elif isinstance(child_endpoint, Endpoint):
+            active_endpoint = child_endpoint
+            active_mailbox = child_endpoint._mailbox
+
+        self._active_mailbox = active_mailbox
+        self._active_mailbox_endpoint = active_endpoint
+
         async_manager: AsyncToolManager | None = None
         if getattr(self, "_async_tool_enabled", False) and getattr(
             self, "_require_explicit_final_answer", False
         ):
-            session_id = (
-                getattr(getattr(self, "_agent_session", None), "session_id", None)
-                or current_session_context.get()
-            )
-            abort_scope_id = current_session_context.get_abort_scope()
             async_manager = AsyncToolManager(
                 session_id=session_id,
                 abort_scope_id=abort_scope_id,
+                inbox=(active_endpoint.inbox if active_endpoint is not None else None),
             )
         self._active_async_tool_manager = async_manager
         try:
@@ -1556,8 +2067,19 @@ class SmartToolCallingAgent(ToolCallingAgent):
                 and not paused_without_tool_call
                 and self.step_number <= max_steps
             ):
-                if self.interrupt_switch or (async_manager is not None and self._is_run_aborted()):
+                if self.interrupt_switch or (
+                    (async_manager is not None or active_endpoint is not None)
+                    and self._is_run_aborted()
+                ):
                     raise AgentError("Agent interrupted.", self.logger)
+
+                if active_endpoint is not None or async_manager is not None:
+                    pre_step_outputs = self._collect_ready(paused=False, can_infer=True)
+                    if self._is_run_aborted():
+                        self.interrupt_switch = True
+                        raise AgentError("Agent interrupted.", self.logger)
+                    if pre_step_outputs:
+                        yield from pre_step_outputs
 
                 if self.planning_interval is not None and (
                     self.step_number == 1
@@ -1587,6 +2109,7 @@ class SmartToolCallingAgent(ToolCallingAgent):
                     observations_images=images,
                 )
                 self.logger.log_rule(f"Step {self.step_number}", level=LogLevel.INFO)
+                validating_final_answer = False
                 try:
                     for output in self._step_stream(action_step):
                         yield output
@@ -1600,7 +2123,9 @@ class SmartToolCallingAgent(ToolCallingAgent):
                                 level=LogLevel.INFO,
                             )
                             if self.final_answer_checks:
+                                validating_final_answer = True
                                 self._validate_final_answer(final_answer)
+                                validating_final_answer = False
                             returned_final_answer = True
                             action_step.is_final_answer = True
                     if getattr(action_step, "_paused_without_tool_call", False):
@@ -1608,7 +2133,63 @@ class SmartToolCallingAgent(ToolCallingAgent):
                 except AgentGenerationError as e:
                     raise e
                 except AgentError as e:
-                    action_step.error = e
+                    is_child_final_accepted = False
+                    if (
+                        active_endpoint is not None
+                        and active_mailbox is not None
+                        and active_endpoint.role == "child"
+                        and active_endpoint.assignment_id is not None
+                    ):
+                        info = active_mailbox.get_assignment_info(
+                            active_endpoint.assignment_id
+                        )
+                        is_child_final_accepted = bool(
+                            info is not None and info.final_accepted
+                        )
+                    if is_child_final_accepted:
+                        action_step.error = e
+                        action_step.is_final_answer = False
+                        returned_final_answer = False
+                        raise
+                    if validating_final_answer:
+                        if (
+                            active_endpoint is not None
+                            and active_mailbox is not None
+                            and active_endpoint.role == "manager"
+                        ):
+                            active_mailbox.reopen_after_final_failure(active_endpoint)
+                        validation_msg = f"Final answer validation failed: {e}"
+                        action_step.error = e
+                        action_step.is_final_answer = False
+                        returned_final_answer = False
+                        action_step.observations = validation_msg
+                        action_step._tool_feedback_contains_unsuccessful_result = True
+                        if self.native_tool_protocol and action_step.tool_calls:
+                            action_step.canonical_tool_results = [
+                                CanonicalToolResult(
+                                    action_step.tool_calls[0].id,
+                                    "final_answer",
+                                    validation_msg,
+                                    "failed",
+                                )
+                            ]
+                    else:
+                        action_step.error = e
+                except Exception as e:
+                    if (
+                        active_endpoint is not None
+                        and active_mailbox is not None
+                        and active_endpoint.role == "child"
+                        and active_endpoint.assignment_id is not None
+                    ):
+                        info = active_mailbox.get_assignment_info(
+                            active_endpoint.assignment_id
+                        )
+                        if info is not None and info.final_accepted:
+                            action_step.error = e
+                            action_step.is_final_answer = False
+                            returned_final_answer = False
+                    raise
                 finally:
                     self._finalize_step(action_step)
                     self.memory.steps.append(action_step)
@@ -1616,34 +2197,55 @@ class SmartToolCallingAgent(ToolCallingAgent):
                     self.step_number += 1
 
                 if (
-                    async_manager is not None
+                    (active_endpoint is not None or async_manager is not None)
                     and not returned_final_answer
                     and not self._is_run_aborted()
                 ):
-                    completed_jobs = async_manager.drain_completed()
-                    if (
-                        paused_without_tool_call
-                        and not completed_jobs
-                        and self.step_number <= max_steps
-                    ):
-                        completed_jobs = async_manager.wait_for_next_completion(
-                            check_abort=self._is_run_aborted
-                        )
-                    outputs = self._commit_async_results(completed_jobs)
+                    outputs = self._collect_ready(
+                        paused=paused_without_tool_call,
+                        can_infer=(self.step_number <= max_steps),
+                    )
                     if self._is_run_aborted():
                         self.interrupt_switch = True
                         raise AgentError("Agent interrupted.", self.logger)
-                    if completed_jobs:
+                    if outputs:
                         paused_without_tool_call = False
                         yield from outputs
 
-            if async_manager is not None:
+            if owned_mailbox is not None:
+                # Settle all owned children and local tools before closing the
+                # stream, without starting another inference.
+                self._close_owned_mailbox(
+                    owned_mailbox,
+                    cancel=not returned_final_answer,
+                )
+                owned_mailbox = None
+                if async_manager is not None:
+                    async_manager.cancel_and_join()
+                    async_manager = None
+                if active_endpoint is not None:
+                    trailing = self._commit_ready_items(
+                        active_endpoint.inbox.take_ready(),
+                        terminal_only=True,
+                    )
+                    yield from trailing
+            elif async_manager is not None:
                 # Budget exhaustion can leave work in flight. Settle it before
                 # closing the stream, without starting another inference.
+                # For a direct child endpoint, only drain tool_result items so
+                # undelivered downlink mail remains unacked for mailbox.settle().
                 async_manager.cancel_and_join()
-                outputs = self._commit_async_results(async_manager.drain_completed())
+                if active_endpoint is not None:
+                    trailing = self._commit_async_results(
+                        async_manager.drain_completed()
+                    )
+                else:
+                    trailing = self._commit_ready_items(
+                        async_manager.inbox.take_ready(),
+                        terminal_only=True,
+                    )
                 async_manager = None
-                yield from outputs
+                yield from trailing
 
             exhausted_without_report = (
                 not returned_final_answer
@@ -1664,11 +2266,44 @@ class SmartToolCallingAgent(ToolCallingAgent):
             yield FinalAnswerStep(handle_agent_output_types(final_answer))
         finally:
             try:
-                if async_manager is not None:
+                if owned_mailbox is not None:
+                    self._close_owned_mailbox(owned_mailbox, cancel=True)
+                    owned_mailbox = None
+                    if async_manager is not None:
+                        async_manager.cancel_and_join()
+                        async_manager = None
+                    if active_endpoint is not None:
+                        self._commit_ready_items(
+                            active_endpoint.inbox.take_ready(),
+                            terminal_only=True,
+                        )
+                elif async_manager is not None:
                     async_manager.cancel_and_join()
-                    self._commit_async_results(async_manager.drain_completed())
+                    if active_endpoint is not None:
+                        self._commit_async_results(
+                            async_manager.drain_completed()
+                        )
+                    else:
+                        self._commit_ready_items(
+                            async_manager.inbox.take_ready(),
+                            terminal_only=True,
+                        )
+                    async_manager = None
             finally:
+                self._active_mailbox = previous_mailbox
+                self._active_mailbox_endpoint = previous_mailbox_endpoint
+                if (
+                    session is not None
+                    and getattr(session, "_active_mailbox", None) is active_mailbox
+                ):
+                    session._active_mailbox = previous_session_mailbox
                 self._active_async_tool_manager = previous_async_manager
+                self._assignments_pending_receipt = previous_assignments_pending
+                self._assignment_receipt_recorded = previous_assignment_receipts
+                self._assignment_progress = previous_assignment_progress
+                self._dispatch_groups = previous_dispatch_groups
+                self._active_child_workers = previous_child_workers
+                self._run_step_baseline = previous_run_step_baseline
                 self._wrap_handoff_as_final_answer = previous
 
     def _handle_max_steps_reached(self, task: str):
@@ -2102,6 +2737,19 @@ class SmartToolCallingAgent(ToolCallingAgent):
                             content=[{"type": "text", "text": f"Observation:\n{text}"}],
                         )
                     )
+            elif isinstance(memory_step, AgentMessageStep):
+                text = projected_agent_message(memory_step)
+                if self.native_tool_protocol:
+                    from backend.llm_service import Message
+
+                    messages.append(Message(role="user", content=text))
+                else:
+                    messages.append(
+                        ChatMessage(
+                            role=MessageRole.TOOL_RESPONSE,
+                            content=[{"type": "text", "text": f"Observation:\n{text}"}],
+                        )
+                    )
             else:
                 messages.extend(memory_step.to_messages(summary_mode=summary_mode))
 
@@ -2132,51 +2780,6 @@ class SmartToolCallingAgent(ToolCallingAgent):
             )
 
         return messages
-
-    @staticmethod
-    def _format_manager_turn_blackboard(
-        ordered_dispatch_calls: list,
-        results_by_call_id: dict[str, Any],
-        *,
-        configured_maximum: int,
-        executed_count: int,
-    ) -> str:
-        parts = ["Shared child-agent blackboard for this turn."]
-        skipped = []
-        for call in ordered_dispatch_calls:
-            arguments = call.function.arguments
-            child_id = arguments.get("child_id", "<invalid>") if isinstance(arguments, dict) else "<invalid>"
-            result = results_by_call_id.get(call.id)
-            status = result.status if result is not None else "failed"
-            output = result.output if result is not None else None
-            if isinstance(output, ManagerChildDispatchOutcome):
-                status = output.status
-                report = output.final_report
-                error = output.error
-            else:
-                report = ""
-                error = result.error if result is not None else "No result"
-            section = [f"Call: {call.id}", f"Child: {child_id}", f"Status: {status}"]
-            if status == "completed":
-                section.extend(["Final report:", report])
-            else:
-                section.extend(["Error:", error or "No final report."])
-            parts.append("\n".join(section))
-            if status == "skipped":
-                skipped.append(f"{call.id}/{child_id}")
-        if skipped:
-            parts.append(
-                "\n".join(
-                    [
-                        "Dispatch limit applied.",
-                        f"Configured maximum: {configured_maximum}",
-                        f"Requested child calls: {len(ordered_dispatch_calls)}",
-                        f"Executed child calls: {executed_count}",
-                        "Not executed: " + ", ".join(skipped),
-                    ]
-                )
-            )
-        return "\n\n---\n\n".join(parts)
 
     def _promote_computer_use_attachment(self, tool_output, memory_step) -> None:
         """Attach a verified computer-use observation to the current action."""
@@ -2245,10 +2848,514 @@ class SmartToolCallingAgent(ToolCallingAgent):
         if message is not None:
             message.content = memory_step.canonical_visible_content
 
+    def _execute_control_mail_call(self, call) -> Any:
+        from backend.agent.orchestrator import ToolResult
+
+        name = call.function.name
+        args = call.function.arguments
+        if not isinstance(args, dict):
+            receipt = SendReceipt(
+                status="invalid_message",
+                error="arguments must be a JSON object",
+            )
+            rendered = format_send_receipt(receipt)
+            return ToolResult(call.id, name, "failed", output=rendered, error=receipt.error)
+
+        mailbox = getattr(self, "_active_mailbox", None)
+        endpoint = getattr(self, "_active_mailbox_endpoint", None)
+        session = getattr(self, "_agent_session", None)
+        if mailbox is None or endpoint is None or endpoint._mailbox is not mailbox:
+            receipt = SendReceipt(
+                status="invalid_target",
+                error="mailbox endpoint is not bound",
+            )
+            rendered = format_send_receipt(receipt)
+            return ToolResult(call.id, name, "failed", output=rendered, error=receipt.error)
+
+        step_number = int(getattr(self, "step_number", 0))
+        if name == "send_child_message":
+            if endpoint.role != "manager" or endpoint is not mailbox.manager:
+                receipt = SendReceipt(
+                    status="invalid_target",
+                    error="send_child_message requires a bound manager endpoint",
+                )
+                rendered = format_send_receipt(receipt)
+                return ToolResult(call.id, name, "failed", output=rendered, error=receipt.error)
+            if session is not None and (
+                getattr(session, "is_child_context", False)
+                or (endpoint.owner is not session and endpoint.owner is not self)
+            ):
+                receipt = SendReceipt(
+                    status="invalid_target",
+                    error="manager session does not match bound mailbox endpoint",
+                )
+                rendered = format_send_receipt(receipt)
+                return ToolResult(call.id, name, "failed", output=rendered, error=receipt.error)
+            extra_keys = set(args) - {"assignment_id", "message", "reply_to"}
+            if extra_keys or "assignment_id" not in args or "message" not in args:
+                receipt = SendReceipt(
+                    status="invalid_message",
+                    error="send_child_message requires assignment_id and message (optional reply_to)",
+                )
+                rendered = format_send_receipt(receipt)
+                return ToolResult(call.id, name, "failed", output=rendered, error=receipt.error)
+            assignment_id = args.get("assignment_id")
+            message = args.get("message")
+            reply_to = args.get("reply_to")
+            kind = "reply" if reply_to is not None else "instruction"
+            receipt = mailbox.send(
+                endpoint,
+                assignment_id,
+                kind,
+                message,
+                send_key=(mailbox.run_id, step_number, call.id),
+                reply_to=reply_to,
+            )
+        elif name == "send_manager_message":
+            if endpoint.role != "child" or not endpoint.assignment_id:
+                receipt = SendReceipt(
+                    status="invalid_target",
+                    error="send_manager_message requires a bound direct-child endpoint",
+                )
+                rendered = format_send_receipt(receipt)
+                return ToolResult(call.id, name, "failed", output=rendered, error=receipt.error)
+            if session is not None and (
+                not getattr(session, "is_child_context", False)
+                or (
+                    isinstance(endpoint.owner, ChildAgentRun)
+                    and endpoint.owner.child_session_identity is not None
+                    and endpoint.owner.child_session_identity is not session
+                )
+            ):
+                receipt = SendReceipt(
+                    status="invalid_target",
+                    error="child session does not match bound mailbox endpoint",
+                )
+                rendered = format_send_receipt(receipt)
+                return ToolResult(call.id, name, "failed", output=rendered, error=receipt.error)
+            if set(args) != {"kind", "message"}:
+                receipt = SendReceipt(
+                    status="invalid_message",
+                    error="send_manager_message requires exactly kind and message",
+                )
+                rendered = format_send_receipt(receipt)
+                return ToolResult(call.id, name, "failed", output=rendered, error=receipt.error)
+            kind = args.get("kind")
+            message = args.get("message")
+            receipt = mailbox.send(
+                endpoint,
+                endpoint.assignment_id,
+                kind,
+                message,
+                send_key=(mailbox.run_id, step_number, call.id),
+            )
+        else:
+            receipt = SendReceipt(
+                status="invalid_message",
+                error=f"unsupported control mail tool: {name}",
+            )
+
+        rendered = format_send_receipt(receipt)
+        if receipt.status == "queued":
+            if receipt.message_id:
+                envelope = mailbox.get_envelope(receipt.message_id)
+                if envelope is not None:
+                    (
+                        runner,
+                        manager_session,
+                        child_run,
+                        child_run_id,
+                        child_name,
+                        orchestration_id,
+                    ) = self._resolve_mailbox_message_context(
+                        mailbox, envelope.assignment_id
+                    )
+                    if name == "send_child_message":
+                        if runner is not None and manager_session is not None:
+                            runner._publish_manager_agent_message_event(
+                                manager_session,
+                                envelope,
+                                delivery_state="queued",
+                                child_run_id=child_run_id,
+                                child_name=child_name,
+                                orchestration_id=orchestration_id,
+                            )
+                    elif name == "send_manager_message":
+                        if runner is not None and child_run is not None:
+                            runner._publish_child_agent_message_event(
+                                child_run,
+                                envelope,
+                                delivery_state="queued",
+                                orchestration_id=orchestration_id,
+                            )
+            return ToolResult(call.id, name, "completed", output=rendered)
+        return ToolResult(
+            call.id,
+            name,
+            "failed",
+            output=rendered,
+            error=receipt.error or receipt.status,
+        )
+
+    def _process_dispatch_stage(
+        self,
+        dispatch_calls: list,
+        turn_dispatch_id: str,
+        progress: Any,
+        tools_dict: dict[str, Any],
+    ) -> tuple[list[Any], list[dict[str, Any]], list[str], dict[str, Any] | None]:
+        from backend.agent.orchestrator import ToolResult
+
+        dispatch_name = "dispatching_parallel_agent"
+        dispatch_tool = tools_dict.get(dispatch_name)
+        tool_manager_session = getattr(dispatch_tool, "_manager_session", None)
+        agent_session = getattr(self, "_agent_session", None)
+        manager_session = (
+            tool_manager_session if tool_manager_session is not None else agent_session
+        )
+        dispatch_runner = (
+            getattr(dispatch_tool, "_runner", None)
+            or getattr(self, "_agent_runner", None)
+        )
+        mailbox = getattr(self, "_active_mailbox", None)
+        endpoint = getattr(self, "_active_mailbox_endpoint", None)
+
+        binding_valid = (
+            mailbox is not None
+            and endpoint is not None
+            and endpoint is mailbox.manager
+            and endpoint.role == "manager"
+            and dispatch_runner is not None
+            and manager_session is not None
+            and not getattr(manager_session, "is_child_context", False)
+            and (
+                tool_manager_session is None
+                or agent_session is None
+                or tool_manager_session is agent_session
+            )
+            and (
+                endpoint.owner is manager_session
+                or (agent_session is None and endpoint.owner is self)
+            )
+        )
+
+        if not binding_valid:
+            failed_results: list[ToolResult] = []
+            failed_events: list[dict[str, Any]] = []
+            for call in dispatch_calls:
+                args = call.function.arguments
+                raw_child_id = (
+                    args.get("child_id", "<invalid>")
+                    if isinstance(args, dict)
+                    else "<invalid>"
+                )
+                res = Reservation(
+                    dispatch_id=turn_dispatch_id,
+                    call_id=call.id,
+                    child_id=str(raw_child_id),
+                    assignment_id=None,
+                    status="rejected",
+                    reason="unbound_manager_mailbox",
+                )
+                receipt_text = format_receipt(res, None)
+                failed_results.append(
+                    ToolResult(
+                        call.id,
+                        dispatch_name,
+                        "failed",
+                        output=receipt_text,
+                        error=res.reason,
+                    )
+                )
+                failed_events.append(
+                    progress.event(
+                        "orchestration_update",
+                        call_id=call.id,
+                        status="failed",
+                        error=res.reason,
+                    )
+                )
+            return failed_results, failed_events, [], None
+
+        assert mailbox is not None
+        assert dispatch_runner is not None
+        assert manager_session is not None
+
+        raw_child_id_counts: dict[str, int] = {}
+        for call in dispatch_calls:
+            args = call.function.arguments
+            if isinstance(args, dict):
+                raw_cid = args.get("child_id")
+                if isinstance(raw_cid, str) and raw_cid.strip():
+                    raw_child_id_counts[raw_cid] = raw_child_id_counts.get(raw_cid, 0) + 1
+        duplicate_child_ids = {
+            cid for cid, count in raw_child_id_counts.items() if count > 1
+        }
+
+        preflight_failures: dict[str, Reservation] = {}
+        valid_calls: list[tuple[Any, str, str]] = []
+        for call in dispatch_calls:
+            args = call.function.arguments
+            if not isinstance(args, dict):
+                preflight_failures[call.id] = Reservation(
+                    dispatch_id=turn_dispatch_id,
+                    call_id=call.id,
+                    child_id="<invalid>",
+                    assignment_id=None,
+                    status="rejected",
+                    reason="arguments must be an object with exactly child_id and task",
+                )
+                continue
+            raw_child_id = args.get("child_id", "<invalid>")
+            if isinstance(raw_child_id, str) and raw_child_id in duplicate_child_ids:
+                preflight_failures[call.id] = Reservation(
+                    dispatch_id=turn_dispatch_id,
+                    call_id=call.id,
+                    child_id=raw_child_id,
+                    assignment_id=None,
+                    status="rejected",
+                    reason="duplicate_child_id",
+                )
+                continue
+            if set(args) != {"child_id", "task"}:
+                preflight_failures[call.id] = Reservation(
+                    dispatch_id=turn_dispatch_id,
+                    call_id=call.id,
+                    child_id=str(raw_child_id),
+                    assignment_id=None,
+                    status="rejected",
+                    reason="arguments must contain exactly child_id and task",
+                )
+                continue
+            try:
+                validated_child_id, validated_task = (
+                    AgentRunner._validate_manager_child_dispatch(
+                        args["child_id"], args["task"]
+                    )
+                )
+            except ValueError as exc:
+                preflight_failures[call.id] = Reservation(
+                    dispatch_id=turn_dispatch_id,
+                    call_id=call.id,
+                    child_id=str(raw_child_id),
+                    assignment_id=None,
+                    status="rejected",
+                    reason=str(exc),
+                )
+                continue
+            valid_calls.append((call, validated_child_id, validated_task))
+
+        if valid_calls:
+            reservations = mailbox.reserve(
+                turn_dispatch_id,
+                [(call.id, child_id) for call, child_id, _ in valid_calls],
+                preflight_rejected=len(preflight_failures),
+            )
+            base_capacity = reservations[0].capacity
+        else:
+            reservations = []
+            base_capacity = mailbox.record_admission_rejection(len(preflight_failures))
+        reserved_count = sum(1 for r in reservations if r.status == "reserved")
+        try:
+            dispatch_runner._append_manager_dispatch_timeline_event(
+                manager_session,
+                "manager_dispatch_started",
+                dispatch_id=turn_dispatch_id,
+                orchestration_id=progress.orchestration_id,
+                child_count=reserved_count,
+                configured_maximum=mailbox.limit,
+                requested_count=len(dispatch_calls),
+            )
+        except Exception as exc:
+            logger.warning(
+                "manager_dispatch_started projection failed dispatch_id=%s: %s",
+                turn_dispatch_id,
+                exc,
+            )
+
+        task_by_call_id = {call.id: task for call, _, task in valid_calls}
+        workers_to_release: list[ChildWorker] = []
+        final_reservations: dict[str, Reservation] = dict(preflight_failures)
+        launched_assignment_ids: list[str] = []
+        rolled_back_rejected: set[str] = set()
+        rolled_back_non_rejected: set[str] = set()
+
+        for res in reservations:
+            if res.status != "reserved":
+                final_reservations[res.call_id] = res
+                continue
+            assert res.assignment_id is not None
+            if mailbox.closed_for_stop or manager_session.check_aborted():
+                mailbox.rollback(res.assignment_id, count_as_rejected=False)
+                rolled_back_non_rejected.add(res.assignment_id)
+                final_reservations[res.call_id] = Reservation(
+                    dispatch_id=turn_dispatch_id,
+                    call_id=res.call_id,
+                    child_id=res.child_id,
+                    assignment_id=None,
+                    status="failed",
+                    reason="run_closed",
+                    capacity=res.capacity,
+                )
+                continue
+            task = task_by_call_id[res.call_id]
+            try:
+                worker = dispatch_runner._launch_child(
+                    manager_session,
+                    res,
+                    task,
+                    mailbox,
+                    orchestration_id=progress.orchestration_id,
+                )
+            except SessionBusyError:
+                if mailbox.closed_for_stop or manager_session.check_aborted():
+                    rolled_back_non_rejected.add(res.assignment_id)
+                else:
+                    rolled_back_rejected.add(res.assignment_id)
+                final_reservations[res.call_id] = Reservation(
+                    dispatch_id=turn_dispatch_id,
+                    call_id=res.call_id,
+                    child_id=res.child_id,
+                    assignment_id=None,
+                    status="child_busy",
+                    reason="context_unavailable",
+                    capacity=res.capacity,
+                )
+                continue
+            except Exception as exc:
+                if mailbox.closed_for_stop or manager_session.check_aborted():
+                    rolled_back_non_rejected.add(res.assignment_id)
+                else:
+                    rolled_back_rejected.add(res.assignment_id)
+                reason_text = str(exc) or type(exc).__name__
+                try:
+                    internal_id = dispatch_runner._make_child_identity_id(
+                        manager_session.session_id, res.child_id
+                    )
+                    reason_text = AgentRunner._sanitize_child_error_text(
+                        reason_text,
+                        child_session_id=internal_id,
+                        manager_session_id=manager_session.session_id,
+                        child_name=res.child_id,
+                    )
+                except Exception:
+                    pass
+                final_reservations[res.call_id] = Reservation(
+                    dispatch_id=turn_dispatch_id,
+                    call_id=res.call_id,
+                    child_id=res.child_id,
+                    assignment_id=None,
+                    status="failed",
+                    reason=reason_text,
+                    capacity=res.capacity,
+                )
+                continue
+
+            self._active_child_workers[res.assignment_id] = worker
+            self._assignment_progress[res.assignment_id] = (progress, res.call_id)
+            self._assignments_pending_receipt.add(res.assignment_id)
+            launched_assignment_ids.append(res.assignment_id)
+            workers_to_release.append(worker)
+            final_reservations[res.call_id] = res
+
+        # Compute decision-time capacity purely from the frozen reserve() base
+        # adjusted only for this step's own launch rollbacks (never live snapshot).
+        all_rolled_back = rolled_back_rejected | rolled_back_non_rejected
+        if base_capacity is not None:
+            new_active = tuple(
+                a
+                for a in base_capacity.active_assignments
+                if a.assignment_id not in all_rolled_back
+            )
+            decision_capacity = replace(
+                base_capacity,
+                active=len(new_active),
+                available=max(0, base_capacity.limit - len(new_active)),
+                active_assignments=new_active,
+                admission_rejected=(
+                    base_capacity.admission_rejected + len(rolled_back_rejected)
+                ),
+            )
+        else:
+            decision_capacity = None
+
+        for worker in workers_to_release:
+            worker.release_start_gate()
+
+        dispatch_results: list[ToolResult] = []
+        dispatch_events: list[dict[str, Any]] = []
+        immediate_status_counts: dict[str, int] = {}
+        last_index = len(dispatch_calls) - 1
+        for idx, call in enumerate(dispatch_calls):
+            res = final_reservations[call.id]
+            is_last_dispatch = idx == last_index
+            receipt_text = format_receipt(
+                res,
+                decision_capacity if is_last_dispatch else None,
+                include_capacity_summary=is_last_dispatch,
+            )
+
+            if res.status == "reserved":
+                tool_status = "running"
+                error_text = ""
+            elif res.status == "skipped":
+                tool_status = "skipped"
+                error_text = res.reason or "capacity_limit"
+                immediate_status_counts["skipped"] = (
+                    immediate_status_counts.get("skipped", 0) + 1
+                )
+            elif res.status == "child_busy":
+                tool_status = "failed"
+                error_text = (
+                    f"child_busy: {res.reason}" if res.reason else "child_busy"
+                )
+                immediate_status_counts["failed"] = (
+                    immediate_status_counts.get("failed", 0) + 1
+                )
+            else:
+                tool_status = "failed"
+                error_text = res.reason or res.status
+                immediate_status_counts["failed"] = (
+                    immediate_status_counts.get("failed", 0) + 1
+                )
+
+            dispatch_results.append(
+                ToolResult(
+                    call.id,
+                    dispatch_name,
+                    tool_status,
+                    output=receipt_text,
+                    error=error_text,
+                )
+            )
+            update_fields: dict[str, Any] = {
+                "call_id": call.id,
+                "status": tool_status,
+                "result_preview": receipt_text,
+            }
+            if error_text:
+                update_fields["error"] = error_text
+            dispatch_events.append(
+                progress.event("orchestration_update", **update_fields)
+            )
+
+        dispatch_group: dict[str, Any] = {
+            "dispatch_id": turn_dispatch_id,
+            "accepted_count": len(launched_assignment_ids),
+            "pending_assignments": set(launched_assignment_ids),
+            "status_counts": immediate_status_counts,
+            "completed_emitted": False,
+            "manager_session": manager_session,
+            "dispatch_runner": dispatch_runner,
+        }
+        return dispatch_results, dispatch_events, launched_assignment_ids, dispatch_group
+
     def process_tool_calls(self, chat_message, memory_step):
         """Execute all accepted calls from one model turn in one parallel stage."""
         from smolagents.memory import ToolCall as MemoryToolCall
         from backend.agent.orchestrator import OrchestrationProgress, ToolResult, execute_tool_call
+
+        CONTROL_MAIL_TOOLS = frozenset({"send_child_message", "send_manager_message"})
 
         tool_calls = chat_message.tool_calls or []
         from smolagents.utils import AgentParsingError
@@ -2274,33 +3381,80 @@ class SmartToolCallingAgent(ToolCallingAgent):
             memory_step.tool_calls = [memory_call]
             yield memory_call
             async_manager = getattr(self, "_active_async_tool_manager", None)
-            if async_manager is not None and (
-                async_manager.has_running_jobs()
-                or async_manager.has_undelivered_completions()
-            ):
-                blocked_msg = format_final_answer_blocked_message(
-                    async_manager.running_jobs_snapshot(),
-                    async_manager.pending_completed_count(),
-                )
-                memory_step.observations = blocked_msg
-                memory_step._tool_feedback_contains_unsuccessful_result = True
-                if self.native_tool_protocol:
-                    memory_step.canonical_tool_results = [
-                        CanonicalToolResult(
-                            call.id, "final_answer", blocked_msg, "failed"
+            endpoint = getattr(self, "_active_mailbox_endpoint", None)
+            mailbox = getattr(self, "_active_mailbox", None)
+            if endpoint is not None and mailbox is not None:
+                if not mailbox.try_finalize(endpoint):
+                    is_child = endpoint.role == "child"
+                    capacity = None if is_child else mailbox.snapshot()
+                    with endpoint.inbox.lock:
+                        pending_tool_count = endpoint.inbox.pending_count(kind="tool_result")
+                        pending_mail_count = max(
+                            0, endpoint.inbox.pending_count() - pending_tool_count
                         )
-                    ]
-                yield ToolOutput(
-                    id=call.id,
-                    output=blocked_msg,
-                    is_final_answer=False,
-                    observation=blocked_msg,
-                    tool_call=memory_call,
+                    running_tool_jobs = (
+                        async_manager.running_jobs_snapshot()
+                        if async_manager is not None
+                        else ()
+                    )
+                    blocked_msg = format_final_answer_blocked_mailbox_message(
+                        capacity,
+                        pending_mail_count=pending_mail_count,
+                        running_tool_jobs=running_tool_jobs,
+                        pending_tool_count=pending_tool_count,
+                        is_child=is_child,
+                    )
+                    memory_step.observations = blocked_msg
+                    memory_step._tool_feedback_contains_unsuccessful_result = True
+                    if self.native_tool_protocol:
+                        memory_step.canonical_tool_results = [
+                            CanonicalToolResult(
+                                call.id, "final_answer", blocked_msg, "failed"
+                            )
+                        ]
+                    yield ToolOutput(
+                        id=call.id,
+                        output=blocked_msg,
+                        is_final_answer=False,
+                        observation=blocked_msg,
+                        tool_call=memory_call,
+                    )
+                    return
+                try:
+                    final_answer_output = self.execute_tool_call(
+                        "final_answer", call.function.arguments or {}
+                    )
+                except BaseException:
+                    mailbox.reopen_after_final_failure(endpoint)
+                    raise
+            else:
+                if async_manager is not None and (
+                    async_manager.has_running_jobs()
+                    or async_manager.has_undelivered_completions()
+                ):
+                    blocked_msg = format_final_answer_blocked_message(
+                        async_manager.running_jobs_snapshot(),
+                        async_manager.pending_completed_count(),
+                    )
+                    memory_step.observations = blocked_msg
+                    memory_step._tool_feedback_contains_unsuccessful_result = True
+                    if self.native_tool_protocol:
+                        memory_step.canonical_tool_results = [
+                            CanonicalToolResult(
+                                call.id, "final_answer", blocked_msg, "failed"
+                            )
+                        ]
+                    yield ToolOutput(
+                        id=call.id,
+                        output=blocked_msg,
+                        is_final_answer=False,
+                        observation=blocked_msg,
+                        tool_call=memory_call,
+                    )
+                    return
+                final_answer_output = self.execute_tool_call(
+                    "final_answer", call.function.arguments or {}
                 )
-                return
-            final_answer_output = self.execute_tool_call(
-                "final_answer", call.function.arguments or {}
-            )
             receipt = "Final answer delivered."
             memory_step.observations = receipt
             if self.native_tool_protocol:
@@ -2430,6 +3584,45 @@ class SmartToolCallingAgent(ToolCallingAgent):
             getattr(getattr(call, "function", None), "name", None) == dispatch_name
             for call in tool_calls
         )
+        has_mail_send = any(
+            getattr(getattr(call, "function", None), "name", None) in CONTROL_MAIL_TOOLS
+            for call in tool_calls
+        )
+
+        # Single control mail send: bypass super().process_tool_calls() and run
+        # on the agent thread with typed receipt mapping.
+        if len(tool_calls) == 1 and has_mail_send and not has_dispatch:
+            from smolagents.agents import ToolOutput
+
+            call = tool_calls[0]
+            memory_call = MemoryToolCall(
+                name=call.function.name,
+                arguments=call.function.arguments,
+                id=call.id,
+            )
+            memory_step.tool_calls = [memory_call]
+            yield memory_call
+            result = self._execute_control_mail_call(call)
+            observation = result.output if result.output is not None else result.error
+            memory_step.observations = observation
+            memory_step._tool_feedback_contains_unsuccessful_result = (
+                result.status != "completed"
+            )
+            if self.native_tool_protocol:
+                memory_step.canonical_tool_results = [
+                    CanonicalToolResult(
+                        call.id, call.function.name, observation, result.status
+                    )
+                ]
+            yield ToolOutput(
+                id=call.id,
+                output=observation,
+                is_final_answer=False,
+                observation=observation,
+                tool_call=memory_call,
+            )
+            return
+
         if len(tool_calls) == 1 and isinstance(
             self.tools.get(tool_calls[0].function.name), MCPGatewayTool
         ):
@@ -2454,7 +3647,7 @@ class SmartToolCallingAgent(ToolCallingAgent):
             return
 
         has_vision_desktop = bool(vision_desktop_calls)
-        if len(tool_calls) <= 1 and not has_dispatch:
+        if len(tool_calls) <= 1 and not has_dispatch and not has_mail_send:
             if not has_vision_desktop:
                 if len(tool_calls) == 1:
                     call = tool_calls[0]
@@ -2529,7 +3722,7 @@ class SmartToolCallingAgent(ToolCallingAgent):
                 yield output
             return
 
-        # ── 多工具：使用 ToolOrchestrator 编排执行 ──
+        # ── 统一阶段执行（多工具、派发或含控制消息的混合轮次）──
         from smolagents.agents import ActionOutput
 
         tools_dict = {}
@@ -2544,6 +3737,15 @@ class SmartToolCallingAgent(ToolCallingAgent):
         dispatch_calls = [
             call for call in tool_calls if call.function.name == dispatch_name
         ]
+        mail_calls = [
+            call for call in tool_calls if call.function.name in CONTROL_MAIL_TOOLS
+        ]
+        other_calls = [
+            call
+            for call in tool_calls
+            if call.function.name != dispatch_name
+            and call.function.name not in CONTROL_MAIL_TOOLS
+        ]
         configured_maximum = self._manager_agent_max_parallel_children
         if has_dispatch and (
             isinstance(configured_maximum, bool)
@@ -2552,60 +3754,8 @@ class SmartToolCallingAgent(ToolCallingAgent):
         ):
             raise ValueError("manager_agent_max_parallel_children must be a positive integer")
 
-        duplicate_ids: set[str] = set()
-        child_id_counts: dict[str, int] = {}
-        for call in dispatch_calls:
-            args = call.function.arguments
-            if isinstance(args, dict) and isinstance(args.get("child_id"), str):
-                child_id = args["child_id"]
-                child_id_counts[child_id] = child_id_counts.get(child_id, 0) + 1
-        duplicate_ids = {child_id for child_id, count in child_id_counts.items() if count > 1}
-
-        accepted_dispatch_ids: set[str] = set()
-        preflight_results: list[ToolResult] = []
-        accepted_count = 0
-        for call in dispatch_calls:
-            args = call.function.arguments
-            if not isinstance(args, dict):
-                preflight_results.append(ToolResult(call.id, dispatch_name, "failed", error="arguments must be an object with exactly child_id and task"))
-                continue
-            if set(args) != {"child_id", "task"}:
-                preflight_results.append(ToolResult(call.id, dispatch_name, "failed", error="arguments must contain exactly child_id and task"))
-                continue
-            try:
-                AgentRunner._validate_manager_child_dispatch(args["child_id"], args["task"])
-            except ValueError as exc:
-                preflight_results.append(ToolResult(call.id, dispatch_name, "failed", error=str(exc)))
-                continue
-            if args["child_id"] in duplicate_ids:
-                preflight_results.append(ToolResult(call.id, dispatch_name, "failed", error=f"duplicate child_id in one turn: {args['child_id']}"))
-                continue
-            if accepted_count >= configured_maximum:
-                preflight_results.append(ToolResult(call.id, dispatch_name, "skipped", error="user-configured child-call limit"))
-                continue
-            accepted_dispatch_ids.add(call.id)
-            accepted_count += 1
-
-        executable_calls = [
-            call
-            for call in tool_calls
-            if call.function.name != dispatch_name or call.id in accepted_dispatch_ids
-        ]
         turn_dispatch_id = f"manager-dispatch-{uuid.uuid4().hex}" if has_dispatch else None
-        dispatch_tool = tools_dict.get(dispatch_name)
-        manager_session = getattr(dispatch_tool, "_manager_session", None)
-        dispatch_runner = getattr(dispatch_tool, "_runner", None)
-        if manager_session is not None and turn_dispatch_id is not None and dispatch_runner is not None:
-            dispatch_runner._append_manager_dispatch_timeline_event(
-                manager_session,
-                "manager_dispatch_started",
-                dispatch_id=turn_dispatch_id,
-                child_count=accepted_count,
-                configured_maximum=configured_maximum,
-                requested_count=len(dispatch_calls),
-            )
-
-        plan = self.orchestrator.analyze(executable_calls)
+        plan = self.orchestrator.analyze(tool_calls)
         progress = OrchestrationProgress(total_tools=len(tool_calls))
         yield progress.event("orchestration_plan", **plan.to_dict())
 
@@ -2620,7 +3770,7 @@ class SmartToolCallingAgent(ToolCallingAgent):
 
         sync_calls = []
         async_candidates: list[tuple[Any, float]] = []
-        for call in executable_calls:
+        for call in other_calls:
             tool_obj = tools_dict.get(call.function.name)
             async_timeout = self._resolve_async_tool_timeout(
                 call.function.name, tool_obj, call.function.arguments
@@ -2629,6 +3779,26 @@ class SmartToolCallingAgent(ToolCallingAgent):
                 async_candidates.append((call, async_timeout))
             else:
                 sync_calls.append(call)
+
+        # Start non-blocking background dispatches and async tools BEFORE
+        # joining synchronous siblings so all independent work overlaps.
+        dispatch_results: list[ToolResult] = []
+        launched_assignment_ids: list[str] = []
+        dispatch_group: dict[str, Any] | None = None
+        if dispatch_calls and turn_dispatch_id is not None:
+            (
+                dispatch_results,
+                dispatch_events,
+                launched_assignment_ids,
+                dispatch_group,
+            ) = self._process_dispatch_stage(
+                dispatch_calls,
+                turn_dispatch_id,
+                progress,
+                tools_dict,
+            )
+            for evt in dispatch_events:
+                yield evt
 
         async_results: list[ToolResult] = []
         launched_jobs: list[AsyncToolJob] = []
@@ -2648,53 +3818,37 @@ class SmartToolCallingAgent(ToolCallingAgent):
                 result_preview=receipt, error=result.error,
             )
 
+        mail_results: list[ToolResult] = []
+        for call in mail_calls:
+            result = self._execute_control_mail_call(call)
+            mail_results.append(result)
+            yield progress.event(
+                "orchestration_update",
+                call_id=call.id,
+                status=result.status,
+                result_preview=result.output,
+                error=result.error,
+            )
+
         if sync_calls:
             sync_plan = self.orchestrator.analyze(sync_calls)
-            results = self.orchestrator.execute(
+            sync_results = self.orchestrator.execute(
                 sync_plan,
                 tools_dict,
                 event_callback=_event_callback,
                 turn_dispatch_id=turn_dispatch_id,
             )
         else:
-            results = []
-        results.extend(async_results)
-        for result in results:
-            if isinstance(result.output, ManagerChildDispatchOutcome):
-                result.status = result.output.status
-                result.error = result.output.error
-        terminal_dispatch_results = {
-            result.call_id: result
-            for result in results
-            if isinstance(result.output, ManagerChildDispatchOutcome)
-        }
-        for event in buffered_events:
-            result = terminal_dispatch_results.get(event.get("call_id"))
-            if result is None or event.get("status") == "running":
-                continue
-            event["status"] = result.status
-            if result.error:
-                event["error"] = result.error
-            if result.status != "completed":
-                event.pop("result_preview", None)
-        results.extend(preflight_results)
-        for result in preflight_results:
-            _event_callback(
-                {
-                    "type": "orchestration_update",
-                    "call_id": result.call_id,
-                    "status": result.status,
-                    "error": result.error,
-                }
-            )
+            sync_results = []
 
-        # 5. Yield 所有缓冲的中间事件
         for evt in buffered_events:
             yield evt
 
+        results = [*dispatch_results, *mail_results, *async_results, *sync_results]
         results_by_call_id = {result.call_id: result for result in results}
-        normal_parts = []
-        memory_tool_calls = []
+
+        combined_parts: list[str] = []
+        memory_tool_calls: list[MemoryToolCall] = []
         for tc in tool_calls:
             result = results_by_call_id.get(tc.id)
             args = (
@@ -2707,107 +3861,99 @@ class SmartToolCallingAgent(ToolCallingAgent):
                     id=tc.id,
                 )
             )
-
-            if tc.function.name != dispatch_name and result:
-                # Promote only the verified executable attachment.  A string
-                # mentioning provenance, or an arbitrary tool return object,
-                # never grants image-history eligibility.
-                if tc.function.name == "exec_command" and result.status == "completed":
-                    attachment = getattr(result.output, "attachment", None)
-                    if attachment is not None:
-                        try:
-                            self._promote_computer_use_attachment(
-                                result.output, memory_step
-                            )
-                        except Exception as exc:
-                            result.status = "failed"
-                            result.error = f"computer-use observation attachment rejected: {exc}"
-                if result.status in {"completed", "running"}:
-                    normal_parts.append(
-                        f"[Tool {tc.function.name}] (call_id={tc.id}):\n{result.output}"
-                    )
-                else:
-                    normal_parts.append(
-                        f"[Tool {tc.function.name}] (call_id={tc.id}): "
-                        f"status={result.status}, error={result.error}\n{result.output if result.output is not None else ''}"
-                    )
-
-        combined_parts = list(normal_parts)
-        if dispatch_calls:
-            combined_parts.append(
-                self._format_manager_turn_blackboard(
-                    dispatch_calls,
-                    results_by_call_id,
-                    configured_maximum=configured_maximum,
-                    executed_count=accepted_count,
+            if result is None:
+                combined_parts.append(
+                    f"[Tool {tc.function.name}] (call_id={tc.id}): status=failed, error=No result"
                 )
-            )
+                continue
+
+            if tc.function.name == dispatch_name or tc.function.name in CONTROL_MAIL_TOOLS:
+                combined_parts.append(
+                    f"[Tool {tc.function.name}] (call_id={tc.id}):\n{result.output}"
+                )
+                continue
+
+            # Promote only the verified executable attachment.  A string
+            # mentioning provenance, or an arbitrary tool return object,
+            # never grants image-history eligibility.
+            if tc.function.name == "exec_command" and result.status == "completed":
+                attachment = getattr(result.output, "attachment", None)
+                if attachment is not None:
+                    try:
+                        self._promote_computer_use_attachment(
+                            result.output, memory_step
+                        )
+                    except Exception as exc:
+                        result.status = "failed"
+                        result.error = f"computer-use observation attachment rejected: {exc}"
+            if result.status in {"completed", "running"}:
+                combined_parts.append(
+                    f"[Tool {tc.function.name}] (call_id={tc.id}):\n{result.output}"
+                )
+            else:
+                combined_parts.append(
+                    f"[Tool {tc.function.name}] (call_id={tc.id}): "
+                    f"status={result.status}, error={result.error}\n{result.output if result.output is not None else ''}"
+                )
+
         combined_observation = "\n\n".join(combined_parts)
         # Legacy observations are indivisible. Retain the entire block when it
         # contains failures/skips rather than guessing which text is an error.
         memory_step._tool_feedback_contains_unsuccessful_result = any(
             result.status not in {"completed", "running"}
-            or (isinstance(result.output, ManagerChildDispatchOutcome)
-                and result.output.status != "completed")
             for result in results_by_call_id.values()
         )
         if self.native_tool_protocol:
-            typed_results = []
-            last_dispatch_id = dispatch_calls[-1].id if dispatch_calls else None
-            # The final dispatch receipt contains every sibling's result. Its
-            # own successful status must not make sibling error feedback eligible
-            # for historical text omission.
-            if last_dispatch_id is not None and any(
-                results_by_call_id.get(call.id) is None
-                or results_by_call_id[call.id].status != "completed"
-                for call in dispatch_calls
-            ):
-                memory_step._tool_feedback_error_result_ids = frozenset({last_dispatch_id})
+            typed_results: list[CanonicalToolResult] = []
             for tc in tool_calls:
                 result = results_by_call_id.get(tc.id)
                 status = result.status if result is not None else "failed"
-                if result is not None and isinstance(result.output, ManagerChildDispatchOutcome):
-                    status = result.output.status
-                if tc.function.name == dispatch_name:
-                    if tc.id == last_dispatch_id:
-                        content = self._format_manager_turn_blackboard(dispatch_calls, results_by_call_id,
-                            configured_maximum=configured_maximum, executed_count=accepted_count)
-                    else:
-                        content = (f"Call: {tc.id}\nChild: {tc.function.arguments['child_id']}\nStatus: {status}\n"
-                                   f"Shared results: see tool response {last_dispatch_id} in this batch.")
-                elif result is not None and status == "completed":
+                if result is not None and result.output is not None:
                     content = str(result.output)
+                elif result is not None:
+                    content = f"status={status}, error={result.error or 'No result'}"
                 else:
-                    content = (str(result.output) if result is not None and result.output is not None else
-                               f"status={status}, error={result.error if result is not None else 'No result'}")
-                typed_results.append(CanonicalToolResult(tc.id, tc.function.name, content, status))
+                    content = "status=failed, error=No result"
+                typed_results.append(
+                    CanonicalToolResult(tc.id, tc.function.name, content, status)
+                )
             memory_step.canonical_tool_results = typed_results
 
         memory_step.observations = combined_observation
         memory_step.tool_calls = memory_tool_calls
+
         for job in launched_jobs:
             job.receipt_recorded = True
+        for assignment_id in launched_assignment_ids:
+            self._assignments_pending_receipt.discard(assignment_id)
+            self._assignment_receipt_recorded.add(assignment_id)
 
-        if manager_session is not None and turn_dispatch_id is not None and dispatch_runner is not None:
-            status_counts: dict[str, int] = {}
-            for call in dispatch_calls:
-                status = results_by_call_id[call.id].status
-                output = results_by_call_id[call.id].output
-                if isinstance(output, ManagerChildDispatchOutcome):
-                    status = output.status
-                status_counts[status] = status_counts.get(status, 0) + 1
-            dispatch_runner._append_manager_dispatch_timeline_event(
-                manager_session,
-                "manager_dispatch_completed",
-                dispatch_id=turn_dispatch_id,
-                child_count=accepted_count,
-                status_counts=status_counts,
-            )
+        if dispatch_group is not None and turn_dispatch_id is not None:
+            if not dispatch_group["pending_assignments"]:
+                dispatch_group["completed_emitted"] = True
+                try:
+                    dispatch_group["dispatch_runner"]._append_manager_dispatch_timeline_event(
+                        dispatch_group["manager_session"],
+                        "manager_dispatch_completed",
+                        dispatch_id=turn_dispatch_id,
+                        child_count=dispatch_group["accepted_count"],
+                        status_counts=dict(dispatch_group["status_counts"]),
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "manager_dispatch_completed projection failed dispatch_id=%s: %s",
+                        turn_dispatch_id,
+                        exc,
+                    )
+            else:
+                self._dispatch_groups[turn_dispatch_id] = dispatch_group
 
-        progress.statuses.update((r.call_id, r.status) for r in results)
+        for r in results:
+            if r.call_id not in progress.statuses or progress.statuses[r.call_id] == "running":
+                progress.statuses[r.call_id] = r.status
         yield from progress.done_if_settled()
 
-        # 8. Yield ActionOutput 让上层知道步骤已完成（非 final）
+        # Yield ActionOutput 让上层知道步骤已完成（非 final）
         yield ActionOutput(output=combined_observation, is_final_answer=False)
 
     def _step_stream(self, memory_step: ActionStep):
@@ -3318,7 +4464,13 @@ class ChildAgentRun:
     profile_name: str
     assigned_task: str
     call_id: str | None = None
+    assignment_id: str | None = None
+    orchestration_id: str | None = None
     status: str = "pending"
+    lifecycle_state: str = "starting"
+    explicit_abort_requested: bool = False
+    explicit_abort_reset_completed: bool = False
+    has_settlement_owner: bool = False
     final_report: str | None = None
     error: str | None = None
     created_at: datetime = field(default_factory=datetime.now)
@@ -3327,6 +4479,9 @@ class ChildAgentRun:
     abort_reason: str | None = None
     assignment_anchor_visible: bool = field(default=False, repr=False)
     terminal_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    settlement_done_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    settlement_error: BaseException | None = field(default=None, repr=False)
+    mailbox_endpoint: Endpoint | None = field(default=None, repr=False)
     event_hub_producer_token: object | None = field(default=None, repr=False)
     event_hub_terminal_prepared: Any | None = field(default=None, repr=False)
     event_hub_terminal_expected_after_sequence: int | None = field(
@@ -3343,6 +4498,25 @@ class ChildAgentRun:
         default_factory=threading.RLock, repr=False
     )
     child_session_identity: "AgentSession | None" = field(default=None, repr=False)
+
+
+@dataclass
+class ChildWorker:
+    """Supervisor handle owning one launched mailbox child assignment."""
+
+    child_run: ChildAgentRun
+    child_session: "AgentSession"
+    reservation: Reservation
+    mailbox: AgentMailbox
+    child_endpoint: Endpoint
+    orchestration_id: str | None = None
+    start_gate: threading.Event = field(default_factory=threading.Event, repr=False)
+    done_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    thread: threading.Thread | None = field(default=None, repr=False)
+    outcome: ManagerChildDispatchOutcome | None = None
+
+    def release_start_gate(self) -> None:
+        self.start_gate.set()
 
 
 @dataclass
@@ -3456,6 +4630,13 @@ class AgentSession:
     )
     _run_condition: threading.Condition = field(init=False, repr=False)
     _answer_now_in_progress: bool = field(default=False, init=False, repr=False)
+    _active_mailbox: AgentMailbox | None = field(default=None, init=False, repr=False)
+    _active_child_mailbox_endpoint: Endpoint | None = field(
+        default=None, init=False, repr=False
+    )
+    _published_agent_message_events: set[tuple[str, str, str]] = field(
+        default_factory=set, init=False, repr=False
+    )
 
     def __post_init__(self):
         PathPolicy.validate_session_id(self.session_id)
@@ -3670,7 +4851,7 @@ class AgentSession:
                     preserved_current_turn = True
                     continue
 
-                if isinstance(step, AsyncToolResultStep):
+                if isinstance(step, (AsyncToolResultStep, AgentMessageStep)):
                     preserved_steps.append(step)
                     preserved_current_turn = True
                     continue
@@ -4010,6 +5191,7 @@ class AgentRunner:
         self.child_agent_runs: dict[str, ChildAgentRun] = {}
         self.child_agent_sessions_by_key: dict[tuple[str, str], str] = {}
         self._retained_child_replay_ids: set[str] = set()
+        self._mailbox_workers: dict[str, dict[str, ChildWorker]] = {}
         self._child_agent_lock = threading.Lock()
         self._child_context_creation_lock = threading.Lock()
         self._agent_admission_lock = threading.Lock()
@@ -4204,6 +5386,15 @@ class AgentRunner:
             if name in self.tool_catalog.available_tool_names
         ]
         stub_tools = {name: _StartupToolStub(name) for name in available_names}
+        control_stub_tools = {
+            name: _StartupToolStub(name)
+            for name in (
+                "final_answer",
+                "dispatching_parallel_agent",
+                "send_child_message",
+                "send_manager_message",
+            )
+        }
 
         for profile_name in configurable:
             bundle = getattr(agent_prompts, profile_name, None)
@@ -4224,6 +5415,28 @@ class AgentRunner:
                     f"failed to compile {profile_name} system_prompt: {exc}",
                 ) from exc
 
+            if profile_name == "manager_agent":
+                context_variants: tuple[tuple[str, tuple[str, ...]], ...] = (
+                    (
+                        "manager_agent",
+                        (
+                            "final_answer",
+                            "dispatching_parallel_agent",
+                            "send_child_message",
+                        ),
+                    ),
+                )
+            elif profile_name == "basic_agent":
+                context_variants = (
+                    ("basic_agent", ("final_answer",)),
+                    (
+                        "basic_agent (direct child)",
+                        ("final_answer", "send_manager_message"),
+                    ),
+                )
+            else:
+                context_variants = ((profile_name, ()),)
+
             default_plan = getattr(self.default_tool_configuration_snapshot, profile_name)
             candidate_plans = [
                 self.tool_catalog._plan(()),
@@ -4237,43 +5450,47 @@ class AgentRunner:
                 seen_selections.add(plan.tool_names)
                 selected_names = set(plan.tool_names)
                 selected_tools = {name: stub_tools[name] for name in plan.tool_names}
-                try:
-                    rendered = compiled.render(
-                        tools=selected_tools,
-                        prompt_visible_tools=selected_tools,
-                        managed_agents={},
-                        custom_instructions=bundle.get("instructions"),
-                        agent_python_executable=agent_python_executable,
-                        agent_python_resolved_executable=str(resolved_python_path),
-                        agent_python_bin_dir=str(resolved_python_path.parent),
-                        agent_python_venv_dir=str(resolved_python_path.parent.parent),
-                        manager_agent_max_parallel_children=max_parallel_children,
-                        native_tool_protocol_prompt=native_protocol_prompt,
-                        business_tool_protocol=shared_business_protocol if plan.tool_names else "",
-                        selected_tool_prompt_modules=plan.tool_modules,
-                        selected_combination_prompt_modules=plan.combination_modules,
-                        selected_business_tools=selected_tools,
-                        async_tool_enabled=async_enabled,
-                        async_tool_timeout_threshold_seconds=async_threshold,
-                    )
-                except Exception as exc:
-                    raise AgentToolConfigurationError(
-                        "tool_prompt_render_failed",
-                        f"failed to render {profile_name} system_prompt: {exc}",
-                    ) from exc
-                if gateway_instructions:
-                    rendered = f"{rendered}\n\n{gateway_instructions}"
-                if is_native and _native_prompt_execution_conflict(rendered):
-                    raise AgentToolConfigurationError(
-                        "tool_prompt_render_failed",
-                        f"{profile_name} native prompt contains incompatible legacy execution syntax",
-                    )
-                for business_name in _business_tool_names_in_text(rendered):
-                    if business_name not in selected_names:
+                for context_label, control_names in context_variants:
+                    visible_tools = dict(selected_tools)
+                    for control_name in control_names:
+                        visible_tools[control_name] = control_stub_tools[control_name]
+                    try:
+                        rendered = compiled.render(
+                            tools=visible_tools,
+                            prompt_visible_tools=visible_tools,
+                            managed_agents={},
+                            custom_instructions=bundle.get("instructions"),
+                            agent_python_executable=agent_python_executable,
+                            agent_python_resolved_executable=str(resolved_python_path),
+                            agent_python_bin_dir=str(resolved_python_path.parent),
+                            agent_python_venv_dir=str(resolved_python_path.parent.parent),
+                            manager_agent_max_parallel_children=max_parallel_children,
+                            native_tool_protocol_prompt=native_protocol_prompt,
+                            business_tool_protocol=shared_business_protocol if plan.tool_names else "",
+                            selected_tool_prompt_modules=plan.tool_modules,
+                            selected_combination_prompt_modules=plan.combination_modules,
+                            selected_business_tools=selected_tools,
+                            async_tool_enabled=async_enabled,
+                            async_tool_timeout_threshold_seconds=async_threshold,
+                        )
+                    except Exception as exc:
                         raise AgentToolConfigurationError(
                             "tool_prompt_render_failed",
-                            f"unselected business tool {business_name!r} leaked into {profile_name} rendered prompt",
+                            f"failed to render {context_label} system_prompt: {exc}",
+                        ) from exc
+                    if gateway_instructions:
+                        rendered = f"{rendered}\n\n{gateway_instructions}"
+                    if is_native and _native_prompt_execution_conflict(rendered):
+                        raise AgentToolConfigurationError(
+                            "tool_prompt_render_failed",
+                            f"{context_label} native prompt contains incompatible legacy execution syntax",
                         )
+                    for business_name in _business_tool_names_in_text(rendered):
+                        if business_name not in selected_names:
+                            raise AgentToolConfigurationError(
+                                "tool_prompt_render_failed",
+                                f"unselected business tool {business_name!r} leaked into {context_label} rendered prompt",
+                            )
 
     @staticmethod
     def _make_child_identity_id(manager_session_id: str, child_name: str) -> str:
@@ -4442,6 +5659,194 @@ class AgentRunner:
         tool._runner = runner
         return tool
 
+    def _build_send_child_message_tool(
+        self, session: AgentSession | None
+    ) -> Tool:
+        runner = self
+
+        class SendChildMessageTool(Tool):
+            name = "send_child_message"
+            description = (
+                "Send an asynchronous follow-up instruction or reply to an active direct "
+                "child assignment identified by its exact assignment_id."
+            )
+            inputs = {
+                "assignment_id": {
+                    "type": "string",
+                    "description": "Exact assignment_id from the child's dispatch receipt.",
+                },
+                "message": {
+                    "type": "string",
+                    "description": "Non-empty instruction or reply message body.",
+                },
+                "reply_to": {
+                    "type": "string",
+                    "nullable": True,
+                    "description": "Optional message_id from that child assignment being replied to.",
+                },
+            }
+            output_type = "string"
+
+            def forward(
+                self,
+                assignment_id: str,
+                message: str,
+                reply_to: str | None = None,
+            ) -> str:
+                manager_session = session
+                if manager_session is None:
+                    current_session_id = current_session_context.get()
+                    if current_session_id:
+                        manager_session = runner.sessions.get(current_session_id)
+                if manager_session is None or getattr(
+                    manager_session, "is_child_context", False
+                ):
+                    raise RuntimeError(
+                        "send_child_message requires an active bound manager mailbox context"
+                    )
+                mailbox = getattr(manager_session, "_active_mailbox", None)
+                if mailbox is None or mailbox.manager.owner is not manager_session:
+                    raise RuntimeError(
+                        "send_child_message requires an active bound manager mailbox context"
+                    )
+                call_id = current_tool_call_context.get_call_id()
+                if not call_id:
+                    raise RuntimeError(
+                        "send_child_message requires turn execution context"
+                    )
+                kind = "reply" if reply_to is not None else "instruction"
+                step_num = int(
+                    getattr(getattr(manager_session, "agent", None), "step_number", 0)
+                )
+                receipt = mailbox.send(
+                    mailbox.manager,
+                    assignment_id,
+                    kind,
+                    message,
+                    send_key=(mailbox.run_id, step_num, call_id),
+                    reply_to=reply_to,
+                )
+                if receipt.status == "queued" and receipt.message_id:
+                    envelope = mailbox.get_envelope(receipt.message_id)
+                    if envelope is not None:
+                        info = mailbox.get_assignment_info(envelope.assignment_id)
+                        c_run = (
+                            info.child_run
+                            if info is not None and isinstance(info.child_run, ChildAgentRun)
+                            else None
+                        )
+                        runner._publish_manager_agent_message_event(
+                            manager_session,
+                            envelope,
+                            delivery_state="queued",
+                            child_run_id=c_run.child_run_id if c_run is not None else "",
+                            child_name=(
+                                c_run.child_name
+                                if c_run is not None
+                                else (info.child_id if info is not None else "")
+                            ),
+                            orchestration_id=(
+                                c_run.orchestration_id or ""
+                                if c_run is not None
+                                else ""
+                            ),
+                        )
+                return format_send_receipt(receipt)
+
+        tool = SendChildMessageTool()
+        tool._manager_session = session
+        tool._runner = runner
+        return tool
+
+    def _build_send_manager_message_tool(
+        self, session: AgentSession | None
+    ) -> Tool:
+        runner = self
+
+        class SendManagerMessageTool(Tool):
+            name = "send_manager_message"
+            description = (
+                "Send a non-blocking progress update or question to your manager for "
+                "your current assignment."
+            )
+            inputs = {
+                "kind": {
+                    "type": "string",
+                    "enum": ["progress", "question"],
+                    "description": "Message kind: 'progress' or 'question'.",
+                },
+                "message": {
+                    "type": "string",
+                    "description": "Non-empty progress update or question body.",
+                },
+            }
+            output_type = "string"
+
+            def forward(
+                self,
+                kind: str,
+                message: str,
+            ) -> str:
+                child_session = session
+                if child_session is None:
+                    current_session_id = current_session_context.get()
+                    if current_session_id:
+                        child_session = runner.sessions.get(current_session_id)
+                if child_session is None or not getattr(
+                    child_session, "is_child_context", False
+                ):
+                    raise RuntimeError(
+                        "send_manager_message requires a bound direct-child mailbox context"
+                    )
+                endpoint = getattr(
+                    child_session, "_active_child_mailbox_endpoint", None
+                )
+                if (
+                    not isinstance(endpoint, Endpoint)
+                    or endpoint.role != "child"
+                    or not endpoint.assignment_id
+                ):
+                    raise RuntimeError(
+                        "send_manager_message requires a bound direct-child mailbox context"
+                    )
+                call_id = current_tool_call_context.get_call_id()
+                if not call_id:
+                    raise RuntimeError(
+                        "send_manager_message requires turn execution context"
+                    )
+                mailbox = endpoint._mailbox
+                step_num = int(
+                    getattr(getattr(child_session, "agent", None), "step_number", 0)
+                )
+                receipt = mailbox.send(
+                    endpoint,
+                    endpoint.assignment_id,
+                    kind,
+                    message,
+                    send_key=(mailbox.run_id, step_num, call_id),
+                )
+                if receipt.status == "queued" and receipt.message_id:
+                    envelope = mailbox.get_envelope(receipt.message_id)
+                    if envelope is not None:
+                        c_run = (
+                            endpoint.owner
+                            if isinstance(endpoint.owner, ChildAgentRun)
+                            else None
+                        )
+                        if c_run is not None:
+                            runner._publish_child_agent_message_event(
+                                c_run,
+                                envelope,
+                                delivery_state="queued",
+                                orchestration_id=c_run.orchestration_id or "",
+                            )
+                return format_send_receipt(receipt)
+
+        tool = SendManagerMessageTool()
+        tool._child_session = session
+        tool._runner = runner
+        return tool
+
     def _run_async_blocking(self, coro):
         try:
             asyncio.get_running_loop()
@@ -4506,6 +5911,10 @@ class AgentRunner:
             "assigned_task": child_run.assigned_task,
             "href": f"/agent/child/{child_run.child_run_id}",
         }
+        if child_run.assignment_id is not None:
+            fields["assignment_id"] = child_run.assignment_id
+        if child_run.orchestration_id is not None:
+            fields["orchestration_id"] = child_run.orchestration_id
         if final_preview:
             fields["final_preview"] = final_preview[:500]
         if error:
@@ -4513,6 +5922,134 @@ class AgentRunner:
         return self._append_manager_dispatch_timeline_event(
             manager_session, "manager_child_agent_update", **fields
         )
+
+    def _publish_manager_agent_message_event(
+        self,
+        manager_session: AgentSession,
+        envelope: Envelope,
+        *,
+        delivery_state: str,
+        child_run_id: str,
+        child_name: str,
+        orchestration_id: str,
+        failure_reason: str | None = None,
+        failed_message_ids: Sequence[str] | None = None,
+    ) -> None:
+        """Publish one deduplicated agent_message timeline record to the manager transcript/Hub."""
+        dedup_key = (envelope.assignment_id, envelope.message_id, delivery_state)
+        with manager_session._run_lock:
+            if dedup_key in manager_session._published_agent_message_events:
+                return
+            manager_session._published_agent_message_events.add(dedup_key)
+
+        try:
+            for existing in list(manager_session.timeline_events):
+                if (
+                    existing.get("kind") == "agent_message"
+                    and existing.get("assignment_id") == envelope.assignment_id
+                    and existing.get("message_id") == envelope.message_id
+                    and existing.get("delivery_state") == delivery_state
+                ):
+                    return
+
+            payload = message_timeline_event(
+                envelope,
+                delivery_state=delivery_state,
+                child_run_id=child_run_id,
+                child_name=child_name,
+                orchestration_id=orchestration_id,
+                failure_reason=failure_reason,
+                failed_message_ids=failed_message_ids,
+            )
+            event = payload.get("event")
+            if not isinstance(event, dict):
+                return
+            self._append_timeline_event(manager_session, event)
+            self._emit_timeline_event_to_active_sinks(manager_session, event)
+        except Exception as exc:
+            already_appended = any(
+                existing.get("kind") == "agent_message"
+                and existing.get("assignment_id") == envelope.assignment_id
+                and existing.get("message_id") == envelope.message_id
+                and existing.get("delivery_state") == delivery_state
+                for existing in list(manager_session.timeline_events)
+            )
+            if not already_appended:
+                with manager_session._run_lock:
+                    manager_session._published_agent_message_events.discard(dedup_key)
+            logger.warning(
+                "Manager agent_message projection failed session_id=%s message_id=%s state=%s: %s",
+                manager_session.session_id,
+                envelope.message_id,
+                delivery_state,
+                exc,
+            )
+
+    def _publish_child_agent_message_event(
+        self,
+        child_run: ChildAgentRun,
+        envelope: Envelope,
+        *,
+        delivery_state: str,
+        orchestration_id: str,
+    ) -> None:
+        """Publish one deduplicated agent_message timeline record to the child Hub before terminal."""
+        with self._child_agent_lock:
+            if self.child_agent_runs.get(child_run.child_run_id) is not child_run:
+                return
+            if (
+                child_run.event_hub_producer_released
+                or child_run.event_hub_producer_token is None
+            ):
+                return
+            child_session = child_run.child_session_identity
+        if child_session is None:
+            return
+
+        dedup_key = (envelope.assignment_id, envelope.message_id, delivery_state)
+        with child_session._run_lock:
+            if dedup_key in child_session._published_agent_message_events:
+                return
+            child_session._published_agent_message_events.add(dedup_key)
+
+        try:
+            payload = message_timeline_event(
+                envelope,
+                delivery_state=delivery_state,
+                child_run_id=child_run.child_run_id,
+                child_name=child_run.child_name,
+                orchestration_id=orchestration_id,
+            )
+            self._record_child_agent_event(child_run, payload)
+        except Exception as exc:
+            already_in_hub = False
+            try:
+                matches = child_session.event_hub.find_payloads_by_fields(
+                    {"type": "timeline_event"}
+                )
+                for record in matches:
+                    ev = record.payload.get("event")
+                    if (
+                        isinstance(ev, dict)
+                        and ev.get("kind") == "agent_message"
+                        and ev.get("assignment_id") == envelope.assignment_id
+                        and ev.get("message_id") == envelope.message_id
+                        and ev.get("delivery_state") == delivery_state
+                    ):
+                        already_in_hub = True
+                        break
+            except Exception:
+                pass
+            if not already_in_hub:
+                with child_session._run_lock:
+                    child_session._published_agent_message_events.discard(dedup_key)
+            logger.warning(
+                "Child agent_message projection failed child_run_id=%s message_id=%s state=%s: %s",
+                child_run.child_run_id,
+                envelope.message_id,
+                delivery_state,
+                exc,
+            )
 
     def _record_child_agent_event(
         self, child_run: ChildAgentRun, payload: dict[str, Any]
@@ -4665,6 +6202,10 @@ class AgentRunner:
         )
         return any(
             record.payload.get("dispatch_id") in (None, child_run.dispatch_id)
+            and (
+                child_run.assignment_id is None
+                or record.payload.get("assignment_id") in (None, child_run.assignment_id)
+            )
             for record in matches
         )
 
@@ -4703,33 +6244,26 @@ class AgentRunner:
         hub = child_session.event_hub
         if durable_anchor:
             terminal_settled = False
+            rollback_payload: dict[str, Any] = {
+                "type": "error",
+                "status": child_run.status,
+                "child_run_id": child_run.child_run_id,
+                "call_id": child_run.call_id,
+                "error": child_run.error,
+            }
+            if child_run.assignment_id is not None:
+                rollback_payload["assignment_id"] = child_run.assignment_id
+            if child_run.orchestration_id is not None:
+                rollback_payload["orchestration_id"] = child_run.orchestration_id
             try:
-                self._record_child_terminal_event(
-                    child_run,
-                    {
-                        "type": "error",
-                        "status": child_run.status,
-                        "child_run_id": child_run.child_run_id,
-                        "call_id": child_run.call_id,
-                        "error": child_run.error,
-                    },
-                )
+                self._record_child_terminal_event(child_run, rollback_payload)
             except BaseException:
                 # The terminal recorder already reconciles append/close/release
                 # mutations. A second invocation only completes its pending
                 # phase and never duplicates an already durable phase.
                 if not child_run.event_hub_producer_released:
                     try:
-                        self._record_child_terminal_event(
-                            child_run,
-                            {
-                                "type": "error",
-                                "status": child_run.status,
-                                "child_run_id": child_run.child_run_id,
-                                "call_id": child_run.call_id,
-                                "error": child_run.error,
-                            },
-                        )
+                        self._record_child_terminal_event(child_run, rollback_payload)
                     except BaseException as exc:
                         logger.warning(
                             "Child admission terminal rollback did not settle child_run_id=%s: %s",
@@ -4776,11 +6310,25 @@ class AgentRunner:
                         child_run.event_hub_producer_token = None
             terminal_settled = close_settled and producer_released
         if terminal_settled:
+            with self._child_agent_lock:
+                child_run.lifecycle_state = "closed"
             child_run.terminal_event.set()
+            child_run.settlement_done_event.set()
 
     def _ensure_disposed_child_terminal_replay(
         self, child_run: ChildAgentRun
     ) -> None:
+        if (
+            child_run.status in CHILD_TERMINAL_STATUSES
+            and child_run.terminal_event.is_set()
+            and child_run.event_hub_producer_token is None
+            and not child_run.event_hub_producer_released
+        ):
+            with self._child_agent_lock:
+                if child_run.lifecycle_state not in {"closed", "quarantined"}:
+                    child_run.lifecycle_state = "closed"
+            child_run.settlement_done_event.set()
+            return
         if child_run.status not in CHILD_TERMINAL_STATUSES:
             child_run.status = "aborted"
             child_run.error = (
@@ -4802,12 +6350,19 @@ class AgentRunner:
             "child_run_id": child_run.child_run_id,
             "call_id": child_run.call_id,
         }
+        if child_run.assignment_id is not None:
+            terminal_payload["assignment_id"] = child_run.assignment_id
+        if child_run.orchestration_id is not None:
+            terminal_payload["orchestration_id"] = child_run.orchestration_id
         if child_run.status == "completed":
             terminal_payload["final_report"] = child_run.final_report or ""
         else:
             terminal_payload["error"] = child_run.error or "Child agent failed"
         self._record_child_terminal_event(child_run, terminal_payload)
+        with self._child_agent_lock:
+            child_run.lifecycle_state = "closed"
         child_run.terminal_event.set()
+        child_run.settlement_done_event.set()
 
     def get_child_agent_run(self, child_run_id: str) -> ChildAgentRun:
         with self._child_agent_lock:
@@ -4875,6 +6430,25 @@ class AgentRunner:
         while pending_scope_ids.intersection(child_session.capture_active_run_scopes()):
             await asyncio.sleep(0.01)
 
+    @staticmethod
+    async def _wait_for_child_settlement_done(child_run: ChildAgentRun) -> None:
+        """Wait for the settlement owner to finish reset/release without occupying the executor."""
+        while not child_run.settlement_done_event.is_set():
+            await asyncio.sleep(0.01)
+
+    async def _wait_for_child_reset_completion(self, child_run: ChildAgentRun) -> None:
+        """Wait until an active owner or quarantine-retry reset leaves 'resetting'."""
+        while True:
+            with self._child_agent_lock:
+                still_resetting = child_run.lifecycle_state == "resetting"
+                owner_pending = (
+                    child_run.has_settlement_owner
+                    and not child_run.settlement_done_event.is_set()
+                )
+            if not still_resetting and not owner_pending:
+                return
+            await asyncio.sleep(0.01)
+
     async def abort_child_agent_run(
         self,
         child_run_id: str,
@@ -4882,7 +6456,7 @@ class AgentRunner:
         expected_dispatch_id: str | None = None,
         expected_call_id: str | None = None,
     ) -> dict[str, str]:
-        """Abort one child and reset its model context after worker cleanup."""
+        """Abort one child and await settlement-owner reset (or retry quarantined reset)."""
         with self._child_agent_lock:
             child_run = self.child_agent_runs.get(child_run_id)
             if child_run is None:
@@ -4896,25 +6470,175 @@ class AgentRunner:
                     "child_run_id": child_run_id,
                     "reason": "dispatch_superseded",
                 }
+            current_status = child_run.status
+            current_lifecycle = child_run.lifecycle_state
+            current_abort_reason = child_run.abort_reason
+            has_owner = child_run.has_settlement_owner
+            terminal_set = child_run.terminal_event.is_set()
+
+            is_legacy_pending_reset = (
+                not has_owner
+                and current_status == "aborted"
+                and current_abort_reason == EXPLICIT_CHILD_ABORT_REASON
+            )
+            if current_lifecycle == "resetting":
+                action = "await_resetting"
+            elif current_lifecycle == "quarantined" or is_legacy_pending_reset:
+                action = "quarantine_retry"
+            elif (
+                current_lifecycle == "closed"
+                or (current_status == "completed" and terminal_set)
+                or (
+                    not has_owner
+                    and current_status in CHILD_TERMINAL_STATUSES
+                    and terminal_set
+                )
+            ):
+                action = "already_closed"
+            else:
+                action = "abort_active"
+                child_run.abort_reason = EXPLICIT_CHILD_ABORT_REASON
+                child_run.explicit_abort_requested = True
 
         child_session = self.sessions.get(child_run.child_run_id)
-        explicit_terminal_abort = (
-            child_run.status == "aborted"
-            and child_run.abort_reason == EXPLICIT_CHILD_ABORT_REASON
-        )
-        if child_run.status in CHILD_TERMINAL_STATUSES and not explicit_terminal_abort:
+
+        if action == "quarantine_retry":
+            if child_session is None:
+                raise KeyError(child_run_id)
+            wait_resetting = False
+            with self._child_context_creation_lock:
+                if self.sessions.get(child_run.child_run_id) is not child_session:
+                    with self._child_agent_lock:
+                        if self.child_agent_runs.get(child_run_id) is not child_run:
+                            return {
+                                "status": "already_terminal",
+                                "child_run_id": child_run_id,
+                                "reason": "dispatch_superseded",
+                            }
+                    raise SessionBusyError(child_run_id)
+                with self._child_agent_lock:
+                    if self.child_agent_runs.get(child_run_id) is not child_run:
+                        return {
+                            "status": "already_terminal",
+                            "child_run_id": child_run_id,
+                            "reason": "dispatch_superseded",
+                        }
+                    if child_run.lifecycle_state == "closed" and not (
+                        not child_run.has_settlement_owner
+                        and child_run.status == "aborted"
+                        and child_run.abort_reason == EXPLICIT_CHILD_ABORT_REASON
+                    ):
+                        return {"status": "already_terminal", "child_run_id": child_run_id}
+                    if child_run.lifecycle_state == "resetting":
+                        wait_resetting = True
+                    else:
+                        child_key = (child_run.manager_session_id, child_run.child_name)
+                        if (
+                            self.child_agent_sessions_by_key.get(child_key)
+                            != child_run.child_run_id
+                        ):
+                            raise SessionBusyError(child_run_id)
+                        child_run.settlement_error = None
+                        child_run.lifecycle_state = "resetting"
+                if not wait_resetting:
+                    try:
+                        self._reset_child_model_context(child_session, child_run)
+                    except BaseException as exc:
+                        with self._child_agent_lock:
+                            child_run.settlement_error = exc
+                            child_run.lifecycle_state = "quarantined"
+                        raise
+                    with self._child_agent_lock:
+                        child_run.abort_reason = None
+                        child_run.explicit_abort_requested = False
+                        child_run.explicit_abort_reset_completed = True
+                        child_run.settlement_error = None
+                        child_run.lifecycle_state = "closed"
+                    return {"status": "aborted", "child_run_id": child_run_id}
+            action = "await_resetting"
+
+        if action == "already_closed":
+            if has_owner and not child_run.settlement_done_event.is_set():
+                settlement_wait_task = asyncio.create_task(
+                    self._wait_for_child_settlement_done(child_run)
+                )
+                await asyncio.shield(settlement_wait_task)
             return {"status": "already_terminal", "child_run_id": child_run_id}
+
+        if action == "await_resetting":
+            reset_wait_task = asyncio.create_task(
+                self._wait_for_child_reset_completion(child_run)
+            )
+            await asyncio.shield(reset_wait_task)
+            with self._child_agent_lock:
+                final_state = child_run.lifecycle_state
+                err = child_run.settlement_error
+                final_reset_completed = child_run.explicit_abort_reset_completed
+            if final_state == "quarantined" and err is not None:
+                raise err
+            if not final_reset_completed:
+                return {"status": "already_terminal", "child_run_id": child_run_id}
+            return {"status": "aborted", "child_run_id": child_run_id}
+
+        # action == "abort_active"
         if child_session is None:
             raise KeyError(child_run_id)
 
-        if not explicit_terminal_abort:
-            child_run.abort_reason = EXPLICIT_CHILD_ABORT_REASON
-            await self._wait_for_child_run_quiescence(child_run, child_session)
-            await self._wait_for_child_terminal_settlement(child_run)
+        endpoint = child_run.mailbox_endpoint
+        if endpoint is not None and child_run.assignment_id is not None:
+            endpoint._mailbox.close_assignment_input(
+                child_run.assignment_id, reason="explicit_abort"
+            )
+            endpoint.inbox.wake()
 
-        # The marker remains set until this short critical section completes.
-        # Redispatch therefore cannot clear the abort signal and claim the old
-        # Agent while the same shell is being reset.
+        captured_request_id: str | None = None
+        with self._child_agent_lock:
+            still_abortable = (
+                self.child_agent_runs.get(child_run_id) is child_run
+                and child_run.lifecycle_state not in {"closed", "quarantined", "resetting"}
+            )
+            if still_abortable:
+                captured_scope_ids = child_session.capture_active_run_scopes()
+                captured_request_id = self.get_current_request_id(
+                    child_session.session_id
+                )
+                self._cancel_mcp_scopes(child_session, captured_scope_ids)
+                child_session.abort()
+                abort_manager.abort(child_session.session_id)
+                child_session.abort_active_runs()
+
+        if captured_request_id:
+            targeted_abort_task = asyncio.create_task(
+                self._targeted_abort_disposal_request(
+                    child_session.session_id,
+                    captured_request_id,
+                )
+            )
+            await asyncio.shield(targeted_abort_task)
+
+        if has_owner:
+            # Settlement owner performs quiescence, Hub terminal, single reset,
+            # and mailbox slot release. Shield the poll task so cancelling this
+            # request propagates CancelledError while the owner still finishes.
+            settlement_wait_task = asyncio.create_task(
+                self._wait_for_child_settlement_done(child_run)
+            )
+            await asyncio.shield(settlement_wait_task)
+            with self._child_agent_lock:
+                final_state = child_run.lifecycle_state
+                err = child_run.settlement_error
+                final_reset_completed = child_run.explicit_abort_reset_completed
+            if final_state == "quarantined" and err is not None:
+                raise err
+            if not final_reset_completed:
+                return {"status": "already_terminal", "child_run_id": child_run_id}
+            return {"status": "aborted", "child_run_id": child_run_id}
+
+        # Legacy direct fixture with no settlement owner.
+        await self._wait_for_child_run_quiescence(
+            child_run, child_session, request_abort=False
+        )
+        await self._wait_for_child_terminal_settlement(child_run)
         with self._child_context_creation_lock:
             with self._child_agent_lock:
                 if self.child_agent_runs.get(child_run_id) is not child_run:
@@ -4924,8 +6648,19 @@ class AgentRunner:
                     raise SessionBusyError(child_run_id)
             if self.sessions.get(child_run.child_run_id) is not child_session:
                 raise SessionBusyError(child_run_id)
-            self._reset_child_model_context(child_session, child_run)
-            child_run.abort_reason = None
+            try:
+                self._reset_child_model_context(child_session, child_run)
+            except BaseException as exc:
+                with self._child_agent_lock:
+                    child_run.settlement_error = exc
+                    child_run.lifecycle_state = "quarantined"
+                raise
+            with self._child_agent_lock:
+                child_run.abort_reason = None
+                child_run.explicit_abort_requested = False
+                child_run.explicit_abort_reset_completed = True
+                child_run.settlement_error = None
+                child_run.lifecycle_state = "closed"
         return {"status": "aborted", "child_run_id": child_run_id}
 
     @staticmethod
@@ -5023,7 +6758,7 @@ class AgentRunner:
             async for frame in subscription:
                 yield frame
 
-    async def _dispatching_parallel_agent_for_session(
+    def _admit_child(
         self,
         manager_session: AgentSession,
         child_id: str,
@@ -5031,7 +6766,9 @@ class AgentRunner:
         *,
         turn_dispatch_id: str,
         call_id: str,
-    ) -> ManagerChildDispatchOutcome:
+        assignment_id: str | None = None,
+        orchestration_id: str | None = None,
+    ) -> ChildAgentRun:
         child_id, task = self._validate_manager_child_dispatch(child_id, task)
         child_key = (manager_session.session_id, child_id)
         child_session: AgentSession
@@ -5072,25 +6809,33 @@ class AgentRunner:
                             current_child_run = self.child_agent_runs.get(
                                 child_session_id
                             )
-                        if current_child_run is not None and (
-                            current_child_run.child_run_id != child_session_id
-                            or current_child_run.manager_session_id
-                            != manager_session.session_id
-                            or current_child_run.child_name != child_id
-                            or current_child_run.child_session_identity is not child_session
-                        ):
-                            raise SessionBusyError(child_session_id)
-                        if (
-                            current_child_run is not None
-                            and not current_child_run.terminal_event.is_set()
-                        ):
-                            raise SessionBusyError(child_session_id)
-                        if (
-                            current_child_run is not None
-                            and current_child_run.abort_reason
-                            == EXPLICIT_CHILD_ABORT_REASON
-                        ):
-                            raise SessionBusyError(child_session_id)
+                            if current_child_run is not None and (
+                                current_child_run.child_run_id != child_session_id
+                                or current_child_run.manager_session_id
+                                != manager_session.session_id
+                                or current_child_run.child_name != child_id
+                                or current_child_run.child_session_identity is not child_session
+                            ):
+                                raise SessionBusyError(child_session_id)
+                            if (
+                                current_child_run is not None
+                                and current_child_run.lifecycle_state != "closed"
+                            ):
+                                raise SessionBusyError(child_session_id)
+                            if (
+                                current_child_run is not None
+                                and not current_child_run.terminal_event.is_set()
+                            ):
+                                raise SessionBusyError(child_session_id)
+                            if (
+                                current_child_run is not None
+                                and (
+                                    current_child_run.abort_reason
+                                    == EXPLICIT_CHILD_ABORT_REASON
+                                    or current_child_run.explicit_abort_requested
+                                )
+                            ):
+                                raise SessionBusyError(child_session_id)
                         if (
                             child_session.run_in_progress
                             or child_session.capture_active_run_scopes()
@@ -5174,6 +6919,9 @@ class AgentRunner:
                 profile_name="basic_agent",
                 assigned_task=task,
                 call_id=call_id,
+                assignment_id=assignment_id,
+                orchestration_id=orchestration_id,
+                lifecycle_state="starting",
                 child_session_identity=child_session,
             )
             child_run.event_hub_producer_token = child_session.event_hub.claim_producer()
@@ -5183,19 +6931,21 @@ class AgentRunner:
                 self.child_agent_runs[child_run.child_run_id] = child_run
 
         try:
-            self._record_child_agent_event(
-                child_run,
-                {
-                    "type": "manager_assigned_task",
-                    "dispatch_id": child_run.dispatch_id,
-                    "child_run_id": child_run.child_run_id,
-                    "child_name": child_id,
-                    "call_id": call_id,
-                    "task": task,
-                    "reused_context": reused_context,
-                    "prior_step_count": prior_step_count,
-                },
-            )
+            assigned_payload: dict[str, Any] = {
+                "type": "manager_assigned_task",
+                "dispatch_id": child_run.dispatch_id,
+                "child_run_id": child_run.child_run_id,
+                "child_name": child_id,
+                "call_id": call_id,
+                "task": task,
+                "reused_context": reused_context,
+                "prior_step_count": prior_step_count,
+            }
+            if assignment_id is not None:
+                assigned_payload["assignment_id"] = assignment_id
+            if orchestration_id is not None:
+                assigned_payload["orchestration_id"] = orchestration_id
+            self._record_child_agent_event(child_run, assigned_payload)
             child_run.assignment_anchor_visible = True
             self._append_manager_child_update(manager_session, child_run, "pending")
         except BaseException as exc:
@@ -5206,102 +6956,756 @@ class AgentRunner:
                 error=str(exc),
             )
             raise
+        return child_run
 
+    async def _execute_admitted_child(
+        self,
+        child_run: ChildAgentRun,
+        *,
+        manager_session: AgentSession | None = None,
+        suppress_projection_error: bool = False,
+    ) -> ManagerChildDispatchOutcome:
+        child_session = child_run.child_session_identity
+        if child_session is None:
+            child_session = self.sessions.get(child_run.child_run_id)
+        if child_session is None:
+            raise RuntimeError(f"Child session {child_run.child_run_id} is unavailable")
+        if manager_session is None:
+            manager_session = self.sessions.get(child_run.manager_session_id)
+
+        call_id = child_run.call_id or ""
+        child_id = child_run.child_name
         quiescence_complete = False
-        if manager_session.check_aborted() or child_session.check_aborted():
-            child_run.status = "aborted"
-            child_run.error = (
-                child_run.abort_reason or "Child agent run was aborted before start"
-            )
-        else:
-            child_run.status = "running"
-            child_run.started_at = datetime.now()
-            self._append_manager_child_update(manager_session, child_run, "running")
-            try:
-                report = await asyncio.wait_for(
-                    self._run_child_agent_to_final_report(child_run, child_session),
-                    timeout=self.config.agent.manager_agent_child_timeout_seconds,
-                )
-                child_run.final_report = str(report or "")
-                if child_run.status not in CHILD_TERMINAL_STATUSES:
-                    if child_run.final_report.strip():
-                        child_run.status = "completed"
-                    else:
-                        child_run.status = "failed"
-                        child_run.error = "Child agent ended without a final_answer report."
-                if child_run.status == "completed":
-                    child_session.has_run = True
-            except asyncio.TimeoutError:
-                child_run.status = "timeout"
-                child_run.error = (
-                    "Child agent timed out after "
-                    f"{self.config.agent.manager_agent_child_timeout_seconds:g} seconds"
-                )
-                await self._wait_for_child_run_quiescence(child_run, child_session)
-                quiescence_complete = True
-            except asyncio.CancelledError:
-                child_run.status = "aborted"
-                child_run.error = child_run.abort_reason or "Child agent run was aborted"
-                cleanup_task = asyncio.create_task(
-                    self._wait_for_child_run_quiescence(child_run, child_session)
-                )
-                while not cleanup_task.done():
-                    try:
-                        await asyncio.shield(cleanup_task)
-                    except asyncio.CancelledError:
-                        continue
-                cleanup_task.result()
-                quiescence_complete = True
-            except Exception as exc:
-                child_run.status = "failed"
-                child_run.error = str(exc)
-        if child_run.status != "completed" and not quiescence_complete:
-            request_abort = bool(
-                self.get_current_request_id(child_session.session_id)
-                or child_session.capture_active_run_scopes()
-            )
-            await self._wait_for_child_run_quiescence(
-                child_run,
-                child_session,
-                request_abort=request_abort,
-            )
-
-        child_run.completed_at = datetime.now()
-        terminal_type = (
-            "done" if child_run.status == "completed"
-            else "aborted" if child_run.status == "aborted"
-            else "error"
+        previous_child_endpoint = getattr(
+            child_session, "_active_child_mailbox_endpoint", None
         )
-        terminal_payload = {
-            "type": terminal_type,
-            "status": child_run.status,
-            "child_run_id": child_run.child_run_id,
-            "call_id": call_id,
-        }
-        if child_run.status == "completed":
-            terminal_payload["final_report"] = child_run.final_report or ""
-        else:
-            terminal_payload["error"] = child_run.error or "Child agent failed"
-        self._record_child_terminal_event(child_run, terminal_payload)
+        child_session._active_child_mailbox_endpoint = child_run.mailbox_endpoint
         try:
-            self._append_manager_child_update(
-                manager_session,
-                child_run,
-                child_run.status,
-                final_preview=child_run.final_report,
-                error=child_run.error,
+            aborted_before_start = bool(
+                (manager_session is not None and manager_session.check_aborted())
+                or child_session.check_aborted()
+                or abort_manager.is_aborted(child_session.session_id)
+                or child_run.explicit_abort_requested
+                or (
+                    child_run.mailbox_endpoint is not None
+                    and child_run.mailbox_endpoint._mailbox.closed_for_stop
+                )
+            )
+            if aborted_before_start:
+                with self._child_agent_lock:
+                    child_run.lifecycle_state = "settling"
+                child_run.status = "aborted"
+                child_run.error = (
+                    child_run.abort_reason or "Child agent run was aborted before start"
+                )
+            else:
+                with self._child_agent_lock:
+                    child_run.lifecycle_state = "running"
+                child_run.status = "running"
+                child_run.started_at = datetime.now()
+                if manager_session is not None:
+                    try:
+                        self._append_manager_child_update(
+                            manager_session, child_run, "running"
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Manager child running update failed child_run_id=%s: %s",
+                            child_run.child_run_id,
+                            exc,
+                        )
+                try:
+                    report = await asyncio.wait_for(
+                        self._run_child_agent_to_final_report(child_run, child_session),
+                        timeout=self.config.agent.manager_agent_child_timeout_seconds,
+                    )
+                    child_run.final_report = str(report or "")
+                    if child_run.status not in CHILD_TERMINAL_STATUSES:
+                        if child_run.final_report.strip():
+                            child_run.status = "completed"
+                        elif child_run.explicit_abort_requested or child_session.check_aborted():
+                            child_run.status = "aborted"
+                            child_run.error = (
+                                child_run.abort_reason or "Child agent run was aborted"
+                            )
+                        else:
+                            child_run.status = "failed"
+                            child_run.error = (
+                                "Child agent ended without a final_answer report."
+                            )
+                    if child_run.status == "completed":
+                        child_session.has_run = True
+                except asyncio.TimeoutError:
+                    child_run.status = "timeout"
+                    child_run.error = (
+                        "Child agent timed out after "
+                        f"{self.config.agent.manager_agent_child_timeout_seconds:g} seconds"
+                    )
+                    await self._wait_for_child_run_quiescence(child_run, child_session)
+                    quiescence_complete = True
+                except asyncio.CancelledError:
+                    child_run.status = "aborted"
+                    child_run.error = child_run.abort_reason or "Child agent run was aborted"
+                    cleanup_task = asyncio.create_task(
+                        self._wait_for_child_run_quiescence(child_run, child_session)
+                    )
+                    while not cleanup_task.done():
+                        try:
+                            await asyncio.shield(cleanup_task)
+                        except asyncio.CancelledError:
+                            continue
+                    cleanup_task.result()
+                    quiescence_complete = True
+                except Exception as exc:
+                    child_run.status = "failed"
+                    child_run.error = str(exc)
+
+            with self._child_agent_lock:
+                if child_run.lifecycle_state in {"starting", "running"}:
+                    child_run.lifecycle_state = "settling"
+
+            if child_run.status != "completed" and not quiescence_complete:
+                request_abort = bool(
+                    self.get_current_request_id(child_session.session_id)
+                    or child_session.capture_active_run_scopes()
+                )
+                await self._wait_for_child_run_quiescence(
+                    child_run,
+                    child_session,
+                    request_abort=request_abort,
+                )
+
+            child_run.completed_at = datetime.now()
+            if child_run.error:
+                child_run.error = self._sanitize_child_error_text(
+                    child_run.error,
+                    child_session_id=child_run.child_run_id,
+                    manager_session_id=child_run.manager_session_id,
+                    child_name=child_run.child_name,
+                )
+            terminal_type = (
+                "done" if child_run.status == "completed"
+                else "aborted" if child_run.status == "aborted"
+                else "error"
+            )
+            terminal_payload: dict[str, Any] = {
+                "type": terminal_type,
+                "status": child_run.status,
+                "child_run_id": child_run.child_run_id,
+                "call_id": call_id,
+            }
+            if child_run.assignment_id is not None:
+                terminal_payload["assignment_id"] = child_run.assignment_id
+            if child_run.orchestration_id is not None:
+                terminal_payload["orchestration_id"] = child_run.orchestration_id
+            if child_run.status == "completed":
+                terminal_payload["final_report"] = child_run.final_report or ""
+            else:
+                terminal_payload["error"] = child_run.error or "Child agent failed"
+            self._record_child_terminal_event(child_run, terminal_payload)
+            try:
+                if manager_session is not None:
+                    self._append_manager_child_update(
+                        manager_session,
+                        child_run,
+                        child_run.status,
+                        final_preview=child_run.final_report,
+                        error=child_run.error,
+                    )
+            except Exception as exc:
+                if not suppress_projection_error:
+                    raise
+                # Hub terminalization is already durable. A manager projection
+                # failure must never turn a durable child success into failure.
+                logger.warning(
+                    "Manager child terminal projection failed child_run_id=%s status=%s: %s",
+                    child_run.child_run_id,
+                    child_run.status,
+                    exc,
+                )
+            finally:
+                # Keep terminal_event independent of mailbox settlement.
+                child_run.terminal_event.set()
+            return ManagerChildDispatchOutcome(
+                call_id=call_id,
+                child_id=child_id,
+                status=child_run.status,
+                final_report=child_run.final_report or "",
+                error=child_run.error or "",
             )
         finally:
-            # Hub terminalization has already released the producer. The exact
-            # run must become settled even if manager-side projection fails.
-            child_run.terminal_event.set()
-        return ManagerChildDispatchOutcome(
+            child_session._active_child_mailbox_endpoint = previous_child_endpoint
+
+    @staticmethod
+    def _sanitize_child_error_text(
+        text: str,
+        *,
+        child_session_id: str | None,
+        manager_session_id: str | None,
+        child_name: str,
+    ) -> str:
+        """Remove internal child/manager session IDs from model-facing child errors."""
+        sanitized = "" if text is None else str(text)
+        if not sanitized:
+            return sanitized
+        if child_session_id and child_session_id in sanitized:
+            sanitized = sanitized.replace(child_session_id, child_name or "child")
+        if manager_session_id and manager_session_id in sanitized:
+            sanitized = sanitized.replace(manager_session_id, "manager")
+        return sanitized
+
+    def _begin_owner_settlement_transition(self, child_run: ChildAgentRun) -> bool:
+        """Atomically decide whether the settlement owner must perform an explicit-abort reset."""
+        with self._child_agent_lock:
+            if child_run.status == "completed":
+                child_run.abort_reason = None
+                child_run.explicit_abort_requested = False
+                child_run.lifecycle_state = "closed"
+                return False
+            if (
+                child_run.explicit_abort_requested
+                or child_run.abort_reason == EXPLICIT_CHILD_ABORT_REASON
+            ) and child_run.lifecycle_state not in {"closed", "quarantined"}:
+                child_run.lifecycle_state = "resetting"
+                return True
+            if child_run.lifecycle_state != "quarantined":
+                child_run.lifecycle_state = "closed"
+            return False
+
+    def _perform_owner_explicit_abort_reset(
+        self,
+        child_run: ChildAgentRun,
+        child_session: AgentSession,
+        outcome: ManagerChildDispatchOutcome,
+        *,
+        mailbox: AgentMailbox | None = None,
+        assignment_id: str | None = None,
+    ) -> ManagerChildDispatchOutcome:
+        """Execute owner-side explicit-abort reset and update authoritative lifecycle_state."""
+        with self._child_agent_lock:
+            if child_run.lifecycle_state not in {"closed", "quarantined"}:
+                child_run.lifecycle_state = "resetting"
+        if mailbox is not None and assignment_id is not None:
+            mailbox.mark_phase(assignment_id, "resetting", child_run=child_run)
+        try:
+            with self._child_context_creation_lock:
+                with self._child_agent_lock:
+                    if (
+                        child_run.lifecycle_state == "closed"
+                        and not child_run.explicit_abort_requested
+                        and child_run.abort_reason != EXPLICIT_CHILD_ABORT_REASON
+                    ):
+                        return outcome
+                    if child_run.lifecycle_state == "quarantined":
+                        if child_run.settlement_error is not None:
+                            reset_note = self._sanitize_child_error_text(
+                                f"Child context reset failed: {child_run.settlement_error}",
+                                child_session_id=child_run.child_run_id,
+                                manager_session_id=child_run.manager_session_id,
+                                child_name=child_run.child_name,
+                            )
+                            if reset_note not in (outcome.error or ""):
+                                combined_error = self._sanitize_child_error_text(
+                                    f"{outcome.error}; {reset_note}"
+                                    if outcome.error
+                                    else reset_note,
+                                    child_session_id=child_run.child_run_id,
+                                    manager_session_id=child_run.manager_session_id,
+                                    child_name=child_run.child_name,
+                                )
+                                child_run.error = combined_error
+                                outcome = ManagerChildDispatchOutcome(
+                                    call_id=outcome.call_id,
+                                    child_id=outcome.child_id,
+                                    status=outcome.status,
+                                    final_report=outcome.final_report,
+                                    error=combined_error,
+                                )
+                        return outcome
+                    if self.child_agent_runs.get(child_run.child_run_id) is not child_run:
+                        raise SessionBusyError(child_run.child_run_id)
+                    child_key = (child_run.manager_session_id, child_run.child_name)
+                    if (
+                        self.child_agent_sessions_by_key.get(child_key)
+                        != child_run.child_run_id
+                    ):
+                        raise SessionBusyError(child_run.child_run_id)
+                if self.sessions.get(child_run.child_run_id) is not child_session:
+                    raise SessionBusyError(child_run.child_run_id)
+                self._reset_child_model_context(child_session, child_run)
+                with self._child_agent_lock:
+                    child_run.abort_reason = None
+                    child_run.explicit_abort_requested = False
+                    child_run.explicit_abort_reset_completed = True
+                    child_run.settlement_error = None
+                    child_run.lifecycle_state = "closed"
+        except BaseException as exc:
+            reset_note = self._sanitize_child_error_text(
+                f"Child context reset failed: {exc}",
+                child_session_id=child_run.child_run_id,
+                manager_session_id=child_run.manager_session_id,
+                child_name=child_run.child_name,
+            )
+            with self._child_agent_lock:
+                child_run.settlement_error = exc
+                child_run.lifecycle_state = "quarantined"
+            combined_error = self._sanitize_child_error_text(
+                f"{outcome.error}; {reset_note}" if outcome.error else reset_note,
+                child_session_id=child_run.child_run_id,
+                manager_session_id=child_run.manager_session_id,
+                child_name=child_run.child_name,
+            )
+            child_run.error = combined_error
+            outcome = ManagerChildDispatchOutcome(
+                call_id=outcome.call_id,
+                child_id=outcome.child_id,
+                status=outcome.status,
+                final_report=outcome.final_report,
+                error=combined_error,
+            )
+        return outcome
+
+    def _settle_child_worker(
+        self,
+        worker: ChildWorker,
+        outcome: ManagerChildDispatchOutcome,
+    ) -> None:
+        child_run = worker.child_run
+        child_session = worker.child_session
+        mailbox = worker.mailbox
+        assignment_id = worker.reservation.assignment_id
+        try:
+            if assignment_id is not None:
+                mailbox.mark_phase(assignment_id, "settling", child_run=child_run)
+
+            needs_explicit_reset = self._begin_owner_settlement_transition(child_run)
+            if needs_explicit_reset:
+                outcome = self._perform_owner_explicit_abort_reset(
+                    child_run,
+                    child_session,
+                    outcome,
+                    mailbox=mailbox,
+                    assignment_id=assignment_id,
+                )
+
+            if outcome.error:
+                sanitized_error = self._sanitize_child_error_text(
+                    outcome.error,
+                    child_session_id=child_run.child_run_id,
+                    manager_session_id=child_run.manager_session_id,
+                    child_name=child_run.child_name,
+                )
+                if sanitized_error != outcome.error:
+                    child_run.error = sanitized_error
+                    outcome = ManagerChildDispatchOutcome(
+                        call_id=outcome.call_id,
+                        child_id=outcome.child_id,
+                        status=outcome.status,
+                        final_report=outcome.final_report,
+                        error=sanitized_error,
+                    )
+
+            worker.outcome = outcome
+            if assignment_id is not None:
+                mailbox.settle(
+                    assignment_id,
+                    outcome.status,
+                    outcome.final_report,
+                    outcome.error,
+                    child_run=child_run,
+                )
+        finally:
+            if assignment_id is not None:
+                with self._child_agent_lock:
+                    bucket = self._mailbox_workers.get(mailbox.run_id)
+                    if bucket is not None and bucket.get(assignment_id) is worker:
+                        bucket.pop(assignment_id, None)
+                        if not bucket:
+                            self._mailbox_workers.pop(mailbox.run_id, None)
+            child_run.settlement_done_event.set()
+            worker.done_event.set()
+
+    def _launch_child(
+        self,
+        manager_session: AgentSession,
+        reservation: Reservation,
+        task: str,
+        mailbox: AgentMailbox,
+        *,
+        orchestration_id: str | None = None,
+    ) -> ChildWorker:
+        assignment_id = reservation.assignment_id
+        if not assignment_id:
+            raise ValueError("reservation must carry an assignment_id to launch")
+
+        if mailbox.closed_for_stop or manager_session.check_aborted():
+            mailbox.rollback(assignment_id, count_as_rejected=False)
+            raise RuntimeError("run_closed")
+
+        child_run: ChildAgentRun | None = None
+        child_session: AgentSession | None = None
+        worker: ChildWorker | None = None
+        registered = False
+        try:
+            child_run = self._admit_child(
+                manager_session,
+                reservation.child_id,
+                task,
+                turn_dispatch_id=reservation.dispatch_id,
+                call_id=reservation.call_id,
+                assignment_id=assignment_id,
+                orchestration_id=orchestration_id,
+            )
+            child_session = child_run.child_session_identity
+            if child_session is None:
+                raise RuntimeError("admitted child run has no child session identity")
+
+            with self._child_agent_lock:
+                child_run.has_settlement_owner = True
+
+            child_endpoint = mailbox.activate(assignment_id, child_run)
+            child_run.mailbox_endpoint = child_endpoint
+
+            worker = ChildWorker(
+                child_run=child_run,
+                child_session=child_session,
+                reservation=reservation,
+                mailbox=mailbox,
+                child_endpoint=child_endpoint,
+                orchestration_id=orchestration_id,
+                start_gate=threading.Event(),
+                done_event=threading.Event(),
+            )
+
+            def _supervise_child() -> None:
+                outcome: ManagerChildDispatchOutcome | None = None
+                try:
+                    # Explicit child context only: never share manager's request ID,
+                    # abort scope, tool-call context, or top-level contextvars.
+                    current_session_context.clear()
+                    current_tool_call_context.clear()
+
+                    worker.start_gate.wait()
+
+                    if (
+                        mailbox.closed_for_stop
+                        or manager_session.check_aborted()
+                        or child_run.explicit_abort_requested
+                        or child_session.check_aborted()
+                    ):
+                        with self._child_agent_lock:
+                            child_run.lifecycle_state = "settling"
+                        child_run.status = "aborted"
+                        child_run.error = (
+                            child_run.abort_reason
+                            or "Child agent run was aborted before start"
+                        )
+                        child_run.completed_at = datetime.now()
+                        terminal_payload: dict[str, Any] = {
+                            "type": "aborted",
+                            "status": "aborted",
+                            "child_run_id": child_run.child_run_id,
+                            "call_id": reservation.call_id,
+                            "assignment_id": assignment_id,
+                            "error": child_run.error,
+                        }
+                        if orchestration_id is not None:
+                            terminal_payload["orchestration_id"] = orchestration_id
+                        try:
+                            self._record_child_terminal_event(child_run, terminal_payload)
+                        except BaseException as exc:
+                            logger.warning(
+                                "Pre-start child abort Hub terminal failed child_run_id=%s: %s",
+                                child_run.child_run_id,
+                                exc,
+                            )
+                        try:
+                            self._append_manager_child_update(
+                                manager_session,
+                                child_run,
+                                "aborted",
+                                error=child_run.error,
+                            )
+                        except BaseException as exc:
+                            logger.warning(
+                                "Pre-start child abort manager update failed child_run_id=%s: %s",
+                                child_run.child_run_id,
+                                exc,
+                            )
+                        finally:
+                            child_run.terminal_event.set()
+                        outcome = ManagerChildDispatchOutcome(
+                            call_id=reservation.call_id,
+                            child_id=reservation.child_id,
+                            status="aborted",
+                            final_report="",
+                            error=child_run.error or "Child agent run was aborted before start",
+                        )
+                        return
+
+                    mailbox.mark_running(assignment_id, child_run)
+                    outcome = asyncio.run(
+                        self._execute_admitted_child(
+                            child_run,
+                            manager_session=manager_session,
+                            suppress_projection_error=True,
+                        )
+                    )
+                except BaseException as exc:
+                    logger.warning(
+                        "Child supervisor thread failed child_run_id=%s assignment_id=%s: %s",
+                        child_run.child_run_id,
+                        assignment_id,
+                        exc,
+                    )
+                    if child_run.status not in CHILD_TERMINAL_STATUSES:
+                        child_run.status = "failed"
+                        child_run.error = str(exc)
+                    if not child_run.terminal_event.is_set():
+                        try:
+                            self._rollback_child_admission(
+                                child_run,
+                                child_session,
+                                anchor_visible=child_run.assignment_anchor_visible,
+                                error=child_run.error or str(exc),
+                            )
+                        except BaseException:
+                            pass
+                        child_run.terminal_event.set()
+                    outcome = ManagerChildDispatchOutcome(
+                        call_id=reservation.call_id,
+                        child_id=reservation.child_id,
+                        status=(
+                            child_run.status
+                            if child_run.status in CHILD_TERMINAL_STATUSES
+                            else "failed"
+                        ),
+                        final_report=child_run.final_report or "",
+                        error=child_run.error or str(exc),
+                    )
+                finally:
+                    if outcome is None:
+                        outcome = ManagerChildDispatchOutcome(
+                            call_id=reservation.call_id,
+                            child_id=reservation.child_id,
+                            status="failed",
+                            final_report="",
+                            error=child_run.error or "Child worker exited without outcome",
+                        )
+                    try:
+                        self._settle_child_worker(worker, outcome)
+                    finally:
+                        worker.done_event.set()
+
+            thread = threading.Thread(
+                target=_supervise_child,
+                name=f"child-supervisor-{reservation.child_id}-{assignment_id}",
+                daemon=True,
+            )
+            worker.thread = thread
+            with self._child_agent_lock:
+                self._mailbox_workers.setdefault(mailbox.run_id, {})[
+                    assignment_id
+                ] = worker
+                registered = True
+
+            thread.start()
+            return worker
+        except BaseException as exc:
+            if registered:
+                with self._child_agent_lock:
+                    bucket = self._mailbox_workers.get(mailbox.run_id)
+                    if bucket is not None and bucket.get(assignment_id) is worker:
+                        bucket.pop(assignment_id, None)
+                        if not bucket:
+                            self._mailbox_workers.pop(mailbox.run_id, None)
+            if child_run is not None and child_session is not None:
+                try:
+                    self._rollback_child_admission(
+                        child_run,
+                        child_session,
+                        anchor_visible=child_run.assignment_anchor_visible,
+                        error=str(exc),
+                    )
+                except BaseException as rb_exc:
+                    logger.warning(
+                        "Child launch rollback failed child_run_id=%s: %s",
+                        child_run.child_run_id,
+                        rb_exc,
+                    )
+                try:
+                    self._append_manager_child_update(
+                        manager_session,
+                        child_run,
+                        "failed",
+                        error=str(exc),
+                    )
+                except BaseException:
+                    pass
+            mailbox.rollback(
+                assignment_id,
+                count_as_rejected=(
+                    not mailbox.closed_for_stop and not manager_session.check_aborted()
+                ),
+            )
+            raise
+
+    def _close_mailbox_run(
+        self,
+        mailbox: AgentMailbox,
+        *,
+        workers: dict[str, ChildWorker] | None = None,
+        cancel: bool = True,
+    ) -> None:
+        """Close mailbox admission, cancel active owned children if requested, and join supervisors."""
+        mailbox.close_for_stop()
+
+        tracked_workers: dict[str, ChildWorker] = {}
+        with self._child_agent_lock:
+            runner_bucket = self._mailbox_workers.get(mailbox.run_id)
+            if runner_bucket:
+                tracked_workers.update(runner_bucket)
+        if workers:
+            tracked_workers.update(workers)
+
+        for worker in tracked_workers.values():
+            worker.release_start_gate()
+
+        for view in mailbox.active_assignments_snapshot():
+            if view.phase == "reserved" and view.assignment_id not in tracked_workers:
+                mailbox.rollback(view.assignment_id, count_as_rejected=False)
+
+        if cancel:
+            active_assignment_ids = {
+                view.assignment_id for view in mailbox.active_assignments_snapshot()
+            }
+            child_sessions_to_abort: dict[str, AgentSession] = {}
+            for assignment_id, worker in tracked_workers.items():
+                if (
+                    assignment_id not in active_assignment_ids
+                    and worker.done_event.is_set()
+                ):
+                    continue
+                worker.child_endpoint.inbox.close()
+                child_session = worker.child_session
+                if child_session is not None:
+                    child_sessions_to_abort[child_session.session_id] = child_session
+
+            for view in mailbox.active_assignments_snapshot():
+                info = mailbox.get_assignment_info(view.assignment_id)
+                if info is not None and isinstance(info.child_run, ChildAgentRun):
+                    child_session = info.child_run.child_session_identity or self.sessions.get(
+                        info.child_run.child_run_id
+                    )
+                    if child_session is not None:
+                        child_sessions_to_abort[child_session.session_id] = child_session
+
+            captured_request_ids: list[str] = []
+            for child_session_id, child_session in child_sessions_to_abort.items():
+                self._cancel_mcp_scopes(child_session)
+                child_session.abort()
+                abort_manager.abort(child_session_id)
+                child_session.abort_active_runs()
+                req_id = self.get_current_request_id(child_session_id)
+                if req_id:
+                    captured_request_ids.append(req_id)
+
+            if captured_request_ids:
+                from ..llm_service import abort_request_by_id
+
+                sglang_url = (
+                    f"http://{self.config.sglang.host}:{self.config.sglang.port}"
+                )
+                for req_id in captured_request_ids:
+                    try:
+                        abort_request_by_id(
+                            req_id,
+                            sglang_url,
+                            fallback_to_abort_all=False,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Mailbox close targeted child abort failed request_id=%s: %s",
+                            req_id,
+                            exc,
+                        )
+
+        current = threading.current_thread()
+        for worker in tracked_workers.values():
+            thread = worker.thread
+            if thread is not None and thread is not current and thread.is_alive():
+                thread.join()
+
+        with self._child_agent_lock:
+            bucket = self._mailbox_workers.get(mailbox.run_id)
+            if bucket is not None:
+                for assignment_id, worker in list(bucket.items()):
+                    if worker.thread is None or not worker.thread.is_alive():
+                        bucket.pop(assignment_id, None)
+                if not bucket:
+                    self._mailbox_workers.pop(mailbox.run_id, None)
+
+    async def _dispatching_parallel_agent_for_session(
+        self,
+        manager_session: AgentSession,
+        child_id: str,
+        task: str,
+        *,
+        turn_dispatch_id: str,
+        call_id: str,
+        assignment_id: str | None = None,
+        orchestration_id: str | None = None,
+    ) -> ManagerChildDispatchOutcome:
+        child_run = self._admit_child(
+            manager_session,
+            child_id,
+            task,
+            turn_dispatch_id=turn_dispatch_id,
             call_id=call_id,
-            child_id=child_id,
-            status=child_run.status,
-            final_report=child_run.final_report or "",
-            error=child_run.error or "",
+            assignment_id=assignment_id,
+            orchestration_id=orchestration_id,
         )
+        with self._child_agent_lock:
+            child_run.has_settlement_owner = True
+        child_session = child_run.child_session_identity
+        outcome: ManagerChildDispatchOutcome | None = None
+        try:
+            outcome = await self._execute_admitted_child(
+                child_run,
+                manager_session=manager_session,
+                suppress_projection_error=False,
+            )
+            needs_explicit_reset = self._begin_owner_settlement_transition(child_run)
+            if needs_explicit_reset and child_session is not None:
+                outcome = self._perform_owner_explicit_abort_reset(
+                    child_run,
+                    child_session,
+                    outcome,
+                )
+            return outcome
+        finally:
+            if child_run.terminal_event.is_set():
+                needs_explicit_reset_on_err = self._begin_owner_settlement_transition(
+                    child_run
+                )
+                if needs_explicit_reset_on_err and child_session is not None:
+                    fallback_outcome = outcome or ManagerChildDispatchOutcome(
+                        call_id=call_id,
+                        child_id=child_id,
+                        status=(
+                            child_run.status
+                            if child_run.status in CHILD_TERMINAL_STATUSES
+                            else "aborted"
+                        ),
+                        final_report=child_run.final_report or "",
+                        error=child_run.error or "",
+                    )
+                    self._perform_owner_explicit_abort_reset(
+                        child_run,
+                        child_session,
+                        fallback_outcome,
+                    )
+            child_run.settlement_done_event.set()
 
     async def _run_child_agent_to_final_report(
         self, child_run: ChildAgentRun, session: AgentSession
@@ -5328,6 +7732,19 @@ class AgentRunner:
                 child_run.error = str(payload.get("error") or "Child agent failed")
                 break
             elif event_type == "aborted":
+                if (
+                    "".join(final_report_parts).strip()
+                    and child_run.mailbox_endpoint is not None
+                    and child_run.assignment_id is not None
+                    and (
+                        info := child_run.mailbox_endpoint._mailbox.get_assignment_info(
+                            child_run.assignment_id
+                        )
+                    )
+                    is not None
+                    and info.final_accepted
+                ):
+                    break
                 child_run.status = "aborted"
                 child_run.error = child_run.abort_reason or "Child agent run was aborted"
                 break
@@ -5462,14 +7879,16 @@ class AgentRunner:
         if profile_name == "manager_agent":
             selected_plan = tool_snapshot.manager_agent
             tools = _selected_business_tools(selected_plan)
-            # Keep the manager's pre-feature non-business profile policy.  Its
-            # only runtime control tool is mandatory dispatch, built below.
-            # In particular, business selection must not accidentally grant
-            # dynamically discovered MCP tools to the manager.
+            # Keep the manager's pre-feature non-business profile policy. Its
+            # runtime control tools are mandatory dispatch and manager-to-child
+            # mailbox send, built below before any MCP gateway tools.
             tools.append(self._build_dispatching_parallel_agent_tool(session))
+            tools.append(self._build_send_child_message_tool(session))
         elif profile_name == "basic_agent":
             selected_plan = tool_snapshot.basic_agent
             tools = _selected_business_tools(selected_plan)
+            if session is not None and session.is_child_context:
+                tools.append(self._build_send_manager_message_tool(session))
         else:
             selected_plan = None
             tools = self._filter_tools_for_profile(profile_name, available_tools)
@@ -5523,6 +7942,10 @@ class AgentRunner:
             "async_tool_timeout_threshold_seconds": float(
                 getattr(async_cfg, "timeout_threshold_seconds", 120.0)
             ),
+            "mailbox_config": getattr(
+                self.config.agent, "mailbox", AgentMailboxConfig()
+            ),
+            "agent_runner": self,
             "allowed_switch_targets": (
                 {"basic_agent"}
                 if profile_name == "coordinator_2"
@@ -6758,6 +9181,20 @@ class AgentRunner:
                     }
                 )
                 continue
+            if isinstance(step, AgentMessageStep):
+                steps.append(
+                    {
+                        "type": "agent_message",
+                        "message_id": step.envelope.message_id,
+                        "assignment_id": step.envelope.assignment_id,
+                        "kind": step.envelope.kind,
+                        "sender": step.envelope.sender,
+                        "recipient": step.envelope.recipient,
+                        "status": step.envelope.status,
+                        "content": step.content,
+                    }
+                )
+                continue
             if isinstance(step, ActionStep):
                 step_info: dict = {"step_number": step.step_number}
                 if step.model_output:
@@ -6786,14 +9223,20 @@ class AgentRunner:
         raw_message = memory_turn.raw_content if memory_turn else message
         session_id = session.session_id
         run_scope_id = session.begin_run()
+        worker_started = threading.Event()
+        worker_done = threading.Event()
         try:
             def _run():
-                from .local_llm_model import _normal_turn_enable_thinking
-
-                reasoning_token = _normal_turn_enable_thinking.set(enable_thinking)
-                block_token = _task_context_block.set(block)
-                memory_token = _local_memory_turn.set(memory_turn)
+                worker_started.set()
+                reasoning_token = None
+                block_token = None
+                memory_token = None
                 try:
+                    from .local_llm_model import _normal_turn_enable_thinking
+
+                    reasoning_token = _normal_turn_enable_thinking.set(enable_thinking)
+                    block_token = _task_context_block.set(block)
+                    memory_token = _local_memory_turn.set(memory_turn)
                     current_session_context.set(session_id, run_scope_id)
                     self._bind_tool_runtime_context(
                         agent, session_id, run_scope_id, session.capability
@@ -6802,13 +9245,44 @@ class AgentRunner:
                     session.has_run = True
                     return agent.run(raw_message, reset=_should_reset, images=pil_images)
                 finally:
-                    _task_context_block.reset(block_token)
-                    _local_memory_turn.reset(memory_token)
-                    _normal_turn_enable_thinking.reset(reasoning_token)
+                    if block_token is not None:
+                        _task_context_block.reset(block_token)
+                    if memory_token is not None:
+                        _local_memory_turn.reset(memory_token)
+                    if reasoning_token is not None:
+                        from .local_llm_model import _normal_turn_enable_thinking
+
+                        _normal_turn_enable_thinking.reset(reasoning_token)
                     current_session_context.clear()
+                    session.finish_run(run_scope_id)
+                    worker_done.set()
 
             loop = asyncio.get_event_loop()
-            result = await loop.run_in_executor(None, _run)
+            future = loop.run_in_executor(None, _run)
+            try:
+                result = await asyncio.shield(future)
+            except asyncio.CancelledError:
+                self.abort_session(session_id)
+                run_abort_manager.abort(run_scope_id)
+                try:
+                    agent.interrupt_switch = True
+                except Exception:
+                    pass
+                if not worker_started.is_set() and future.cancel():
+                    raise
+                while not worker_done.is_set():
+                    try:
+                        if not future.done():
+                            await asyncio.shield(future)
+                        else:
+                            await asyncio.sleep(0.01)
+                    except asyncio.CancelledError:
+                        continue
+                    except BaseException:
+                        if worker_done.is_set():
+                            break
+                        await asyncio.sleep(0.01)
+                raise
             session.has_shared_history = True
             return {
                 "session_id": session.session_id,
@@ -6816,7 +9290,8 @@ class AgentRunner:
                 "steps": self._extract_sync_steps(agent),
             }
         finally:
-            session.finish_run(run_scope_id)
+            if not worker_started.is_set():
+                session.finish_run(run_scope_id)
 
     async def _run_basic_stream(
         self,
@@ -6838,6 +9313,7 @@ class AgentRunner:
         queue: asyncio.Queue[dict | None] = asyncio.Queue()
         timeline_sink = (loop, queue)
         session.timeline_event_sinks.append(timeline_sink)
+        worker_completed = threading.Event()
 
         def _run_agent():
             from .local_llm_model import _normal_turn_enable_thinking
@@ -6862,6 +9338,7 @@ class AgentRunner:
             streamed_chat_content_parts: list[str] = []
             pending_secondary_handoff: SecondaryHandoffRequest | None = None
             stream_aborted = False
+            run_completed = False
 
             def _chat_bubble_already_ends_with(text: str | None) -> bool:
                 if not text:
@@ -7019,6 +9496,7 @@ class AgentRunner:
             agent_state = getattr(agent, "state", None)
             if isinstance(agent_state, dict):
                 baseline_state = deepcopy(agent_state)
+            agent_stream = None
 
             try:
                 current_session_context.set(session_id, run_scope_id)
@@ -7057,7 +9535,7 @@ class AgentRunner:
                             step_output, "_interrupted_by_stop", False
                         ):
                             stream_aborted = True
-                        if session.check_aborted() or stream_aborted:
+                        if (session.check_aborted() or stream_aborted) and not run_completed:
                             if not aborting:
                                 aborting = True
                                 logger.info(
@@ -7146,6 +9624,10 @@ class AgentRunner:
                                 },
                             )
 
+                        elif isinstance(step_output, AgentMessageStep):
+                            _flush_pending_streamed_thought()
+                            continue
+
                         elif isinstance(step_output, SecondaryHandoffRequest):
                             _flush_pending_streamed_thought()
                             pending_secondary_handoff = step_output
@@ -7227,6 +9709,17 @@ class AgentRunner:
                                     },
                                 )
 
+                            if (
+                                getattr(step_output, "is_final_answer", False)
+                                and step_output.error is None
+                                and not isinstance(
+                                    step_output.action_output, SecondaryHandoffRequest
+                                )
+                                and not use_chat_bubble_timeline
+                            ):
+                                run_completed = True
+                                worker_completed.set()
+
                             if _pending_final_content and not use_chat_bubble_timeline:
                                 _emit_pending_final_content_if_needed()
 
@@ -7236,6 +9729,8 @@ class AgentRunner:
                             if getattr(step_output, "_paused_without_tool_call", False):
                                 _flush_pending_streamed_thought()
                                 continue
+                            run_completed = True
+                            worker_completed.set()
                             _flush_pending_streamed_thought()
                             output_str = (
                                 str(step_output.output)
@@ -7255,7 +9750,9 @@ class AgentRunner:
                         queue.put_nowait, {"type": "error", "error": safe_error}
                     )
             finally:
-                is_aborted = bool(session.check_aborted() or stream_aborted)
+                is_aborted = (not run_completed) and bool(
+                    session.check_aborted() or stream_aborted
+                )
                 try:
                     try:
                         _flush_pending_streamed_thought()
@@ -7307,6 +9804,15 @@ class AgentRunner:
                             redact_data_urls(flush_exc),
                         )
                     finally:
+                        if agent_stream is not None and hasattr(agent_stream, "close"):
+                            try:
+                                agent_stream.close()
+                            except Exception as close_exc:
+                                logger.warning(
+                                    "Session %s 关闭 agent_stream 失败: %s",
+                                    session_id,
+                                    redact_data_urls(close_exc),
+                                )
                         if is_aborted:
                             session.rollback_run_state(
                                 baseline_step_count=baseline_step_count,
@@ -7321,6 +9827,8 @@ class AgentRunner:
                             except RuntimeError:
                                 pass
                 finally:
+                    if run_completed and session.check_aborted():
+                        session.clear_abort()
                     current_session_context.clear()
                     abort_manager.cleanup(session_id)
                     session.finish_run(run_scope_id)
@@ -7345,7 +9853,7 @@ class AgentRunner:
         # finishing here would let a new run overlap stale native fetch work.
         try:
             while True:
-                if session.check_aborted():
+                if session.check_aborted() and not worker_completed.is_set():
                     accepted_event = memory_turn.take_event() if memory_turn else None
                     if accepted_event is not None:
                         yield f"data: {json.dumps(accepted_event, ensure_ascii=False)}\n\n"
@@ -7356,6 +9864,21 @@ class AgentRunner:
 
                 if session.check_answer_now():
                     logger.info(f"Session {session_id} 检测到 answer_now 信号")
+                    try:
+                        agent.interrupt_switch = True
+                    except Exception:
+                        pass
+                    active_mailbox = getattr(session, "_active_mailbox", None)
+                    if active_mailbox is not None:
+                        active_mailbox.close_for_stop()
+                    active_child_ep = getattr(
+                        session, "_active_child_mailbox_endpoint", None
+                    )
+                    if active_child_ep is not None:
+                        active_child_ep.inbox.wake()
+                    async_mgr = getattr(agent, "_active_async_tool_manager", None)
+                    if async_mgr is not None:
+                        async_mgr.inbox.wake()
                     accumulated = ""
                     if hasattr(agent, "memory") and agent.memory:
                         for step in agent.memory.steps:
@@ -8502,6 +11025,8 @@ class AgentRunner:
             except RuntimeError:
                 pass
         session.timeline_event_sinks = []
+        with session._run_lock:
+            session._published_agent_message_events.clear()
         session.accumulated_content = ""
         session.accumulated_thought = ""
 
@@ -8591,6 +11116,14 @@ class AgentRunner:
                 session.abort()
                 abort_manager.abort(session_id)
                 session.abort_active_runs()
+                active_mailbox = getattr(session, "_active_mailbox", None)
+                if active_mailbox is not None:
+                    active_mailbox.close_for_stop()
+                active_child_ep = getattr(
+                    session, "_active_child_mailbox_endpoint", None
+                )
+                if active_child_ep is not None:
+                    active_child_ep.inbox.wake()
 
                 child_runs, child_session_ids = self._manager_child_snapshot(session_id)
                 for child_run in child_runs:
@@ -8610,6 +11143,11 @@ class AgentRunner:
                     child_session.abort()
                     abort_manager.abort(child_session.session_id)
                     child_session.abort_active_runs()
+                    child_ep = getattr(
+                        child_session, "_active_child_mailbox_endpoint", None
+                    )
+                    if child_ep is not None:
+                        child_ep.inbox.wake()
 
                 await asyncio.gather(
                     *(
@@ -8634,11 +11172,18 @@ class AgentRunner:
                 for child_run in child_runs:
                     if child_run.status not in CHILD_TERMINAL_STATUSES:
                         barriers.append(asyncio.to_thread(child_run.terminal_event.wait))
+                    if (
+                        child_run.has_settlement_owner
+                        and not child_run.settlement_done_event.is_set()
+                    ):
+                        barriers.append(
+                            asyncio.to_thread(child_run.settlement_done_event.wait)
+                        )
                 await asyncio.gather(*barriers)
 
                 # The manager barrier prevents new dispatches. Include any child
                 # metadata created between the initial abort and that barrier.
-                _, final_child_session_ids = self._manager_child_snapshot(session_id)
+                late_child_runs, final_child_session_ids = self._manager_child_snapshot(session_id)
                 late_abort_requests = []
                 late_barriers = []
                 for child_session_id in final_child_session_ids:
@@ -8657,6 +11202,11 @@ class AgentRunner:
                         child_session.abort()
                         abort_manager.abort(child_session.session_id)
                         child_session.abort_active_runs()
+                        child_ep = getattr(
+                            child_session, "_active_child_mailbox_endpoint", None
+                        )
+                        if child_ep is not None:
+                            child_ep.inbox.wake()
                         late_abort_requests.append(
                             self._targeted_abort_disposal_request(
                                 child_session.session_id, late_request_id
@@ -8667,6 +11217,21 @@ class AgentRunner:
                                 child_session.wait_for_disposal_barrier,
                                 late_scopes,
                             )
+                        )
+                for child_run in late_child_runs:
+                    if (
+                        child_run.status not in CHILD_TERMINAL_STATUSES
+                        and not child_run.terminal_event.is_set()
+                    ):
+                        late_barriers.append(
+                            asyncio.to_thread(child_run.terminal_event.wait)
+                        )
+                    if (
+                        child_run.has_settlement_owner
+                        and not child_run.settlement_done_event.is_set()
+                    ):
+                        late_barriers.append(
+                            asyncio.to_thread(child_run.settlement_done_event.wait)
                         )
                 if late_abort_requests:
                     await asyncio.gather(*late_abort_requests)
@@ -9004,6 +11569,10 @@ class AgentRunner:
                 messages.append(
                     Message(role="user", content=projected_async_result_content(step))
                 )
+            elif isinstance(step, AgentMessageStep):
+                messages.append(
+                    Message(role="user", content=projected_agent_message(step))
+                )
             elif isinstance(step, ActionStep):
                 if getattr(step, "model_output", None):
                     messages.append(Message(role="assistant", content=step.model_output))
@@ -9284,11 +11853,46 @@ class AgentRunner:
             body = canonicalize_model_messages(session.last_compactable_llm_messages)
             if getattr(session, "tool_protocol", "legacy_text") == "qwen35-native":
                 body = self._append_native_compact_committed_tail(session, body)
-            logger.info(
-                f"[compact-cache-first-source] origin=last_compactable_llm_messages "
-                f"agent_name={session.last_compactable_agent_name} messages={len(body)}"
+                logger.info(
+                    f"[compact-cache-first-source] origin=last_compactable_llm_messages "
+                    f"agent_name={session.last_compactable_agent_name} messages={len(body)}"
+                )
+                return body
+            combined_snapshot_text = "\n".join(
+                self._context_content_to_text(msg.content) for msg in body
             )
-            return body
+            agent = self._get_runtime_agent(session)
+            memory_steps = getattr(getattr(agent, "memory", None), "steps", ()) or ()
+            expected_counts: dict[str, int] = {}
+            for step in memory_steps:
+                if isinstance(step, AgentMessageStep):
+                    expected_text = projected_agent_message(step)
+                elif isinstance(step, AsyncToolResultStep):
+                    expected_text = projected_async_result_content(step)
+                else:
+                    continue
+                if expected_text:
+                    expected_counts[expected_text] = (
+                        expected_counts.get(expected_text, 0) + 1
+                    )
+            legacy_stale = any(
+                combined_snapshot_text.count(expected_text) < needed_count
+                for expected_text, needed_count in expected_counts.items()
+            )
+            if not legacy_stale:
+                logger.info(
+                    f"[compact-cache-first-source] origin=last_compactable_llm_messages "
+                    f"agent_name={session.last_compactable_agent_name} messages={len(body)}"
+                )
+                return body
+            logger.info(
+                "[compact-cache-first-source] invalidating stale legacy snapshot "
+                "missing committed mailbox/async notification(s)"
+            )
+            session.last_compactable_llm_messages = None
+            session.last_compactable_llm_tools = None
+            session.last_compactable_memory_steps = None
+            session.last_compactable_agent_name = None
         native = getattr(session, "tool_protocol", "legacy_text") == "qwen35-native"
         chat_messages = list(session.agent.write_memory_to_messages(
             computer_use_history_stage=None, consume_tool_images=False, committed_results_only=True)
@@ -10326,6 +12930,8 @@ class AgentRunner:
                     },
                 )
                 continue
+            if isinstance(step, AgentMessageStep):
+                continue
             if isinstance(step, ActionStep):
                 # 发送思维过程
                 if step.model_output and isinstance(step.model_output, str):
@@ -10524,6 +13130,14 @@ class AgentRunner:
             session.abort()
             abort_manager.abort(session_id)
             session.abort_active_runs()
+            active_mailbox = getattr(session, "_active_mailbox", None)
+            if active_mailbox is not None:
+                active_mailbox.close_for_stop()
+            active_child_ep = getattr(
+                session, "_active_child_mailbox_endpoint", None
+            )
+            if active_child_ep is not None:
+                active_child_ep.inbox.wake()
             active_child_session_ids: list[str] = []
             captured_child_request_ids: list[str] = []
             with self._child_agent_lock:
@@ -10569,6 +13183,11 @@ class AgentRunner:
                 child_session.abort()
                 abort_manager.abort(child_session_id)
                 child_session.abort_active_runs()
+                child_ep = getattr(
+                    child_session, "_active_child_mailbox_endpoint", None
+                )
+                if child_ep is not None:
+                    child_ep.inbox.wake()
                 child_request_id = self.get_current_request_id(child_session_id)
                 if child_request_id:
                     captured_child_request_ids.append(child_request_id)
@@ -10605,6 +13224,17 @@ class AgentRunner:
         session = self.sessions.get(session_id)
         if session:
             session.request_answer_now()
+            active_mailbox = getattr(session, "_active_mailbox", None)
+            if active_mailbox is not None:
+                active_mailbox.close_for_stop()
+            active_child_ep = getattr(
+                session, "_active_child_mailbox_endpoint", None
+            )
+            if active_child_ep is not None:
+                active_child_ep.inbox.wake()
+            async_mgr = getattr(session.agent, "_active_async_tool_manager", None)
+            if async_mgr is not None:
+                async_mgr.inbox.wake()
             logger.info(f"Session {session_id} 已请求立即返回答案")
             return True
         return False

@@ -349,9 +349,11 @@ async def test_accepted_vision_image_and_tool_text_omissions_coexist(tmp_path, p
     assert not session.run_in_progress
 
 
-def test_native_successful_dispatch_blackboard_retains_failed_sibling_feedback(tmp_path):
+def test_native_mailbox_receipts_and_failed_report_retained_while_completed_omitted(tmp_path):
     from smolagents.models import ChatMessage
     from smolagents.tools import Tool
+    from backend.agent.agent_mailbox import AgentMailbox, Envelope
+    from backend.agent.agent_messages import AgentMessageStep, format_notification
 
     class Success(Tool):
         name = 'feedback_ok'
@@ -362,28 +364,101 @@ def test_native_successful_dispatch_blackboard_retains_failed_sibling_feedback(t
             return LONG
 
     runner, session, service = context(tmp_path, 'qwen35-native')
-    agent = runner._build_profile_agent('manager_agent',session=session)
+    agent = runner._build_profile_agent('manager_agent', session=session)
     agent.tools['feedback_ok'] = Success()
     session.agent = session.active_agent = agent
     session.current_agent_name = 'manager_agent'
-    transcript = ('<tool_call><function=dispatching_parallel_agent><parameter=child_id>invalid/child</parameter>'
-        '<parameter=task>Inspect source A carefully and report.</parameter></function></tool_call>'
-        '<tool_call><function=feedback_ok></function></tool_call>'
-        '<tool_call><function=dispatching_parallel_agent><parameter=child_id>good-child</parameter>'
-        '<parameter=task>Inspect source B carefully and report.</parameter></function></tool_call>')
-    resolution = agent.model._resolve_assistant_control(transcript,None,agent.tools_and_managed_agents)
-    assert len(resolution.tool_calls) == 3
-    step = ActionStep(step_number=1,timing=Timing(start_time=1.))
-    list(agent.process_tool_calls(ChatMessage(role='assistant',content='',tool_calls=list(resolution.tool_calls)),step))
-    session.agent.memory.steps.append(step)
-    assert [r.status for r in step.canonical_tool_results] == ['failed','completed','completed']
-    shared = step.canonical_tool_results[-1].content
-    assert 'Status: failed' in shared
-    assert 'Status: completed' in shared
-    assert 'Done.' in shared  # The real child runner completed against fixture inference.
-    runner._omit_historical_tool_feedback(session)
-    body = messages(session)
-    tools = [m for m in body if m.role == 'tool']
-    assert tools[-1].content == shared
-    assert LONG not in text_content(body)  # Independent successful ordinary tool still omitted.
-    assert 'feedback omitted by configuration' in tools[1].content
+    mailbox = AgentMailbox(
+        owner=session,
+        run_id='omission-test-run',
+        limit=2,
+        config=runner.config.agent.mailbox,
+    )
+    agent._active_mailbox = mailbox
+    agent._active_mailbox_endpoint = mailbox.manager
+    agent._assignments_pending_receipt = set()
+    agent._assignment_receipt_recorded = set()
+    agent._assignment_progress = {}
+    agent._dispatch_groups = {}
+    agent._active_child_workers = {}
+    session._active_mailbox = mailbox
+    try:
+        transcript = (
+            '<tool_call><function=dispatching_parallel_agent><parameter=child_id>invalid/child</parameter>'
+            '<parameter=task>Inspect source A carefully and report.</parameter></function></tool_call>'
+            '<tool_call><function=feedback_ok></function></tool_call>'
+            '<tool_call><function=dispatching_parallel_agent><parameter=child_id>good-child</parameter>'
+            '<parameter=task>Inspect source B carefully and report.</parameter></function></tool_call>'
+        )
+        resolution = agent.model._resolve_assistant_control(transcript, None, agent.tools_and_managed_agents)
+        assert len(resolution.tool_calls) == 3
+        step = ActionStep(step_number=1, timing=Timing(start_time=1.))
+        list(agent.process_tool_calls(ChatMessage(role='assistant', content='', tool_calls=list(resolution.tool_calls)), step))
+        session.agent.memory.steps.append(step)
+        assert [r.status for r in step.canonical_tool_results] == ['failed', 'completed', 'running']
+        failed_receipt = step.canonical_tool_results[0].content
+        running_receipt = step.canonical_tool_results[2].content
+        runner._close_mailbox_run(mailbox, workers=agent._active_child_workers, cancel=False)
+
+        failed_env = Envelope(
+            message_id='m-fail',
+            seq=1,
+            assignment_id='a-fail',
+            dispatch_id='d-1',
+            call_id='c-1',
+            sender='bad-child',
+            recipient='manager',
+            kind='result',
+            body=LONG,
+            status='failed',
+            error='child exploded',
+        )
+        completed_env = Envelope(
+            message_id='m-ok',
+            seq=2,
+            assignment_id='a-ok',
+            dispatch_id='d-1',
+            call_id='c-2',
+            sender='good-child',
+            recipient='manager',
+            kind='result',
+            body=LONG,
+            status='completed',
+        )
+        failed_step = AgentMessageStep(
+            envelope=failed_env,
+            content=format_notification(failed_env),
+            timing=Timing(start_time=2., end_time=2.),
+        )
+        completed_step = AgentMessageStep(
+            envelope=completed_env,
+            content=format_notification(completed_env),
+            timing=Timing(start_time=3., end_time=3.),
+        )
+        session.agent.memory.steps.extend([failed_step, completed_step])
+
+        runner._omit_historical_tool_feedback(session)
+        body = messages(session)
+        tools = [m for m in body if m.role == 'tool']
+        assert tools[0].content == failed_receipt
+        assert tools[2].content == running_receipt
+        assert 'feedback omitted by configuration' in tools[1].content
+
+        user_texts = [
+            m.content if isinstance(m.content, str) else '\n'.join(
+                str(part.get('text', '')) for part in (m.content or []) if isinstance(part, dict)
+            )
+            for m in body
+            if m.role == 'user'
+        ]
+        failed_msg = next(t for t in user_texts if 'id="m-fail"' in t)
+        completed_msg = next(t for t in user_texts if 'id="m-ok"' in t)
+        assert 'child exploded' in failed_msg and 'feedback omitted by configuration' not in failed_msg
+        assert 'feedback omitted by configuration' in completed_msg
+        assert 'assignment="a-ok"' in completed_msg and 'status="completed"' in completed_msg
+        assert completed_step.envelope.body == LONG
+    finally:
+        runner._close_mailbox_run(mailbox, workers=agent._active_child_workers, cancel=True)
+        session._active_mailbox = None
+        agent._active_mailbox = None
+        agent._active_mailbox_endpoint = None

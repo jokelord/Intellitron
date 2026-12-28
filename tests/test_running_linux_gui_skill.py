@@ -49,7 +49,12 @@ def test_agent_prompt_delegates_gui_resolution_to_skill(profile: str) -> None:
         tool.name for tool in agent.tools_and_managed_agents
         if not isinstance(tool, MCPGatewayTool)
     } == (
-        {"exec_command", "dispatching_parallel_agent", "final_answer"}
+        {
+            "exec_command",
+            "dispatching_parallel_agent",
+            "send_child_message",
+            "final_answer",
+        }
         if profile == "manager_agent" else {"exec_command", "final_answer"}
     )
     assert prompt.count("final_answer") == 1

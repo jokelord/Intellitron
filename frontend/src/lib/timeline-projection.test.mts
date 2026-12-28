@@ -819,3 +819,95 @@ test('shared disclosure distinguishes model XML from API payload with legacy lab
   const componentSource = await readFile(path.join(testDir, '../components/AgentStepDisplay.tsx'), 'utf8');
   assert.match(componentSource, /step\.raw_tool_call_source === 'provider_payload'\s*\? '查看 API 工具调用'\s*:\s*'查看原始工具调用'/);
 });
+
+test('agent mail merges once per assignment', () => {
+  const msgEvent = {
+    kind: 'agent_message',
+    source: 'basic_agent',
+    message_id: 'm8',
+    mailbox_seq: 8,
+    assignment_id: 'job-2',
+    dispatch_id: 'd1',
+    call_id: 'c2',
+    orchestration_id: 'o1',
+    child_run_id: 'child-session-id',
+    child_name: 'reader-b',
+    direction: 'child_to_manager',
+    message_kind: 'question',
+    delivery_state: 'delivered',
+    text: 'Should I verify the legacy protocol too?',
+  };
+  const projected = projectTimelineEvent(msgEvent);
+  assert.equal(projected.kind, 'agent_message');
+
+  // Malformed agent_message is ignored.
+  assert.deepEqual(projectTimelineEvent({ kind: 'agent_message', message_id: '' }), { kind: 'noop' });
+
+  const h = timelineHarness();
+  // Delivered arrives BEFORE queued, and before card update!
+  h.handlers.onTimelineEvent(msgEvent);
+  h.handlers.onTimelineEvent({ ...msgEvent, delivery_state: 'queued' });
+  h.handlers.onTimelineEvent({
+    kind: 'manager_child_agent_update',
+    dispatch_id: 'd1',
+    call_id: 'c2',
+    assignment_id: 'job-2',
+    orchestration_id: 'o1',
+    child_run_id: 'child-session-id',
+    child_name: 'reader-b',
+    status: 'completed',
+    final_preview: 'Done preview',
+  });
+  // Out-of-order stale pending update must not regress completed status or drop messages.
+  h.handlers.onTimelineEvent({
+    kind: 'manager_child_agent_update',
+    dispatch_id: 'd1',
+    call_id: 'c2',
+    assignment_id: 'job-2',
+    orchestration_id: 'o1',
+    child_run_id: 'child-session-id',
+    child_name: 'reader-b',
+    status: 'pending',
+  });
+  // Second assignment reuses same child_run_id and same call_id under a new dispatch/assignment.
+  h.handlers.onTimelineEvent({
+    kind: 'manager_child_agent_update',
+    dispatch_id: 'd2',
+    call_id: 'c2',
+    assignment_id: 'job-3',
+    orchestration_id: 'o2',
+    child_run_id: 'child-session-id',
+    child_name: 'reader-b',
+    status: 'running',
+  });
+
+  const assistant = h.messages().find((m) => m.id === h.run.assistantMessageId)!;
+  const first = assistant.managerDispatches?.d1?.[0]!;
+  const second = assistant.managerDispatches?.d2?.[0]!;
+  assert.deepEqual(first.messages?.map((m) => m.messageId), ['m8']);
+  assert.equal(first.messages?.[0].deliveryState, 'delivered');
+  assert.equal(second.messages?.length ?? 0, 0);
+  assert.equal(first.status, 'completed');
+});
+
+test('old call ID cannot hijack a new card', () => {
+  const step1 = {
+    step_type: 'orchestration' as const,
+    orchestration_type: 'plan' as const,
+    orchestration_id: 'o1',
+    stages: [{ stage_id: 0, parallel: false, tools: [{ call_id: 'c1', name: 'dispatching_parallel_agent', args: {}, status: 'completed' as const }] }],
+  };
+  const step2 = {
+    step_type: 'orchestration' as const,
+    orchestration_type: 'plan' as const,
+    orchestration_id: 'o2',
+    stages: [{ stage_id: 0, parallel: false, tools: [{ call_id: 'c1', name: 'dispatching_parallel_agent', args: {}, status: 'running' as const }] }],
+  };
+  const dispatches = {
+    d1: [{ dispatchId: 'd1', callId: 'c1', assignmentId: 'job-1', orchestrationId: 'o1', childRunId: 'child-1', childName: 'reader-a', status: 'completed' as const }],
+    d2: [{ dispatchId: 'd2', callId: 'c1', assignmentId: 'job-2', orchestrationId: 'o2', childRunId: 'child-1', childName: 'reader-a', status: 'running' as const }],
+  };
+  assert.deepEqual(getManagerDispatchesAfterOrchestrationStep(step1, dispatches).map(([id]) => id), ['d1']);
+  assert.deepEqual(getManagerDispatchesAfterOrchestrationStep(step2, dispatches).map(([id]) => id), ['d2']);
+});
+

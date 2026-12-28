@@ -3,9 +3,12 @@ Web search and fetch tools.
 """
 
 import asyncio
+import codecs
 import ipaddress
 import json
 import hashlib
+import logging
+import math
 import os
 import re
 import signal
@@ -29,6 +32,9 @@ import httpx
 from smolagents import tool
 
 from backend.config import get_config
+
+
+logger = logging.getLogger(__name__)
 
 
 class AbortError(Exception):
@@ -320,11 +326,13 @@ def _resolve_before_deadline(
 
 _BROWSER_PROFILES = {
     "desktop": {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
         "Accept-Encoding": "gzip, deflate, br",
-        "DNT": "1",
+        "sec-ch-ua": '"Chromium";v="134", "Not:A-Brand";v="24", "Google Chrome";v="134"',
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Windows"',
         "Connection": "keep-alive",
         "Upgrade-Insecure-Requests": "1",
         "Sec-Fetch-Dest": "document",
@@ -360,6 +368,8 @@ def _get_config() -> dict:
         "searxng_language": config.web_tools.searxng_language,
         "searxng_safe_search": config.web_tools.searxng_safe_search,
         "searxng_max_pages": config.web_tools.searxng_max_pages,
+        "searxng_max_concurrency": getattr(config.web_tools, "searxng_max_concurrency", 2),
+        "searxng_page_delay_seconds": getattr(config.web_tools, "searxng_page_delay_seconds", 0.3),
         "searxng_categories": config.web_tools.searxng_categories,
         "searxng_engines": config.web_tools.searxng_engines,
         "searxng_api_token": config.web_tools.searxng_api_token,
@@ -432,6 +442,9 @@ def _get_fetch_config() -> dict:
             "crawl4ai_retry_count": web_tools.crawl4ai_retry_count,
             "crawl4ai_enable_stealth": getattr(web_tools, "crawl4ai_enable_stealth", True),
             "crawl4ai_magic": getattr(web_tools, "crawl4ai_magic", False),
+            "crawl4ai_viewport_width": getattr(web_tools, "crawl4ai_viewport_width", 1366),
+            "crawl4ai_viewport_height": getattr(web_tools, "crawl4ai_viewport_height", 768),
+            "crawl4ai_user_agent": getattr(web_tools, "crawl4ai_user_agent", None),
         }
     except Exception:
         return {
@@ -470,6 +483,9 @@ def _get_fetch_config() -> dict:
             "crawl4ai_retry_count": 0,
             "crawl4ai_enable_stealth": True,
             "crawl4ai_magic": False,
+            "crawl4ai_viewport_width": 1366,
+            "crawl4ai_viewport_height": 768,
+            "crawl4ai_user_agent": None,
         }
 
 
@@ -549,6 +565,100 @@ def _normalize_searxng_result_url(url: str) -> str:
     )
 
 
+class _SearXNGResults(list):
+    """List of SearXNG results carrying deduplicated unresponsive engine diagnostics."""
+
+    def __init__(
+        self,
+        iterable=(),
+        unresponsive_engines: Sequence[tuple[str, str]] = (),
+    ):
+        super().__init__(iterable)
+        self.unresponsive_engines: list[tuple[str, str]] = list(unresponsive_engines)
+
+
+def _extract_searxng_unresponsive_engines(payload: dict) -> list[tuple[str, str]]:
+    """Parse and deduplicate SearXNG unresponsive_engines entries while preserving order."""
+    raw = payload.get("unresponsive_engines")
+    if not isinstance(raw, list):
+        return []
+
+    entries: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for item in raw:
+        engine = ""
+        reason = ""
+        if isinstance(item, (list, tuple)):
+            if not item:
+                continue
+            engine = str(item[0] or "").strip()
+            if len(item) >= 2:
+                reason = str(item[1] or "").strip()
+        elif isinstance(item, str):
+            engine = item.strip()
+        elif isinstance(item, dict):
+            engine = str(item.get("engine") or item.get("name") or "").strip()
+            reason = str(item.get("reason") or item.get("error") or "").strip()
+        else:
+            continue
+        if not engine:
+            continue
+        pair = (engine, reason)
+        if pair not in seen:
+            seen.add(pair)
+            entries.append(pair)
+    return entries
+
+
+def _format_unresponsive_engines(entries: Sequence[tuple[str, str]]) -> str:
+    """Format deduplicated (engine, reason) diagnostics concisely."""
+    formatted: list[str] = []
+    for engine, reason in entries:
+        if reason:
+            formatted.append(f"{engine} ({reason})")
+        else:
+            formatted.append(engine)
+    return ", ".join(formatted)
+
+
+_DEFAULT_SEARXNG_MAX_CONCURRENCY = 2
+_searxng_sem_condition = threading.Condition(threading.Lock())
+_searxng_active = 0
+
+
+def _resolve_searxng_max_concurrency(cfg: Optional[dict] = None) -> int:
+    raw = cfg.get("searxng_max_concurrency") if isinstance(cfg, dict) else None
+    if raw is None or isinstance(raw, bool):
+        return _DEFAULT_SEARXNG_MAX_CONCURRENCY
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return _DEFAULT_SEARXNG_MAX_CONCURRENCY
+    return value if value > 0 else _DEFAULT_SEARXNG_MAX_CONCURRENCY
+
+
+def _try_acquire_searxng_slot(
+    max_concurrency: int = _DEFAULT_SEARXNG_MAX_CONCURRENCY,
+) -> bool:
+    """Attempt a non-blocking acquisition of a process-wide SearXNG request slot."""
+    global _searxng_active
+    limit = max(1, int(max_concurrency or _DEFAULT_SEARXNG_MAX_CONCURRENCY))
+    with _searxng_sem_condition:
+        if _searxng_active < limit:
+            _searxng_active += 1
+            return True
+        return False
+
+
+def _release_searxng_slot() -> None:
+    """Release a previously acquired process-wide SearXNG request slot."""
+    global _searxng_active
+    with _searxng_sem_condition:
+        if _searxng_active > 0:
+            _searxng_active -= 1
+        _searxng_sem_condition.notify_all()
+
+
 async def _fetch_searxng_page(
     query: str, timeout: float, cfg: dict, client: httpx.AsyncClient, pageno: int,
 ) -> list[dict[str, str]]:
@@ -569,7 +679,10 @@ async def _fetch_searxng_page(
             raise ValueError("expected JSON object")
     except ValueError as exc:
         raise RuntimeError("Search failed: SearXNG returned invalid JSON.") from exc
-    return _extract_searxng_results(payload)
+    return _SearXNGResults(
+        _extract_searxng_results(payload),
+        unresponsive_engines=_extract_searxng_unresponsive_engines(payload),
+    )
 
 
 async def _search_pages(
@@ -580,8 +693,31 @@ async def _search_pages(
         if check_abort and check_abort():
             raise AbortError("Search aborted by user")
 
+    max_concurrency = _resolve_searxng_max_concurrency(cfg)
+    try:
+        page_delay_seconds = float(cfg.get("searxng_page_delay_seconds") or 0.0)
+    except (TypeError, ValueError):
+        page_delay_seconds = 0.0
+    if not math.isfinite(page_delay_seconds) or page_delay_seconds < 0:
+        page_delay_seconds = 0.0
+
     seen = set()
     results = []
+    unresponsive_engines: list[tuple[str, str]] = []
+    seen_unresponsive: set[tuple[str, str]] = set()
+
+    def record_unresponsive(items) -> None:
+        for entry in getattr(items, "unresponsive_engines", ()) or ():
+            if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+                pair = (str(entry[0] or "").strip(), str(entry[1] or "").strip())
+            elif isinstance(entry, str) and entry.strip():
+                pair = (entry.strip(), "")
+            else:
+                continue
+            if pair[0] and pair not in seen_unresponsive:
+                seen_unresponsive.add(pair)
+                unresponsive_engines.append(pair)
+
     # Backend -> SearXNG is always direct. Only SearXNG proxies engine traffic.
     async with httpx.AsyncClient(
         trust_env=False, verify=bool(cfg.get("searxng_verify_tls", True)),
@@ -589,16 +725,42 @@ async def _search_pages(
     ) as client:
         for page in range(1, max(1, int(cfg.get("searxng_max_pages") or 1)) + 1):
             check_stop()
+            if page >= 2 and page_delay_seconds > 0:
+                delay_until = min(deadline, time.monotonic() + page_delay_seconds)
+                while True:
+                    check_stop()
+                    now = time.monotonic()
+                    if now >= deadline:
+                        break
+                    remaining_delay = delay_until - now
+                    if remaining_delay <= 0:
+                        break
+                    await asyncio.sleep(min(0.05, remaining_delay))
+
             now = time.monotonic()
             page_deadline = min(deadline, now + page_limit)
             if now >= page_deadline:
                 if results:
                     break
                 raise RuntimeError("Search failed: SearXNG request timed out.")
-            task = asyncio.create_task(
-                _fetch_searxng_page(query, min(page_limit, deadline - now), cfg, client, page)
-            )
+
+            slot_acquired = False
+            task = None
             try:
+                while not _try_acquire_searxng_slot(max_concurrency):
+                    check_stop()
+                    remaining = page_deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise RuntimeError("Search failed: SearXNG request timed out.")
+                    await asyncio.sleep(min(0.02, remaining))
+                slot_acquired = True
+                now = time.monotonic()
+                remaining_budget = page_deadline - now
+                if remaining_budget <= 0:
+                    raise RuntimeError("Search failed: SearXNG request timed out.")
+                task = asyncio.create_task(
+                    _fetch_searxng_page(query, min(page_limit, remaining_budget), cfg, client, page)
+                )
                 # The HTTP client's read timeout alone does not bound a stream
                 # of intermittent bytes. Stop closes the in-flight request too.
                 while not task.done():
@@ -618,15 +780,21 @@ async def _search_pages(
                     raise
                 break
             finally:
-                if not task.done():
-                    task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
+                if task is not None:
+                    if not task.done():
+                        task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                if slot_acquired:
+                    _release_searxng_slot()
 
+            record_unresponsive(items)
             previous_count = len(results)
+            stop_paging = False
             for item in items:
                 check_stop()
                 if time.monotonic() >= deadline:
-                    return results
+                    stop_paging = True
+                    break
                 key = _normalize_searxng_result_url(item.get("url", ""))
                 if not key or key in seen:
                     continue
@@ -635,10 +803,18 @@ async def _search_pages(
                 if on_result is not None:
                     on_result(item)
                 if len(results) >= max_results:
-                    return results
-            if len(results) == previous_count:
+                    stop_paging = True
+                    break
+            if stop_paging or len(results) == previous_count:
                 break
-    return results
+
+    if unresponsive_engines:
+        logger.warning(
+            "SearXNG reported unresponsive engines for query %r: %s",
+            query,
+            _format_unresponsive_engines(unresponsive_engines),
+        )
+    return _SearXNGResults(results, unresponsive_engines=unresponsive_engines)
 
 
 def _search_with_searxng(
@@ -1171,6 +1347,93 @@ def _terminate_and_reap_process(proc: subprocess.Popen) -> None:
         raise cleanup_error
 
 
+_CHARSET_ALIASES = {
+    "gb2312": "gb18030",
+    "gb_2312": "gb18030",
+    "gb_2312-80": "gb18030",
+    "gbk": "gb18030",
+    "csgb2312": "gb18030",
+    "x-gbk": "gb18030",
+}
+
+
+def _normalize_charset_name(charset: Optional[str]) -> Optional[str]:
+    if not charset:
+        return None
+    cleaned = charset.strip().strip("\"'").lower()
+    if not cleaned:
+        return None
+    cleaned = _CHARSET_ALIASES.get(cleaned, cleaned)
+    try:
+        codecs.lookup(cleaned)
+    except LookupError:
+        return None
+    return cleaned
+
+
+def _extract_charset_from_content_type(content_type: str) -> Optional[str]:
+    if not content_type:
+        return None
+    match = re.search(
+        r"charset\s*=\s*(?:\"([^\"]+)\"|'([^']+)'|([^\s;,]+))",
+        content_type,
+        re.IGNORECASE,
+    )
+    if not match:
+        return None
+    raw_charset = match.group(1) or match.group(2) or match.group(3)
+    return _normalize_charset_name(raw_charset)
+
+
+def _sniff_charset_from_html_head(raw_bytes: bytes) -> Optional[str]:
+    head = raw_bytes[:4096].decode("ascii", errors="ignore")
+    match = re.search(
+        r"<meta\b[^>]*\bcharset\s*=\s*(?:\"([^\"]+)\"|'([^']+)'|([^\s\"'/>;]+))",
+        head,
+        re.IGNORECASE,
+    )
+    if match:
+        raw_charset = match.group(1) or match.group(2) or match.group(3)
+        resolved = _normalize_charset_name(raw_charset)
+        if resolved:
+            return resolved
+    for meta_match in re.finditer(r"<meta\b[^>]*>", head, re.IGNORECASE):
+        tag = meta_match.group(0)
+        if re.search(r"http-equiv\s*=\s*['\"]?content-type['\"]?", tag, re.IGNORECASE):
+            content_match = re.search(
+                r"\bcontent\s*=\s*(?:\"([^\"]+)\"|'([^']+)')",
+                tag,
+                re.IGNORECASE,
+            )
+            if content_match:
+                content_val = content_match.group(1) or content_match.group(2) or ""
+                resolved = _extract_charset_from_content_type(content_val)
+                if resolved:
+                    return resolved
+    return None
+
+
+def _decode_http_body(raw_bytes: bytes, content_type: str = "") -> str:
+    """Decode HTTP body bytes via Content-Type charset, HTML meta charset, or UTF-8/GB18030 fallback."""
+    if not raw_bytes:
+        return ""
+    charset = _extract_charset_from_content_type(content_type)
+    normalized_ct = _normalize_content_type(content_type)
+    if not charset and (
+        not normalized_ct or "html" in normalized_ct or "xml" in normalized_ct
+    ):
+        charset = _sniff_charset_from_html_head(raw_bytes)
+    if charset:
+        return raw_bytes.decode(charset, errors="replace")
+    try:
+        return raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        try:
+            return raw_bytes.decode("gb18030")
+        except UnicodeDecodeError:
+            return raw_bytes.decode("utf-8", errors="replace")
+
+
 def _parse_curl_fetch_output(
     stdout: str,
     requested_url: str,
@@ -1293,7 +1556,10 @@ def _fetch_with_curl(
                     continue
 
             try:
-                body = Path(body_path).read_bytes().decode("utf-8", errors="replace")
+                raw_body_bytes = Path(body_path).read_bytes()
+                body = _decode_http_body(
+                    raw_body_bytes, meta_only.get("content_type", "")
+                )
             except (FileNotFoundError, OSError):
                 body = ""
             response = dict(meta_only, body=body)
@@ -1783,13 +2049,58 @@ def _merge_block_markers(extra_markers: Optional[list[str]]) -> list[str]:
     return markers
 
 
+_BLOCK_PAGE_MAX_VISIBLE_CHARS = 2000
+_RAW_HTML_CHALLENGE_MARKERS = (
+    "cf-browser-verification",
+    "/cdn-cgi/challenge-platform/",
+    'id="challenge-form"',
+    "id='challenge-form'",
+)
+_RAW_HTML_CHALLENGE_TITLE_PATTERNS = (
+    re.compile(r"<title[^>]*>\s*just a moment\.\.\.\s*</title>", re.IGNORECASE),
+    re.compile(
+        r"<title[^>]*>\s*attention required!\s*\|\s*cloudflare\s*</title>",
+        re.IGNORECASE,
+    ),
+)
+_CLOUDFLARE_CHALLENGE_CUES = (
+    "attention required",
+    "checking your browser",
+    "ray id",
+    "ddos protection",
+    "sorry, you have been blocked",
+    "unable to access",
+    "security check",
+    "just a moment",
+    "verify you are human",
+    "enable javascript",
+    "access denied",
+    "captcha",
+    "bot check",
+    "please wait",
+)
+
+
+def _extract_visible_text_for_block_check(html: str) -> str:
+    """Strip scripts, styles, noscript/template blocks, comments, and tags to get visible text."""
+    text = html
+    text = re.sub(r"<!--.*?-->", " ", text, flags=re.DOTALL)
+    text = re.sub(r"<script\b[^>]*>.*?</script>", " ", text, flags=re.DOTALL | re.IGNORECASE)
+    text = re.sub(r"<style\b[^>]*>.*?</style>", " ", text, flags=re.DOTALL | re.IGNORECASE)
+    text = re.sub(r"<noscript\b[^>]*>.*?</noscript>", " ", text, flags=re.DOTALL | re.IGNORECASE)
+    text = re.sub(r"<template\b[^>]*>.*?</template>", " ", text, flags=re.DOTALL | re.IGNORECASE)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = _html_unescape(text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
 def _looks_like_block_page(
     status_code: int,
     content_type: str,
     body: str,
     extra_markers: Optional[list[str]] = None,
 ) -> bool:
-    """Detect common anti-bot block/challenge pages."""
+    """Detect common anti-bot block/challenge pages without flagging normal HTTP 200 content."""
     if status_code in {401, 403, 429, 503}:
         return True
 
@@ -1802,8 +2113,47 @@ def _looks_like_block_page(
     ):
         return False
 
-    lowered = (body or "").lower()
-    return any(marker in lowered for marker in _merge_block_markers(extra_markers))
+    raw_body = body or ""
+    lowered_raw = raw_body.lower()
+    is_html = "html" in normalized_content_type or (
+        normalized_content_type != "text/markdown"
+        and (
+            lowered_raw.lstrip().startswith("<!doctype html")
+            or "<html" in lowered_raw
+            or "<body" in lowered_raw
+            or "<title" in lowered_raw
+        )
+    )
+
+    if is_html:
+        visible_text = _extract_visible_text_for_block_check(raw_body)
+    else:
+        visible_text = re.sub(r"\s+", " ", raw_body).strip()
+
+    if len(visible_text) >= _BLOCK_PAGE_MAX_VISIBLE_CHARS:
+        return False
+
+    has_cloudflare_title = False
+    if is_html:
+        if any(sig in lowered_raw for sig in _RAW_HTML_CHALLENGE_MARKERS):
+            return True
+        if any(pattern.search(raw_body) for pattern in _RAW_HTML_CHALLENGE_TITLE_PATTERNS):
+            return True
+        has_cloudflare_title = bool(
+            re.search(r"<title[^>]*>[^<]*cloudflare[^<]*</title>", raw_body, re.IGNORECASE)
+        )
+
+    lowered_visible = visible_text.lower()
+    for marker in _merge_block_markers(extra_markers):
+        if marker == "cloudflare":
+            if "cloudflare" in lowered_visible and (
+                has_cloudflare_title
+                or any(cue in lowered_visible for cue in _CLOUDFLARE_CHALLENGE_CUES)
+            ):
+                return True
+        elif marker in lowered_visible:
+            return True
+    return False
 
 
 def _extract_text_with_trafilatura(html: str) -> str:
@@ -1906,7 +2256,7 @@ def _extract_response_text_local(
         except Exception:
             return raw_body
 
-    if normalized_content_type.startswith("text/plain"):
+    if normalized_content_type.startswith("text/plain") or normalized_content_type == "text/markdown":
         return raw_body
 
     looks_like_html = (
@@ -1918,46 +2268,38 @@ def _extract_response_text_local(
     if not looks_like_html:
         return raw_body
 
-    candidates = []
+    tiered_candidates: list[tuple[int, str]] = []
     trafilatura_text = _extract_text_with_trafilatura(raw_body)
     if trafilatura_text:
-        candidates.append(trafilatura_text)
+        tiered_candidates.append((3, trafilatura_text))
 
     readability_text = ""
     if enable_readability_fallback:
         readability_text = _extract_text_with_readability(raw_body).strip()
         if readability_text:
-            candidates.append(readability_text)
+            tiered_candidates.append((2, readability_text))
 
     primary_fragment = _select_primary_html_fragment(raw_body)
-    primary_text = _html_to_text(primary_fragment)
+    primary_text = _html_to_text(primary_fragment).strip()
     if primary_text:
-        candidates.append(primary_text)
+        tiered_candidates.append((1, primary_text))
 
-    full_text = _html_to_text(raw_body)
+    full_text = _html_to_text(raw_body).strip()
     if full_text:
-        candidates.append(full_text)
+        tiered_candidates.append((0, full_text))
 
-    candidates = [candidate.strip() for candidate in candidates if candidate and candidate.strip()]
-    if not candidates:
+    if not tiered_candidates:
         return ""
 
-    def _candidate_rank(candidate: str) -> tuple[int, int]:
-        if candidate == trafilatura_text:
-            return (3, len(candidate))
-        if readability_text and candidate == readability_text:
-            return (2, len(candidate))
-        return (1, len(candidate))
+    sufficient = [
+        (tier, text) for tier, text in tiered_candidates if len(text) >= min_text_chars
+    ]
+    if sufficient:
+        sufficient.sort(key=lambda item: (item[0], len(item[1])), reverse=True)
+        return sufficient[0][1]
 
-    candidates.sort(key=_candidate_rank, reverse=True)
-    best = candidates[0]
-    if len(best) >= min_text_chars:
-        return best
-
-    if readability_text:
-        return readability_text
-
-    return best
+    tiered_candidates.sort(key=lambda item: (len(item[1]), item[0]), reverse=True)
+    return tiered_candidates[0][1]
 
 
 def _truncate_extracted_text(text: str, max_length: int = _MAX_FETCH_TEXT_LENGTH) -> str:
@@ -2189,7 +2531,7 @@ def _fetch_webpage_content(
 @tool
 def web_search(
     query: str,
-    max_results: int = 80,
+    max_results: int = 25,
     timeout: int = 30,
     use_fallback: bool = True,
     check_abort: callable = None,
@@ -2198,7 +2540,7 @@ def web_search(
 
     Args:
         query: The search query string.
-        max_results: Maximum number of results to return (default: 80).
+        max_results: Maximum number of results to return (default: 25).
         timeout: Request timeout in seconds. Omit to use the configured search
             timeout; the value 30 also selects that configured timeout.
             Other explicit values override it. Increase for slow networks.
@@ -2220,6 +2562,8 @@ def web_search(
 
     if not query or not query.strip():
         return "错误: 搜索查询不能为空"
+    if max_results is None:
+        max_results = 25
     if isinstance(max_results, bool) or not isinstance(max_results, int) or max_results <= 0:
         return "错误: max_results 必须为正整数"
 
@@ -2228,6 +2572,14 @@ def web_search(
             query, resolved_timeout, cfg, max_results=max_results, check_abort=check_abort,
         )
         if not results:
+            unresponsive = list(getattr(results, "unresponsive_engines", ()) or ())
+            if unresponsive:
+                formatted = _format_unresponsive_engines(unresponsive)
+                return (
+                    "No search results found. SearXNG returned no usable results. "
+                    f"Unresponsive engines: {formatted}. "
+                    "Upstream search engines may be rate-limited or suspended; avoid repeated retries."
+                )
             return "No search results found. SearXNG returned no usable results."
     except AbortError:
         return "搜索已被用户中止"

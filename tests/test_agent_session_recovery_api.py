@@ -1288,3 +1288,473 @@ async def test_first_hub_append_failure_resolves_startup_and_allows_next_turn():
     await _assert_subsequent_turn_succeeds(
         runner, registry, "appendfail-recovery-0002"
     )
+
+
+def _native_tc(name: str, args: dict[str, object]) -> str:
+    parts = [f"<tool_call>\n<function={name}>"]
+    for k, v in args.items():
+        if v is None:
+            continue
+        rendered = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+        parts.append(f"<parameter={k}>\n{rendered}\n</parameter>")
+    parts.append("</function>\n</tool_call>")
+    return "\n".join(parts)
+
+
+@pytest.mark.anyio
+async def test_message_hub_visibility_and_replay(tmp_path):
+    """Plan T9: real accepted producer, detach + replay + live follow, isolated child Hubs."""
+    import re
+    from copy import deepcopy
+    from uuid import uuid4
+    from backend.agent.agent_runner import AgentRunner, current_session_context
+    from backend.llm_service import GenerationResult
+
+    cfg = deepcopy(get_config())
+    cfg.model.model_type = "text"
+    cfg.inference.tool_protocol = "qwen35-native"
+    cfg.agent.entry_agent_name = "manager_agent"
+    cfg.agent.enabled_agent_profiles = ["manager_agent", "basic_agent"]
+    cfg.agent.manager_agent_max_parallel_children = 3
+    cfg.agent.session_temp_base_dir = str(tmp_path / "sessions")
+    cfg.compact.enabled = False
+
+    sid = str(uuid4())
+    release_b_finish = threading.Event()
+    b_question_seen_by_manager = threading.Event()
+    manager_step = {"n": 0}
+    b_step = {"n": 0}
+    recorded_ids: dict[str, str] = {}
+
+    service = MagicMock(config=cfg, active_backend="sglang")
+    service.get_stream_usage.return_value = {}
+
+    def fake_chat(**kwargs):
+        cur_sid = current_session_context.get() or ""
+        msgs = kwargs.get("messages") or []
+        flat = "\n".join(str(getattr(m, "content", "")) for m in msgs)
+
+        if cur_sid == sid:
+            manager_step["n"] += 1
+            if manager_step["n"] == 1:
+                text = "\n".join([
+                    _native_tc("dispatching_parallel_agent", {
+                        "child_id": "reader-a",
+                        "task": "Inspect independent source A and report quickly.",
+                    }),
+                    _native_tc("dispatching_parallel_agent", {
+                        "child_id": "reader-b",
+                        "task": "Inspect independent source B, ask a question, then report.",
+                    }),
+                ])
+            elif "Should I verify the legacy protocol too?" in flat and "replied_b" not in recorded_ids:
+                m_asgn = re.search(r'child=reader-b assignment=([^\s]+)', flat)
+                m_qid = re.search(r'<agent_mailbox_message id="([^"]+)"[^>]*from="reader-b"[^>]*kind="question"', flat)
+                assert m_asgn and m_qid, flat
+                recorded_ids["b_asgn"] = m_asgn.group(1)
+                recorded_ids["q_id"] = m_qid.group(1)
+                recorded_ids["replied_b"] = "yes"
+                b_question_seen_by_manager.set()
+                text = _native_tc("send_child_message", {
+                    "assignment_id": recorded_ids["b_asgn"],
+                    "message": "Yes, verify legacy too.",
+                    "reply_to": recorded_ids["q_id"],
+                })
+            elif "report-a-done" in flat and "report-b-done" in flat:
+                text = _native_tc("final_answer", {"answer": "manager-only-answer"})
+            else:
+                text = "Waiting for children."
+        elif "reader-a" in cur_sid:
+            text = _native_tc("final_answer", {"answer": "report-a-done"})
+        else:
+            b_step["n"] += 1
+            if b_step["n"] == 1:
+                text = _native_tc("send_manager_message", {
+                    "kind": "question",
+                    "message": "Should I verify the legacy protocol too?",
+                })
+            elif "Yes, verify legacy too." in flat:
+                text = _native_tc("final_answer", {"answer": "report-b-done"})
+            else:
+                release_b_finish.wait(timeout=5.0)
+                text = "Waiting for manager reply."
+        return iter([{"content": text}]) if kwargs.get("stream") else GenerationResult(text=text)
+
+    service.chat.side_effect = fake_chat
+    runtime = SessionHubRuntime()
+    registry = RequestLifecycleRegistry()
+    runner = AgentRunner(service, cfg, session_hub_runtime=runtime)
+
+    app = FastAPI()
+    app.include_router(agent_router)
+    app.state.agent_runner = runner
+    app.state.request_lifecycle_registry = registry
+    app.state.session_hub_runtime = runtime
+
+    try:
+        raw_request = Request(_request_scope(app))
+        req_id = f"req-mailbox-replay-{uuid4().hex[:12]}"
+        response = await agent_chat(
+            AgentChatRequest(
+                session_id=sid,
+                message="Coordinate reader-a and reader-b.",
+                mode="tool_calling",
+                stream=True,
+                request_id=req_id,
+            ),
+            raw_request,
+        )
+        # First subscriber reads early frames then detaches without cancelling the producer.
+        first_sub = _subscribe_started_agent_producer(response._producer_state)
+        first_frame = await asyncio.wait_for(anext(first_sub), timeout=3.0)
+        assert first_frame.startswith("data: ")
+        await first_sub.aclose()
+
+        assert await asyncio.to_thread(b_question_seen_by_manager.wait, 5.0)
+        release_b_finish.set()
+
+        # Second subscriber replays from 0 and follows live until done.
+        replay_resp = await agent_session_events(sid, Request(_request_scope(app, method="GET")), after_sequence=0)
+        live_chunks = [chunk async for chunk in replay_resp.body_iterator]
+        live_payloads = [
+            json.loads(line[6:])
+            for chunk in live_chunks
+            for line in (chunk.decode() if isinstance(chunk, bytes) else chunk).split("\n\n")
+            if line.startswith("data: ")
+        ]
+
+        session = runner.sessions.get(sid)
+        assert session is not None
+        publish_count_before_replay = session.event_hub.journal_size
+
+        # Third subscriber replays from 0 AFTER completion: must produce zero new publishes.
+        replay_resp_2 = await agent_session_events(sid, Request(_request_scope(app, method="GET")), after_sequence=0)
+        replayed_chunks = [chunk async for chunk in replay_resp_2.body_iterator]
+        replayed_payloads = [
+            json.loads(line[6:])
+            for chunk in replayed_chunks
+            for line in (chunk.decode() if isinstance(chunk, bytes) else chunk).split("\n\n")
+            if line.startswith("data: ")
+        ]
+        publish_count_after_replay = session.event_hub.journal_size
+        assert publish_count_after_replay == publish_count_before_replay
+
+        live_dispatch_ids = [
+            p["event"]["dispatch_id"]
+            for p in live_payloads
+            if p.get("type") == "timeline_event"
+            and isinstance(p.get("event"), dict)
+            and p["event"].get("kind") == "manager_dispatch_started"
+        ]
+        replayed_dispatch_ids = [
+            p["event"]["dispatch_id"]
+            for p in replayed_payloads
+            if p.get("type") == "timeline_event"
+            and isinstance(p.get("event"), dict)
+            and p["event"].get("kind") == "manager_dispatch_started"
+        ]
+        assert replayed_dispatch_ids == live_dispatch_ids and len(live_dispatch_ids) == 1
+
+        final_content = [p["content"] for p in replayed_payloads if p.get("type") == "content"]
+        assert final_content == ["manager-only-answer"]
+
+        q_id = recorded_ids["q_id"]
+        manager_msg_events = [
+            p["event"]
+            for p in replayed_payloads
+            if p.get("type") == "timeline_event"
+            and isinstance(p.get("event"), dict)
+            and p["event"].get("kind") == "agent_message"
+        ]
+        manager_q_events = [e for e in manager_msg_events if e["message_id"] == q_id]
+        assert len(manager_q_events) == 1
+        assert manager_q_events[0]["delivery_state"] == "delivered"
+        assert manager_q_events[0]["direction"] == "child_to_manager"
+
+        child_a_id = runner.child_agent_sessions_by_key[(sid, "reader-a")]
+        child_b_id = runner.child_agent_sessions_by_key[(sid, "reader-b")]
+        child_a_hub = [r.payload for r in runner.sessions.get(child_a_id).event_hub._journal]
+        child_b_hub = [r.payload for r in runner.sessions.get(child_b_id).event_hub._journal]
+        child_a_msg_ids = [
+            p["event"]["message_id"]
+            for p in child_a_hub
+            if p.get("type") == "timeline_event"
+            and isinstance(p.get("event"), dict)
+            and p["event"].get("kind") == "agent_message"
+        ]
+        child_b_msg_ids = [
+            p["event"]["message_id"]
+            for p in child_b_hub
+            if p.get("type") == "timeline_event"
+            and isinstance(p.get("event"), dict)
+            and p["event"].get("kind") == "agent_message"
+        ]
+        assert q_id not in child_a_msg_ids
+        assert child_b_msg_ids.count(q_id) == 1
+        # Reply message appears as delivered on child B and both queued + delivered on manager.
+        reply_ids = [
+            e["message_id"]
+            for e in manager_msg_events
+            if e["direction"] == "manager_to_child" and e["delivery_state"] == "delivered"
+        ]
+        assert len(reply_ids) == 1
+        assert child_b_msg_ids.count(reply_ids[0]) == 1
+    finally:
+        release_b_finish.set()
+        await runner.shutdown()
+
+
+@pytest.mark.anyio
+async def test_reused_call_ids_do_not_retarget_events(tmp_path):
+    """Plan T9: a second assignment with the same child session and call_id carries distinct identity."""
+    from copy import deepcopy
+    from uuid import uuid4
+    from smolagents.memory import ActionStep
+    from smolagents.models import ChatMessage, ChatMessageToolCall, ChatMessageToolCallFunction
+    from smolagents.monitoring import Timing
+    from backend.agent.agent_mailbox import AgentMailbox
+    from backend.agent.agent_runner import AgentRunner, AgentSession
+    from backend.security.capabilities import build_session_capability
+
+    cfg = deepcopy(get_config())
+    cfg.model.model_type = "text"
+    cfg.inference.tool_protocol = "qwen35-native"
+    cfg.agent.entry_agent_name = "manager_agent"
+    cfg.agent.enabled_agent_profiles = ["manager_agent", "basic_agent"]
+    cfg.agent.session_temp_base_dir = str(tmp_path / "sessions")
+    runner = AgentRunner(MagicMock(config=cfg, active_backend="sglang"), cfg, session_hub_runtime=SessionHubRuntime())
+
+    sid = str(uuid4())
+    session = AgentSession(
+        session_id=sid,
+        agent=None,
+        mode="tool_calling",
+        capability=build_session_capability(cfg, session_id=sid, mode="tool_calling"),
+        tool_configuration_snapshot=runner.default_tool_configuration_snapshot,
+        current_agent_name="manager_agent",
+        tool_protocol="qwen35-native",
+    )
+    runner.sessions.put(session)
+    agent = runner._build_profile_agent("manager_agent", session=session)
+    session.agent = session.active_agent = agent
+    mailbox = AgentMailbox(owner=session, run_id="reuse-call-id-run", limit=2, config=cfg.agent.mailbox)
+    agent._active_mailbox = mailbox
+    agent._active_mailbox_endpoint = mailbox.manager
+    agent._assignments_pending_receipt = set()
+    agent._assignment_receipt_recorded = set()
+    agent._assignment_progress = {}
+    agent._dispatch_groups = {}
+    agent._active_child_workers = {}
+    session._active_mailbox = mailbox
+
+    turn_counter = {"n": 0}
+
+    async def scripted_child(child_run, child_session):
+        turn_counter["n"] += 1
+        ep = child_run.mailbox_endpoint
+        assert ep is not None and ep.assignment_id is not None
+        receipt = mailbox.send(
+            ep,
+            ep.assignment_id,
+            "progress",
+            f"progress-from-turn-{turn_counter['n']}",
+            send_key=(mailbox.run_id, turn_counter["n"], "same-child-call"),
+        )
+        assert receipt.status == "queued" and receipt.message_id is not None
+        env = mailbox.get_envelope(receipt.message_id)
+        assert env is not None
+        runner._publish_child_agent_message_event(
+            child_run, env, delivery_state="queued", orchestration_id=child_run.orchestration_id or ""
+        )
+        return f"report-turn-{turn_counter['n']}"
+
+    runner._run_child_agent_to_final_report = scripted_child
+
+    try:
+        for turn in (1, 2):
+            call = ChatMessageToolCall(
+                id="reused-call-1",
+                type="function",
+                function=ChatMessageToolCallFunction(
+                    name="dispatching_parallel_agent",
+                    arguments={
+                        "child_id": "reader-b",
+                        "task": f"Inspect turn {turn} source independently and report.",
+                    },
+                ),
+            )
+            step = ActionStep(step_number=turn, timing=Timing(start_time=float(turn), end_time=float(turn)))
+            list(agent.process_tool_calls(ChatMessage(role="assistant", content="", tool_calls=[call]), step))
+
+            # Drain progress + result for this assignment.
+            import time
+            deadline = time.monotonic() + 5.0
+            got_result = False
+            while not got_result:
+                assert time.monotonic() < deadline
+                ready = mailbox.manager.inbox.take_ready()
+                if ready:
+                    for out in agent._commit_ready_items(ready):
+                        if getattr(out, "envelope", None) is not None and out.envelope.kind == "result":
+                            got_result = True
+                else:
+                    mailbox.manager.inbox.wait(check_abort=lambda: time.monotonic() >= deadline)
+
+        updates = [
+            e for e in session.timeline_events
+            if e.get("kind") == "manager_child_agent_update" and e.get("status") == "completed"
+        ]
+        assert len(updates) == 2
+        assert updates[0]["call_id"] == updates[1]["call_id"] == "reused-call-1"
+        assert updates[0]["child_run_id"] == updates[1]["child_run_id"]
+        assert updates[0]["assignment_id"] != updates[1]["assignment_id"]
+        assert updates[0]["orchestration_id"] != updates[1]["orchestration_id"]
+
+        mail_events = [e for e in session.timeline_events if e.get("kind") == "agent_message"]
+        assert len(mail_events) == 2
+        assert mail_events[0]["assignment_id"] == updates[0]["assignment_id"]
+        assert mail_events[1]["assignment_id"] == updates[1]["assignment_id"]
+        assert mail_events[0]["orchestration_id"] == updates[0]["orchestration_id"]
+        assert mail_events[1]["orchestration_id"] == updates[1]["orchestration_id"]
+    finally:
+        runner._close_mailbox_run(mailbox, workers=agent._active_child_workers, cancel=True)
+        await runner.shutdown()
+
+
+@pytest.mark.anyio
+async def test_child_transcript_shows_only_committed_downlink(tmp_path):
+    """Plan T9: committed downlink appears on child Hub; undelivered downlink becomes delivery_failed on manager only."""
+    import re
+    from copy import deepcopy
+    from uuid import uuid4
+    from backend.agent.agent_runner import AgentRunner, current_session_context
+    from backend.llm_service import GenerationResult
+
+    cfg = deepcopy(get_config())
+    cfg.model.model_type = "text"
+    cfg.inference.tool_protocol = "qwen35-native"
+    cfg.agent.entry_agent_name = "manager_agent"
+    cfg.agent.enabled_agent_profiles = ["manager_agent", "basic_agent"]
+    cfg.agent.manager_agent_max_parallel_children = 2
+    cfg.agent.manager_agent_child_timeout_seconds = 0.25
+    cfg.agent.session_temp_base_dir = str(tmp_path / "sessions")
+    cfg.compact.enabled = False
+
+    sid = str(uuid4())
+    child_saw_m7 = threading.Event()
+    child_blocked_for_timeout = threading.Event()
+    m9_queued = threading.Event()
+    ids: dict[str, str] = {}
+    manager_step = {"n": 0}
+    child_step = {"n": 0}
+
+    service = MagicMock(config=cfg, active_backend="sglang")
+    service.get_stream_usage.return_value = {}
+
+    def fake_chat(**kwargs):
+        cur_sid = current_session_context.get() or ""
+        msgs = kwargs.get("messages") or []
+        flat = "\n".join(str(getattr(m, "content", "")) for m in msgs)
+
+        if cur_sid == sid:
+            manager_step["n"] += 1
+            if manager_step["n"] == 1:
+                text = _native_tc("dispatching_parallel_agent", {
+                    "child_id": "reader-b",
+                    "task": "Work with manager instructions and report.",
+                })
+            elif manager_step["n"] == 2:
+                m_asgn = re.search(r"child=reader-b assignment=([^\s]+)", flat)
+                assert m_asgn, flat
+                ids["asgn"] = m_asgn.group(1)
+                text = _native_tc("send_child_message", {
+                    "assignment_id": ids["asgn"],
+                    "message": "first-instruction-m7",
+                })
+            elif "child-question-m8" in flat and "m9_sent" not in ids:
+                m7 = re.search(r'"message_id":\s*"([^"]+)"', flat)
+                m8 = re.search(r'<agent_mailbox_message id="([^"]+)"[^>]*kind="question"', flat)
+                assert m7 and m8, flat
+                ids["m7"] = m7.group(1)
+                ids["m8"] = m8.group(1)
+                ids["m9_sent"] = "yes"
+                assert child_blocked_for_timeout.wait(timeout=5.0)
+                text = _native_tc("send_child_message", {
+                    "assignment_id": ids["asgn"],
+                    "message": "undelivered-instruction-m9",
+                })
+                m9_queued.set()
+            elif 'kind="delivery_failed"' in flat or 'status="timeout"' in flat:
+                all_mids = re.findall(r'"message_id":\s*"([^"]+)"', flat)
+                if len(all_mids) >= 2:
+                    ids["m9"] = all_mids[-1]
+                if 'status="timeout"' in flat and 'kind="delivery_failed"' in flat:
+                    text = _native_tc("final_answer", {"answer": "handled-timeout-and-undelivered"})
+                else:
+                    text = "Waiting for timeout settlement."
+            else:
+                text = "Waiting."
+        else:
+            child_step["n"] += 1
+            if child_step["n"] == 1:
+                text = _native_tc("send_manager_message", {
+                    "kind": "question",
+                    "message": "child-question-m8",
+                })
+            elif "first-instruction-m7" in flat:
+                child_saw_m7.set()
+                child_blocked_for_timeout.set()
+                # Hold inside inference until child timeout fires (before next boundary can commit m9).
+                m9_queued.wait(timeout=5.0)
+                threading.Event().wait(timeout=1.5)
+                text = _native_tc("final_answer", {"answer": "too-late"})
+            else:
+                # Wait briefly for m7 to arrive before 2nd step or ask again.
+                text = "Waiting for m7."
+        return iter([{"content": text}]) if kwargs.get("stream") else GenerationResult(text=text)
+
+    service.chat.side_effect = fake_chat
+    runner = AgentRunner(service, cfg, session_hub_runtime=SessionHubRuntime())
+    try:
+        stage = runner.stage_agent_request_admission(sid, "tool_calling", None, 0)
+        result = await runner.run_sync(
+            sid,
+            "Run child with committed and undelivered downlink.",
+            mode="tool_calling",
+            admission_stage=stage,
+            on_run_registered=lambda *_: None,
+        )
+        assert result["answer"] == "handled-timeout-and-undelivered"
+        assert child_saw_m7.is_set()
+
+        session = runner.sessions.get(sid)
+        assert session is not None
+        manager_states: dict[str, str] = {}
+        for ev in session.timeline_events:
+            if ev.get("kind") == "agent_message":
+                manager_states[ev["message_id"]] = ev["delivery_state"]
+
+        m7_id, m8_id, m9_id = ids["m7"], ids["m8"], ids["m9"]
+        assert manager_states == {
+            m7_id: "delivered",
+            m8_id: "delivered",
+            m9_id: "delivery_failed",
+        }
+
+        child_b_id = runner.child_agent_sessions_by_key[(sid, "reader-b")]
+        child_b_session = runner.sessions.get(child_b_id)
+        assert child_b_session is not None
+        child_b_msg_ids = [
+            r.payload["event"]["message_id"]
+            for r in child_b_session.event_hub._journal
+            if r.payload.get("type") == "timeline_event"
+            and isinstance(r.payload.get("event"), dict)
+            and r.payload["event"].get("kind") == "agent_message"
+        ]
+        assert m7_id in child_b_msg_ids
+        assert m8_id in child_b_msg_ids
+        assert m9_id not in child_b_msg_ids
+    finally:
+        m9_queued.set()
+        child_blocked_for_timeout.set()
+        await runner.shutdown()

@@ -98,7 +98,7 @@ Note: 使用 uv 管理环境；不要擅自修改依赖包源码，如有必要�
 | --- | --- | --- |
 | Vision Automation | 采样期间及 Abort 后一次成功清理发送。同页 generation、同 Chat/Agent 模式和同顶层 context；旧轮每个连续图片块替换为一个占位，保留本轮图。仅成功接纳并实际省略时消费清理资格 | `backend/vision/history_omission.py` / `vision_automation_historical_image_omission` |
 | Computer Use | 仅顶层 Agent 的 `vision_desktop` ActionStep 图片，且 provenance 为 `computer_use_observation`。保留最新块；下一次同上下文的普通 Agent 推理越过传输接受屏障才提交旧块省略。空响应 fallback 不提交 | `backend/agent/computer_use_history.py` / `computer_use_historical_image_omission` |
-| 历史工具文本 | `agent.tool_feedback_omission` 默认关闭。下一普通顶层 Agent 用户请求被接纳后，仅省略已完成且字符数严格超过 `threshold_chars` 的历史反馈。legacy 按整个块，native 按 call；保留失败和含失败的共享 blackboard。同步 compact 来源并使旧快照失效 | `backend/agent/tool_feedback_omission.py` / `tool_feedback_historical_text_omission`，见[设计](docs/specs/tool-feedback-omission.md) |
+| 历史工具文本 | `agent.tool_feedback_omission` 默认关闭。下一普通顶层 Agent 用户请求被接纳后，仅省略已完成且字符数严格超过 `threshold_chars` 的历史反馈及独立已完成的 child report 正文。legacy 按整个块，native 按 call；保留失败、控制回执（dispatch/send）及非 completed/非 result 的 Agent Mailbox 消息。同步 compact 来源并使旧快照失效 | `backend/agent/tool_feedback_omission.py` / `tool_feedback_historical_text_omission`，见[设计](docs/specs/tool-feedback-omission.md) |
 
 ## 4. 前端与会话生命周期
 
@@ -126,8 +126,9 @@ Local LLM 能通过输出 工具 schema 来 call tools or hand-off agents ， �
 仅coordinator可调用switch_agent。
 
 - `SmartToolCallingAgent` 把纯文本包装成 `final_answer`，兼容静默处理显式调用。隐藏工具时同时过滤系统提示与 API schema。
-- 同一模型 turn 的 accepted calls 组成一个并行 stage。依赖前序结果或存在副作用冲突的调用等下一轮。`dispatching_parallel_agent` 每次只收 `child_id`、`task`，完整边界写入 `task`，权限仍由后端确定。重复 ID 在启动前拒绝，按模型顺序应用 child 数量上限，超限结果进入同一个有序 blackboard。单个 dispatch 也走 preflight；测试从 canonical parser 走到 `process_tool_calls()`。
-- Child abort 只取消指定 child。等 scope 与 dispatch worker 结束并完成 terminal settlement，再在原 session 内重置模型上下文；保留 child ID、Hub journal、映射及 replay 锚点。普通完成后复用 child context。
+- 同一模型 turn 的 accepted calls 组成一个并行 stage。依赖前序结果或存在副作用冲突的调用等下一轮。`dispatching_parallel_agent` 每次只收 `child_id`、`task`，完整边界写入 `task`，权限仍由后端确定。重复 ID 在启动前拒绝，总活跃并发上限 `manager_agent_max_parallel_children` 跨步生效，非阻塞启动并在本步返回各自独立的 dispatch receipt 与决策时刻容量快照，超限调用各自返回 `skipped`。单个 dispatch 也走 preflight；测试从 canonical parser 走到 `process_tool_calls()`。
+- Agent Mailbox 仅允许 manager 与直接 child 点对点通信（manager 仅暴露 `send_child_message`，直接 child 仅暴露 `send_manager_message`，子 Agent 间严格隔离）。`progress`/`question`/`instruction`/`reply` 与独立 child report 均按数据安全转义投递并保留失败状态；manager 须在活跃 child、未投递消息与后台工具全部清零后才可显式提交 `final_answer`，期间无工具输出时暂停等待而不空转推理。
+- Child abort 只取消指定 child。由 settlement owner 按序 quiesce、写终态、重置模型上下文并归还名额（重置失败时 quarantine，后续重派返回 `child_busy`）；保留 child ID、Hub journal、映射及 replay 锚点。普通完成后复用 child context。
 
 ### 5.2 权限与副作用
 

@@ -74,7 +74,13 @@ def test_default_candidate_reads_catalog_initialization_defaults():
 
 def test_duplicate_and_special_tools_are_rejected():
     catalog = _catalog()
-    for names in (["read_file", "read_file"], ["final_answer"], ["wikipedia_search"]):
+    for names in (
+        ["read_file", "read_file"],
+        ["final_answer"],
+        ["send_child_message"],
+        ["send_manager_message"],
+        ["wikipedia_search"],
+    ):
         try:
             candidate = AgentToolConfigurationRequest(
                 schema_version=1,
@@ -586,3 +592,37 @@ def test_abort_child_endpoint_preserves_tool_configuration_error_status_code():
     response = client.post("/v1/agent/child/abort", json={"child_run_id": "child-run-1"})
     assert response.status_code == 500
     assert "render failed" in response.json()["detail"]
+
+
+@pytest.mark.parametrize("protocol", ["legacy_text", "qwen35-native"])
+def test_startup_validation_covers_every_mailbox_context(protocol):
+    from copy import deepcopy
+
+    def _inject_basic_prompt(cfg, snippet: str) -> None:
+        if protocol == "legacy_text":
+            cfg.agent_prompts.legacy_prompt_compatibility["profiles"]["basic_agent"][
+                "system_prompt"
+            ] += snippet
+        else:
+            cfg.agent_prompts.basic_agent["prompt_templates"]["system_prompt"] += snippet
+
+    leaked_cfg = deepcopy(get_config())
+    leaked_cfg.inference.tool_protocol = protocol
+    _inject_basic_prompt(
+        leaked_cfg,
+        "\n{% if 'send_manager_message' in tools %}Call read_file before reporting.{% endif %}",
+    )
+    with pytest.raises(AgentToolConfigurationError) as leaked_err:
+        AgentRunner(MagicMock(), leaked_cfg)
+    assert leaked_err.value.code == "tool_prompt_render_failed"
+    assert "read_file" in leaked_err.value.message
+
+    undef_cfg = deepcopy(get_config())
+    undef_cfg.inference.tool_protocol = protocol
+    _inject_basic_prompt(
+        undef_cfg,
+        "\n{% if 'send_manager_message' in tools %}{{ undefined_mailbox_var }}{% endif %}",
+    )
+    with pytest.raises(AgentToolConfigurationError) as undef_err:
+        AgentRunner(MagicMock(), undef_cfg)
+    assert undef_err.value.code == "tool_prompt_render_failed"

@@ -1,5 +1,10 @@
 import { mergeOrchestrationProgress } from './orchestration-progress.ts';
 import { createClientStepId, type AgentStep, type ChildAgentStreamEvent } from './api.ts';
+import {
+  mergeAgentMessageIntoList,
+  type AgentMessageView,
+} from './message-types.ts';
+import { projectTimelineEvent, type TimelineEvent } from './timeline-projection.ts';
 
 export type ChildTranscriptStatus = 'connecting' | 'running' | 'completed' | 'failed' | 'aborted' | 'timeout' | 'disconnected';
 
@@ -9,12 +14,15 @@ export interface ChildTranscriptTurn {
   assignedTask: string;
   dispatchId?: string;
   callId?: string;
+  assignmentId?: string;
+  orchestrationId?: string;
   steps: AgentStep[];
   content: string;
   status: ChildTranscriptStatus;
   error: string | null;
   reusedContext?: boolean;
   priorStepCount?: number;
+  messages?: AgentMessageView[];
 }
 
 export interface ChildTranscriptState {
@@ -27,6 +35,14 @@ export interface ChildTranscriptState {
 
 function stringValue(value: unknown): string | undefined {
   return typeof value === 'string' ? value : undefined;
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim().length > 0 ? value : undefined;
+}
+
+function isTerminalTurnStatus(status: ChildTranscriptStatus): boolean {
+  return status === 'completed' || status === 'failed' || status === 'aborted' || status === 'timeout';
 }
 
 function numberValue(value: unknown): number | undefined {
@@ -110,12 +126,16 @@ export function childAgentStreamEventToStep(event: ChildAgentStreamEvent): Agent
 
 function makeTurn(event: ChildAgentStreamEvent, fallbackIndex: number): ChildTranscriptTurn {
   const childName = stringValue(event.child_name) ?? 'Child agent';
+  const assignmentId = nonEmptyString(event.assignment_id);
+  const orchestrationId = nonEmptyString(event.orchestration_id);
   return {
     id: stringValue(event.turn_id) ?? stringValue(event.seq) ?? `turn-${fallbackIndex}`,
     childName,
     assignedTask: stringValue(event.task) ?? stringValue(event.assigned_task) ?? '',
     dispatchId: stringValue(event.dispatch_id),
     callId: stringValue(event.call_id),
+    ...(assignmentId ? { assignmentId } : {}),
+    ...(orchestrationId ? { orchestrationId } : {}),
     steps: [],
     content: '',
     status: 'running',
@@ -174,17 +194,76 @@ export function markChildTranscriptFailed(
   };
 }
 
-function updateLastTurn(
+function findTargetTurnIndex(
+  turns: ChildTranscriptTurn[],
+  event: ChildAgentStreamEvent,
+): number {
+  const nestedEvent = recordValue(event.event);
+  const assignmentId = nonEmptyString(event.assignment_id) ?? nonEmptyString(nestedEvent?.assignment_id);
+  if (assignmentId) {
+    return turns.findLastIndex((turn) => turn.assignmentId === assignmentId);
+  }
+
+  const dispatchId = nonEmptyString(event.dispatch_id) ?? nonEmptyString(nestedEvent?.dispatch_id);
+  const callId = nonEmptyString(event.call_id) ?? nonEmptyString(nestedEvent?.call_id);
+  if (dispatchId && callId) {
+    const matchedIndex = turns.findLastIndex(
+      (turn) => turn.dispatchId === dispatchId && turn.callId === callId,
+    );
+    if (matchedIndex !== -1) {
+      return matchedIndex;
+    }
+    if (turns.length > 0 && turns.every((turn) => !turn.dispatchId && !turn.callId)) {
+      return turns.length - 1;
+    }
+    return -1;
+  }
+
+  return turns.length - 1;
+}
+
+function hasExplicitTurnRoutingMetadata(event: ChildAgentStreamEvent): boolean {
+  const nestedEvent = recordValue(event.event);
+  const assignmentId = nonEmptyString(event.assignment_id) ?? nonEmptyString(nestedEvent?.assignment_id);
+  if (assignmentId) {
+    return true;
+  }
+  const dispatchId = nonEmptyString(event.dispatch_id) ?? nonEmptyString(nestedEvent?.dispatch_id);
+  const callId = nonEmptyString(event.call_id) ?? nonEmptyString(nestedEvent?.call_id);
+  return Boolean(dispatchId && callId);
+}
+
+function updateTurnForEvent(
   state: ChildTranscriptState,
-  updater: (turn: ChildTranscriptTurn) => ChildTranscriptTurn,
-): ChildTranscriptState {
-  const turns = state.turns.length > 0
-    ? state.turns
-    : [makeTurn({ type: 'manager_assigned_task' }, 0)];
-  const lastIndex = turns.length - 1;
+  event: ChildAgentStreamEvent,
+  updater: (turn: ChildTranscriptTurn) => ChildTranscriptTurn | null,
+): { state: ChildTranscriptState; updatedIndex: number; updatedTurn: ChildTranscriptTurn | null } {
+  let turns = state.turns;
+  let targetIndex = findTargetTurnIndex(turns, event);
+
+  if (targetIndex < 0) {
+    if (turns.length === 0 && !hasExplicitTurnRoutingMetadata(event)) {
+      turns = [makeTurn({ type: 'manager_assigned_task' }, 0)];
+      targetIndex = 0;
+    } else {
+      return { state, updatedIndex: -1, updatedTurn: null };
+    }
+  }
+
+  const currentTurn = turns[targetIndex];
+  const nextTurn = updater(currentTurn);
+  if (!nextTurn || nextTurn === currentTurn) {
+    return { state, updatedIndex: -1, updatedTurn: null };
+  }
+
+  const nextTurns = turns.map((turn, index) => (index === targetIndex ? nextTurn : turn));
   return {
-    ...state,
-    turns: turns.map((turn, index) => (index === lastIndex ? updater(turn) : turn)),
+    state: {
+      ...state,
+      turns: nextTurns,
+    },
+    updatedIndex: targetIndex,
+    updatedTurn: nextTurn,
   };
 }
 
@@ -212,58 +291,122 @@ export function applyChildTranscriptEvent(
     };
   }
 
+  if (event.type === 'timeline_event') {
+    const nested = recordValue(event.event);
+    if (!nested || typeof nested.kind !== 'string') {
+      return state;
+    }
+    const projection = projectTimelineEvent(nested as unknown as TimelineEvent);
+    if (projection.kind !== 'agent_message') {
+      return state;
+    }
+    const targetIndex = state.turns.findLastIndex(
+      (turn) => turn.assignmentId === projection.assignmentId,
+    );
+    if (targetIndex < 0) {
+      return state;
+    }
+    const targetTurn = state.turns[targetIndex];
+    const nextMessages = mergeAgentMessageIntoList(targetTurn.messages ?? [], projection);
+    if (nextMessages === targetTurn.messages) {
+      return state;
+    }
+    return {
+      ...state,
+      turns: state.turns.map((turn, index) => (
+        index === targetIndex
+          ? { ...turn, messages: nextMessages }
+          : turn
+      )),
+    };
+  }
+
   if (event.type === 'content') {
     const content = stringValue(event.content) ?? '';
-    return {
-      ...updateLastTurn(state, (turn) => ({
+    const result = updateTurnForEvent(state, event, (turn) => {
+      if (isTerminalTurnStatus(turn.status)) {
+        return null;
+      }
+      return {
         ...turn,
         content: `${turn.content}${content}`,
         status: 'running',
-      })),
-      status: 'running',
-    };
+      };
+    });
+    if (!result.updatedTurn) {
+      return state;
+    }
+    const isLatestTurn = result.updatedIndex === result.state.turns.length - 1;
+    return isLatestTurn
+      ? { ...result.state, status: 'running' }
+      : result.state;
   }
 
   if (event.type === 'done') {
     const finalReport = stringValue(event.final_report);
-    return {
-      ...updateLastTurn(state, (turn) => ({
+    const result = updateTurnForEvent(state, event, (turn) => {
+      if (isTerminalTurnStatus(turn.status)) {
+        return null;
+      }
+      return {
         ...turn,
         steps: finalizeTurnSteps(turn.steps),
         content: finalReport || turn.content,
         status: 'completed',
-      })),
-      status: 'completed',
-    };
+      };
+    });
+    if (!result.updatedTurn) {
+      return state;
+    }
+    const isLatestTurn = result.updatedIndex === result.state.turns.length - 1;
+    return isLatestTurn
+      ? { ...result.state, status: 'completed' }
+      : result.state;
   }
 
   if (event.type === 'error') {
     const error = stringValue(event.error) ?? stringValue(event.content) ?? 'Child agent failed';
     const status = event.status === 'timeout' ? 'timeout' : 'failed';
-    return {
-      ...updateLastTurn(state, (turn) => ({
+    const result = updateTurnForEvent(state, event, (turn) => {
+      if (isTerminalTurnStatus(turn.status)) {
+        return null;
+      }
+      return {
         ...turn,
         steps: finalizeTurnSteps(turn.steps),
         error,
         status,
-      })),
-      status,
-      error,
-    };
+      };
+    });
+    if (!result.updatedTurn) {
+      return state;
+    }
+    const isLatestTurn = result.updatedIndex === result.state.turns.length - 1;
+    return isLatestTurn
+      ? { ...result.state, status, error }
+      : result.state;
   }
 
   if (event.type === 'aborted') {
     const error = stringValue(event.error) ?? stringValue(event.content) ?? null;
-    return {
-      ...updateLastTurn(state, (turn) => ({
+    const result = updateTurnForEvent(state, event, (turn) => {
+      if (isTerminalTurnStatus(turn.status)) {
+        return null;
+      }
+      return {
         ...turn,
         steps: finalizeTurnSteps(turn.steps),
         error,
         status: 'aborted',
-      })),
-      status: 'aborted',
-      error,
-    };
+      };
+    });
+    if (!result.updatedTurn) {
+      return state;
+    }
+    const isLatestTurn = result.updatedIndex === result.state.turns.length - 1;
+    return isLatestTurn
+      ? { ...result.state, status: 'aborted', error }
+      : result.state;
   }
 
   const step = childAgentStreamEventToStep(event);
@@ -271,14 +414,23 @@ export function applyChildTranscriptEvent(
     return state;
   }
 
-  return {
-    ...updateLastTurn(state, (turn) => ({
+  const result = updateTurnForEvent(state, event, (turn) => {
+    if (isTerminalTurnStatus(turn.status)) {
+      return null;
+    }
+    return {
       ...turn,
       steps: mergeChildTranscriptStep(turn.steps, step),
       status: 'running',
-    })),
-    status: 'running',
-  };
+    };
+  });
+  if (!result.updatedTurn) {
+    return state;
+  }
+  const isLatestTurn = result.updatedIndex === result.state.turns.length - 1;
+  return isLatestTurn
+    ? { ...result.state, status: 'running' }
+    : result.state;
 }
 
 export function mergeChildTranscriptStep(steps: AgentStep[], step: AgentStep): AgentStep[] {

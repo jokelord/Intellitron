@@ -281,7 +281,8 @@ def test_manager_prompt_uses_singular_parallel_future_turn_contract():
     assert "reserved_files" not in prompt
     assert "future turn" in prompt.lower()
     assert "run concurrently" in prompt.lower()
-    assert "maximum of 2" in prompt
+    assert "Up to 2 child assignments may remain active concurrently" in prompt
+    assert "send_child_message" in prompt
 
 
 @pytest.mark.asyncio
@@ -793,10 +794,67 @@ async def test_child_targeted_abort_runs_off_event_loop_and_keeps_heartbeat_aliv
         abort_patcher.stop()
 
 
-def test_parser_to_process_tool_calls_produces_one_ordered_shared_blackboard():
+def _bind_test_mailbox(runner: AgentRunner, session: AgentSession, agent):
+    from backend.agent.agent_mailbox import AgentMailbox
+
+    mailbox = AgentMailbox(
+        owner=session,
+        run_id=f"test-run-{session.session_id}",
+        limit=runner.config.agent.manager_agent_max_parallel_children,
+        config=runner.config.agent.mailbox,
+    )
+    agent._active_mailbox = mailbox
+    agent._active_mailbox_endpoint = mailbox.manager
+    agent._assignments_pending_receipt = set()
+    agent._assignment_receipt_recorded = set()
+    agent._assignment_progress = {}
+    agent._dispatch_groups = {}
+    agent._active_child_workers = {}
+    session._active_mailbox = mailbox
+    return mailbox
+
+
+def _unbind_test_mailbox(runner: AgentRunner, session: AgentSession, agent, mailbox):
+    runner._close_mailbox_run(mailbox, workers=agent._active_child_workers, cancel=True)
+    session._active_mailbox = None
+    agent._active_mailbox = None
+    agent._active_mailbox_endpoint = None
+
+
+def _drain_mailbox_results(agent, expected_count: int, timeout: float = 5.0):
+    import time
+
+    inbox = agent._active_mailbox_endpoint.inbox
+    collected = []
+    deadline = time.monotonic() + timeout
+    while (
+        len(
+            [
+                o
+                for o in collected
+                if getattr(o, "envelope", None) is not None
+                and o.envelope.kind == "result"
+            ]
+        )
+        < expected_count
+    ):
+        remaining = deadline - time.monotonic()
+        assert remaining > 0, (
+            f"timed out waiting for {expected_count} child results, got {len(collected)}"
+        )
+        ready = inbox.take_ready()
+        if ready:
+            collected.extend(agent._commit_ready_items(ready))
+        else:
+            inbox.wait(check_abort=lambda: time.monotonic() >= deadline)
+    return collected
+
+
+def test_parser_to_individual_dispatch_receipts():
     runner = _runner()
     session = _session(runner)
     agent = runner._build_profile_agent("manager_agent", session=session)
+    mailbox = _bind_test_mailbox(runner, session, agent)
     content = '''<<TOOL_CALL>>
 {
   "name": "dispatching_parallel_agent",
@@ -832,46 +890,65 @@ def test_parser_to_process_tool_calls_produces_one_ordered_shared_blackboard():
     runner._run_child_agent_to_final_report = run_child
     message = MagicMock(tool_calls=calls)
     step = _step()
-    events = list(agent.process_tool_calls(message, step))
+    try:
+        events = list(agent.process_tool_calls(message, step))
 
-    plans = [
-        event
-        for event in events
-        if isinstance(event, dict) and event.get("type") == "orchestration_plan"
-    ]
-    assert len(plans) == 1
-    assert len(plans[0]["stages"]) == 1
-    assert plans[0]["stages"][0]["stage_id"] == 0
-    assert plans[0]["stages"][0]["parallel"] is True
-    assert [
-        tool["call_id"] for tool in plans[0]["stages"][0]["tools"]
-    ] == call_ids
-    assert [
-        tool["name"] for tool in plans[0]["stages"][0]["tools"]
-    ] == ["dispatching_parallel_agent", "dispatching_parallel_agent"]
-    assert "Shared child-agent blackboard for this turn." in step.observations
-    assert step.observations.index(f"Call: {call_ids[0]}") < step.observations.index(
-        f"Call: {call_ids[1]}"
-    )
-    assert "Child: poet_a" in step.observations
-    assert "Child: poet_b" in step.observations
-    assert len(step.tool_calls) == 2
-    dispatch_ids = {
-        event["dispatch_id"]
-        for event in session.timeline_events
-        if event.get("kind") == "manager_child_agent_update"
-    }
-    assert len(dispatch_ids) == 1
-    child_updates = [
-        event
-        for event in session.timeline_events
-        if event.get("kind") == "manager_child_agent_update"
-    ]
-    assert {
-        event["call_id"]
-        for event in child_updates
-        if event.get("status") == "running"
-    } == set(call_ids)
+        plans = [
+            event
+            for event in events
+            if isinstance(event, dict) and event.get("type") == "orchestration_plan"
+        ]
+        assert len(plans) == 1
+        assert len(plans[0]["stages"]) == 1
+        assert plans[0]["stages"][0]["stage_id"] == 0
+        assert plans[0]["stages"][0]["parallel"] is True
+        assert [
+            tool["call_id"] for tool in plans[0]["stages"][0]["tools"]
+        ] == call_ids
+        assert [
+            tool["name"] for tool in plans[0]["stages"][0]["tools"]
+        ] == ["dispatching_parallel_agent", "dispatching_parallel_agent"]
+        assert step.observations.count("[Tool dispatching_parallel_agent]") == 2
+        assert step.observations.index(f"call_id={call_ids[0]}") < step.observations.index(
+            f"call_id={call_ids[1]}"
+        )
+        assert "child=poet_a" in step.observations
+        assert "child=poet_b" in step.observations
+        assert step.observations.count("status=running") == 2
+        assert step.observations.count("Agent capacity:") == 1
+        assert "active=2" in step.observations
+        assert len(step.tool_calls) == 2
+
+        drained = _drain_mailbox_results(agent, expected_count=2)
+        delivered = [o for o in drained if getattr(o, "envelope", None) is not None]
+        assert {m.envelope.sender for m in delivered} == {"poet_a", "poet_b"}
+        assert all(m.envelope.status == "completed" for m in delivered)
+        done_events = [
+            e
+            for e in [*events, *drained]
+            if isinstance(e, dict) and e.get("type") == "orchestration_done"
+        ]
+        assert len(done_events) == 1
+        assert done_events[0]["completed"] == 2
+
+        dispatch_ids = {
+            event["dispatch_id"]
+            for event in session.timeline_events
+            if event.get("kind") == "manager_child_agent_update"
+        }
+        assert len(dispatch_ids) == 1
+        child_updates = [
+            event
+            for event in session.timeline_events
+            if event.get("kind") == "manager_child_agent_update"
+        ]
+        assert {
+            event["call_id"]
+            for event in child_updates
+            if event.get("status") == "running"
+        } == set(call_ids)
+    finally:
+        _unbind_test_mailbox(runner, session, agent, mailbox)
 
 
 @pytest.mark.parametrize(
@@ -972,6 +1049,7 @@ async def test_dispatch_child_subscriber_detach_preserves_worker_and_hub_replay(
     runner = _runner()
     manager_session = _session(runner)
     agent = runner._build_profile_agent("manager_agent", session=manager_session)
+    mailbox = _bind_test_mailbox(runner, manager_session, agent)
     entered = threading.Event()
     release = threading.Event()
     full_report = "child report suffix::" + "观" * 200_001
@@ -998,46 +1076,52 @@ async def test_dispatch_child_subscriber_detach_preserves_worker_and_hub_replay(
     ]
     step = _step()
 
-    processing = asyncio.create_task(
-        asyncio.to_thread(
+    try:
+        await asyncio.to_thread(
             lambda: list(
                 agent.process_tool_calls(MagicMock(tool_calls=calls), step)
             )
         )
-    )
-    assert await asyncio.to_thread(entered.wait, 1)
-    child_run = next(iter(runner.child_agent_runs.values()))
-    child_session = runner.sessions.get(child_run.child_run_id)
-    assert child_session is not None
-    try:
-        subscriber = runner.stream_child_agent_events(child_session.session_id)
-        first = await asyncio.wait_for(anext(subscriber), timeout=1)
-        assert "manager_assigned_task" in first
-        assert '"event_sequence"' in first
-        assert child_session.event_hub.journal_size >= 1
-        await subscriber.aclose()
+        assert await asyncio.to_thread(entered.wait, 2)
+        child_run = next(iter(runner.child_agent_runs.values()))
+        child_session = runner.sessions.get(child_run.child_run_id)
+        assert child_session is not None
+        worker = next(iter(agent._active_child_workers.values()))
+        try:
+            subscriber = runner.stream_child_agent_events(child_session.session_id)
+            first = await asyncio.wait_for(anext(subscriber), timeout=1)
+            assert "manager_assigned_task" in first
+            assert '"event_sequence"' in first
+            assert child_session.event_hub.journal_size >= 1
+            await subscriber.aclose()
 
-        assert child_session.event_hub.subscriber_count == 0
-        assert child_session.aborted is False
-        assert manager_session.aborted is False
-        assert processing.done() is False
+            assert child_session.event_hub.subscriber_count == 0
+            assert child_session.aborted is False
+            assert manager_session.aborted is False
+            assert worker.done_event.is_set() is False
+        finally:
+            release.set()
+        assert await asyncio.to_thread(worker.done_event.wait, 3)
+        drained = await asyncio.to_thread(_drain_mailbox_results, agent, 1)
+        assert len(drained) >= 1
+        replay = "".join(
+            [event async for event in runner.stream_child_agent_events(child_session.session_id)]
+        )
+
+        assert full_report in replay
+        assert replay.endswith("\n\n")
+        assert child_session.event_hub.has_active_producer is False
+        assert child_session.event_hub.close_reason == "completed"
     finally:
         release.set()
-    await asyncio.wait_for(processing, timeout=2)
-    replay = "".join(
-        [event async for event in runner.stream_child_agent_events(child_session.session_id)]
-    )
-
-    assert full_report in replay
-    assert replay.endswith("\n\n")
-    assert child_session.event_hub.has_active_producer is False
-    assert child_session.event_hub.close_reason == "completed"
+        _unbind_test_mailbox(runner, manager_session, agent, mailbox)
 
 
 def test_mixed_normal_and_dispatch_calls_keep_observations_separate():
     runner = _runner()
     session = _session(runner)
     agent = runner._build_profile_agent("manager_agent", session=session)
+    mailbox = _bind_test_mailbox(runner, session, agent)
     normal = MagicMock()
     normal.name = "read_file"
     normal.forward.return_value = "normal output"
@@ -1058,17 +1142,24 @@ def test_mixed_normal_and_dispatch_calls_keep_observations_separate():
         }),
     ])
     step = _step()
-    list(agent.process_tool_calls(message, step))
+    try:
+        list(agent.process_tool_calls(message, step))
 
-    assert "[Tool read_file] (call_id=read_1):\nnormal output" in step.observations
-    assert step.observations.count("Shared child-agent blackboard for this turn.") == 1
-    assert "[Tool dispatching_parallel_agent]" not in step.observations
+        assert "[Tool read_file] (call_id=read_1):\nnormal output" in step.observations
+        assert step.observations.count("[Tool dispatching_parallel_agent]") == 2
+        assert "[Tool dispatching_parallel_agent] (call_id=call_1):" in step.observations
+        assert "[Tool dispatching_parallel_agent] (call_id=call_2):" in step.observations
+        assert step.observations.count("Agent capacity:") == 1
+        _drain_mailbox_results(agent, expected_count=2)
+    finally:
+        _unbind_test_mailbox(runner, session, agent, mailbox)
 
 
 def test_dispatch_cap_skips_only_excess_dispatch_calls_in_order():
     runner = _runner(limit=2)
     session = _session(runner)
     agent = runner._build_profile_agent("manager_agent", session=session)
+    mailbox = _bind_test_mailbox(runner, session, agent)
     launched = []
 
     async def run_child(child_run, child_session):
@@ -1083,28 +1174,34 @@ def test_dispatch_cap_skips_only_excess_dispatch_calls_in_order():
         for index, child in enumerate(("a-child", "b-child", "c-child", "d-child"), 1)
     ]
     step = _step()
-    events = list(agent.process_tool_calls(MagicMock(tool_calls=calls), step))
+    try:
+        events = list(agent.process_tool_calls(MagicMock(tool_calls=calls), step))
 
-    assert sorted(launched) == ["a-child", "b-child"]
-    assert "Configured maximum: 2" in step.observations
-    assert "Requested child calls: 4" in step.observations
-    assert "Executed child calls: 2" in step.observations
-    assert "Not executed: call_3/c-child, call_4/d-child" in step.observations
-    assert len(step.tool_calls) == 4
-    updates = [
-        event
-        for event in events
-        if isinstance(event, dict) and event.get("type") == "orchestration_update"
-    ]
-    assert [(event["call_id"], event["status"]) for event in updates if event["status"] == "skipped"] == [
-        ("call_3", "skipped"), ("call_4", "skipped")
-    ]
+        assert step.observations.count("status=running") == 2
+        assert step.observations.count("[Dispatch skipped]") == 2
+        assert "active=2" in step.observations
+        assert "available=0" in step.observations
+        assert "skipped=2" in step.observations
+        assert len(step.tool_calls) == 4
+        updates = [
+            event
+            for event in events
+            if isinstance(event, dict) and event.get("type") == "orchestration_update"
+        ]
+        assert [(event["call_id"], event["status"]) for event in updates if event["status"] == "skipped"] == [
+            ("call_3", "skipped"), ("call_4", "skipped")
+        ]
+        _drain_mailbox_results(agent, expected_count=2)
+        assert sorted(launched) == ["a-child", "b-child"]
+    finally:
+        _unbind_test_mailbox(runner, session, agent, mailbox)
 
 
 def test_duplicate_child_id_is_rejected_before_launch_while_normal_tool_runs():
     runner = _runner()
     session = _session(runner)
     agent = runner._build_profile_agent("manager_agent", session=session)
+    mailbox = _bind_test_mailbox(runner, session, agent)
     normal = MagicMock()
     normal.name = "read_file"
     normal.forward.return_value = "normal output"
@@ -1123,17 +1220,21 @@ def test_duplicate_child_id_is_rejected_before_launch_while_normal_tool_runs():
         _call("call_2", "dispatching_parallel_agent", {"child_id": "duplicate", "task": "Investigate source B independently and report."}),
     ]
     step = _step()
-    list(agent.process_tool_calls(MagicMock(tool_calls=calls), step))
+    try:
+        list(agent.process_tool_calls(MagicMock(tool_calls=calls), step))
 
-    assert launched == []
-    assert normal.forward.called
-    assert "duplicate child_id" in step.observations
+        assert launched == []
+        assert normal.forward.called
+        assert step.observations.count("duplicate_child_id") == 2
+    finally:
+        _unbind_test_mailbox(runner, session, agent, mailbox)
 
 
 def test_child_failure_does_not_cancel_sibling_and_done_counts_terminal_status():
     runner = _runner()
     session = _session(runner)
     agent = runner._build_profile_agent("manager_agent", session=session)
+    mailbox = _bind_test_mailbox(runner, session, agent)
 
     async def run_child(child_run, child_session):
         if child_run.child_name == "bad-child":
@@ -1146,26 +1247,38 @@ def test_child_failure_does_not_cancel_sibling_and_done_counts_terminal_status()
         _call("call_2", "dispatching_parallel_agent", {"child_id": "good-child", "task": "Investigate source B independently and report."}),
     ]
     step = _step()
-    events = list(agent.process_tool_calls(MagicMock(tool_calls=calls), step))
-    done = next(
-        event for event in events
-        if isinstance(event, dict) and event.get("type") == "orchestration_done"
-    )
+    try:
+        events = list(agent.process_tool_calls(MagicMock(tool_calls=calls), step))
+        drained = _drain_mailbox_results(agent, expected_count=2)
+        all_events = [*events, *drained]
+        done_events = [
+            event for event in all_events
+            if isinstance(event, dict) and event.get("type") == "orchestration_done"
+        ]
+        assert len(done_events) == 1
+        done = done_events[0]
 
-    assert "Status: failed" in step.observations
-    assert "child exploded" in step.observations
-    assert "Status: completed" in step.observations
-    assert "successful report" in step.observations
-    assert done["failed"] == 1
-    assert done["completed"] == 1
-    terminal_updates = {
-        event["call_id"]: event["status"]
-        for event in events
-        if isinstance(event, dict)
-        and event.get("type") == "orchestration_update"
-        and event.get("status") != "running"
-    }
-    assert terminal_updates == {"call_1": "failed", "call_2": "completed"}
+        by_sender = {
+            o.envelope.sender: o
+            for o in drained
+            if getattr(o, "envelope", None) is not None and o.envelope.kind == "result"
+        }
+        assert by_sender["bad-child"].envelope.status == "failed"
+        assert "child exploded" in by_sender["bad-child"].content
+        assert by_sender["good-child"].envelope.status == "completed"
+        assert "successful report" in by_sender["good-child"].content
+        assert done["failed"] == 1
+        assert done["completed"] == 1
+        terminal_updates = {
+            event["call_id"]: event["status"]
+            for event in all_events
+            if isinstance(event, dict)
+            and event.get("type") == "orchestration_update"
+            and event.get("status") != "running"
+        }
+        assert terminal_updates == {"call_1": "failed", "call_2": "completed"}
+    finally:
+        _unbind_test_mailbox(runner, session, agent, mailbox)
 
 
 @pytest.mark.asyncio
@@ -1508,7 +1621,7 @@ async def test_abort_child_waits_for_worker_then_disposes_only_target_context():
 
 
 @pytest.mark.asyncio
-async def test_original_dispatch_worker_returns_user_aborted_blackboard_outcome_and_fresh_retry():
+async def test_original_dispatch_worker_returns_user_aborted_outcome_and_fresh_retry():
     runner = _runner()
     manager = _session(runner)
 
@@ -1587,23 +1700,27 @@ async def test_original_dispatch_worker_returns_user_aborted_blackboard_outcome_
         for record in original_hub._journal
     )
     assert original_hub.released is False
-    dispatch_call = _call("call-1", "dispatching_parallel_agent", {
-        "child_id": "reusable-child", "task": "Investigate this independent source carefully."
-    })
-    blackboard = runner._build_profile_agent(
-        "manager_agent", session=manager
-    )._format_manager_turn_blackboard(
-        [dispatch_call],
-        {"call-1": ToolResult(
-            call_id="call-1", tool_name="dispatching_parallel_agent",
-            status="aborted", output=outcome, error=outcome.error,
-        )},
-        configured_maximum=4,
-        executed_count=1,
+    from backend.agent.agent_mailbox import Envelope
+    from backend.agent.agent_messages import format_notification
+
+    aborted_notification = format_notification(
+        Envelope(
+            message_id="m-abort-1",
+            seq=1,
+            assignment_id="a-abort-1",
+            dispatch_id="dispatch-1",
+            call_id="call-1",
+            sender="reusable-child",
+            recipient="manager",
+            kind="result",
+            body=outcome.final_report,
+            status=outcome.status,
+            error=outcome.error,
+        )
     )
-    assert "Status: aborted" in blackboard
-    assert "The user has aborted this child agent run." in blackboard
-    assert "reused_context" not in blackboard
+    assert 'status="aborted"' in aborted_notification
+    assert "The user has aborted this child agent run." in aborted_notification
+    assert "reused_context" not in aborted_notification
 
     runner._run_child_agent_to_final_report = AsyncMock(return_value="fresh report")
     fresh_outcome = await runner._dispatching_parallel_agent_for_session(
@@ -3165,3 +3282,200 @@ def test_plan_executor_caps_thread_pool_workers_at_16():
 
     assert len(results) == 25
     assert observed_max_workers == [16]
+
+
+def test_admission_returns_before_first_child_token():
+    runner = _runner(limit=2)
+    session = _session(runner)
+    agent = runner._build_profile_agent("manager_agent", session=session)
+    mailbox = _bind_test_mailbox(runner, session, agent)
+    entered = threading.Event()
+    release_first_token = threading.Event()
+
+    async def gated_child(child_run, child_session):
+        entered.set()
+        await asyncio.to_thread(release_first_token.wait)
+        return "first-token-report"
+
+    runner._run_child_agent_to_final_report = gated_child
+    try:
+        reservations = mailbox.reserve("disp-t4-1", [("call-1", "gated-reader")])
+        assert len(reservations) == 1 and reservations[0].status == "reserved"
+        res = reservations[0]
+        assert res.capacity is not None
+        assert res.capacity.active == 1 and res.capacity.available == 1
+
+        worker = runner._launch_child(
+            session, res, "Inspect the gated source carefully and report.", mailbox, orchestration_id="orch-t4-1"
+        )
+        assert not entered.is_set()
+        worker.release_start_gate()
+        assert entered.wait(2.0)
+        assert not release_first_token.is_set()
+        assert not worker.done_event.is_set()
+        assert mailbox.snapshot().active == 1
+
+        release_first_token.set()
+        assert worker.done_event.wait(3.0)
+        assert worker.outcome is not None and worker.outcome.status == "completed"
+        assert worker.outcome.final_report == "first-token-report"
+        assert mailbox.snapshot().active == 0
+        assert mailbox.snapshot().completed == 1
+    finally:
+        release_first_token.set()
+        _unbind_test_mailbox(runner, session, agent, mailbox)
+
+
+def test_start_failure_releases_exact_reservation():
+    runner = _runner(limit=2)
+    session = _session(runner)
+    agent = runner._build_profile_agent("manager_agent", session=session)
+    mailbox = _bind_test_mailbox(runner, session, agent)
+    release_a = threading.Event()
+
+    async def gated_child(child_run, child_session):
+        await asyncio.to_thread(release_a.wait)
+        return "ok-a"
+
+    runner._run_child_agent_to_final_report = gated_child
+    real_admit = runner._admit_child
+
+    def flaky_admit(manager_session, child_id, *args, **kwargs):
+        if child_id == "bad-start":
+            raise RuntimeError("injected admission failure")
+        return real_admit(manager_session, child_id, *args, **kwargs)
+
+    try:
+        reservations = mailbox.reserve("disp-t4-2", [("c1", "good-start"), ("c2", "bad-start")])
+        assert [r.status for r in reservations] == ["reserved", "reserved"]
+        assert mailbox.snapshot().active == 2
+
+        with patch.object(runner, "_admit_child", side_effect=flaky_admit):
+            worker_a = runner._launch_child(
+                session, reservations[0], "Inspect good source independently.", mailbox, orchestration_id="orch-2"
+            )
+            with pytest.raises(RuntimeError, match="injected admission failure"):
+                runner._launch_child(
+                    session, reservations[1], "Inspect failing source independently.", mailbox, orchestration_id="orch-2"
+                )
+
+        # Only bad-start was rolled back; good-start still holds its exact slot.
+        snap = mailbox.snapshot()
+        assert snap.active == 1
+        assert snap.available == 1
+        assert snap.admission_rejected == 1
+        assert [a.child_id for a in snap.active_assignments] == ["good-start"]
+
+        worker_a.release_start_gate()
+        release_a.set()
+        assert worker_a.done_event.wait(3.0)
+        assert mailbox.snapshot().active == 0
+        assert mailbox.snapshot().completed == 1
+    finally:
+        release_a.set()
+        _unbind_test_mailbox(runner, session, agent, mailbox)
+
+
+def test_busy_child_shell_returns_child_busy():
+    runner = _runner(limit=2)
+    session = _session(runner)
+    agent = runner._build_profile_agent("manager_agent", session=session)
+    mailbox = _bind_test_mailbox(runner, session, agent)
+
+    # Pre-seed an existing child shell still in resetting/quarantined state.
+    child_id = "busy-shell"
+    child_session_id = runner._make_child_identity_id(session.session_id, child_id)
+    child_session = _session(
+        session_id=child_session_id,
+        agent=MagicMock(),
+        mode="tool_calling",
+        current_agent_name="basic_agent",
+        is_child_context=True,
+        tool_configuration_snapshot=session.tool_configuration_snapshot,
+    )
+    runner.sessions.put(child_session)
+    runner.child_agent_sessions_by_key[(session.session_id, child_id)] = child_session_id
+    runner.child_agent_runs[child_session_id] = ChildAgentRun(
+        child_run_id=child_session_id,
+        manager_session_id=session.session_id,
+        dispatch_id="prior-disp",
+        child_name=child_id,
+        profile_name="basic_agent",
+        assigned_task="Prior unsettled task.",
+        status="aborted",
+        lifecycle_state="quarantined",
+        child_session_identity=child_session,
+    )
+    runner.child_agent_runs[child_session_id].terminal_event.set()
+
+    step = _step()
+    try:
+        calls = [
+            _call("c-busy", "dispatching_parallel_agent", {
+                "child_id": child_id,
+                "task": "Try dispatching while the child context is quarantined.",
+            })
+        ]
+        events = list(agent.process_tool_calls(MagicMock(tool_calls=calls), step))
+        assert "[Dispatch rejected: child_busy]" in step.observations
+        assert "context_unavailable" in step.observations
+        assert mailbox.snapshot().active == 0
+        assert mailbox.snapshot().available == 2
+        done = next(e for e in events if isinstance(e, dict) and e.get("type") == "orchestration_done")
+        assert done["failed"] == 1
+    finally:
+        _unbind_test_mailbox(runner, session, agent, mailbox)
+
+
+def test_assignment_append_then_raise_keeps_one_anchor():
+    runner = _runner(limit=2)
+    session = _session(runner)
+    real_append_update = runner._append_manager_child_update
+    fail_once = {"should_fail": True}
+
+    def fail_pending_once(manager_session, child_run, status, **kwargs):
+        if status == "pending" and fail_once["should_fail"]:
+            fail_once["should_fail"] = False
+            raise RuntimeError("manager pending timeline sink exploded")
+        return real_append_update(manager_session, child_run, status, **kwargs)
+
+    with patch.object(runner, "_append_manager_child_update", side_effect=fail_pending_once):
+        with pytest.raises(RuntimeError, match="manager pending timeline sink exploded"):
+            runner._admit_child(
+                session,
+                "anchor-child",
+                "Inspect source with an injected pending update failure.",
+                turn_dispatch_id="disp-anchor-1",
+                call_id="call-anchor-1",
+                assignment_id="asgn-anchor-1",
+            )
+
+    child_session_id = runner.child_agent_sessions_by_key[(session.session_id, "anchor-child")]
+    child_session = runner.sessions.get(child_session_id)
+    assert child_session is not None
+    child_run = runner.child_agent_runs[child_session_id]
+    assert child_run.terminal_event.is_set()
+    assert child_run.lifecycle_state == "closed"
+    assert child_session.event_hub.has_active_producer is False
+
+    payloads = [record.payload for record in child_session.event_hub._journal]
+    anchors = [p for p in payloads if p.get("type") == "manager_assigned_task"]
+    assert len(anchors) == 1
+    assert payloads[-1]["type"] == "error"
+
+    # Subsequent admission on the same child_id succeeds cleanly.
+    second_run = runner._admit_child(
+        session,
+        "anchor-child",
+        "Retry admission after clean rollback.",
+        turn_dispatch_id="disp-anchor-2",
+        call_id="call-anchor-2",
+        assignment_id="asgn-anchor-2",
+    )
+    runner._rollback_child_admission(second_run, child_session, anchor_visible=True, error="cleanup")
+    anchors_after = [
+        record.payload
+        for record in child_session.event_hub._journal
+        if record.payload.get("type") == "manager_assigned_task"
+    ]
+    assert len(anchors_after) == 2

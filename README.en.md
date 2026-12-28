@@ -44,8 +44,8 @@ Model, inference engine, server, and UI settings are routed to individual config
 
 [`config/config-agent-operation.yaml`](config/config-agent-operation.yaml) selects the entry profile through `agent.entry_agent_name`, currently configured as `basic_agent`:
 
-- `manager_agent` interprets tasks, performs necessary read-only research, and delegates to `basic_agent` children through its sole dispatch tool, `dispatching_parallel_agent`.
-- Each dispatch call starts one child. Independent children can run concurrently in the same turn, sharing an ordered blackboard. `agent.manager_agent_max_parallel_children` sets the concurrency limit; consult the configuration for its value.
+- `manager_agent` interprets tasks, performs necessary read-only research, dispatches `basic_agent` children non-blockingly through `dispatching_parallel_agent`, and exchanges messages with active children over the Agent Mailbox (`send_child_message` / `send_manager_message`).
+- Each dispatch call starts one child and returns an independent dispatch receipt immediately. Independent children can run concurrently across steps and deliver separate child reports. `agent.manager_agent_max_parallel_children` sets the active concurrency limit; consult the configuration for its value.
 - `basic_agent` handles general execution, including file changes, commands, searches, and other practical work. Child tasks must include complete context. `explorer_agent` and `auditor_agent` are currently disabled placeholder profiles.
 - Setting `agent.entry_agent_name` to `coordinator_1` enables an alternative two-stage route: `coordinator_1` chooses between `coordinator_2` and `basic_agent`; `coordinator_2` handles conversations that need no tools and can hand off to `basic_agent` when needed.
 

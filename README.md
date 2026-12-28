@@ -44,8 +44,8 @@
 
 当前 [`config/config-agent-operation.yaml`](config/config-agent-operation.yaml) 通过 `agent.entry_agent_name` 选择入口，当前配置为 `basic_agent`：
 
-- `manager_agent` 负责理解任务、做必要的只读查找，并通过唯一的 `dispatching_parallel_agent` 工具分发 `basic_agent` 子 Agent。
-- 每个 dispatch call 只启动一个 child；相互独立的 child 可在同一轮并行执行，共享有序 blackboard。并发上限由 `agent.manager_agent_max_parallel_children` 控制，以配置中的值为准。
+- `manager_agent` 负责理解任务、做必要的只读查找，通过 `dispatching_parallel_agent` 非阻塞分发 `basic_agent` 子 Agent，并通过 Agent Mailbox（`send_child_message` / `send_manager_message`）与运行中的子 Agent 双向通信。
+- 每个 dispatch call 只启动一个 child 并立即返回独立的 dispatch receipt；相互独立的 child 可跨步并行执行，并各自投递独立的 child report。活跃并发上限由 `agent.manager_agent_max_parallel_children` 控制，以配置中的值为准。
 - `basic_agent` 是通用执行 Agent，负责文件修改、命令执行、搜索和其他实际工作；child 任务必须包含完整背景。`explorer_agent` 和 `auditor_agent` 目前只是未启用的占位 profile。
 - 如将 `agent.entry_agent_name` 改为 `coordinator_1`，则启用另一套双阶段路由：`coordinator_1` 先在 `coordinator_2` 与 `basic_agent` 之间选择；`coordinator_2` 处理无需工具的普通聊天，必要时再切换到 `basic_agent`。
 
